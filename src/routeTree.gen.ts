@@ -92,6 +92,7 @@ import { Route as appSignDottokenRouteImport } from "./routes/app/sign.$token"
 import { Route as appVendorsDotnewRouteImport } from "./routes/app/vendors.new"
 import { Route as appAgreementsDotagreementIdDoteditRouteImport } from "./routes/app/agreements.$agreementId.edit"
 import { Route as ApiAdminExportRouteImport } from "./routes/api/admin/export"
+import { Route as ApiAdminExportFileRouteImport } from "./routes/api/admin/export-file"
 import { Route as ApiAdminRestoreRouteImport } from "./routes/api/admin/restore"
 import { Route as ApiAdminSeedSqlRouteImport } from "./routes/api/admin/seed-sql"
 import { Route as ApiAdminSetPasswordRouteImport } from "./routes/api/admin/set-password"
@@ -116,6 +117,7 @@ import { Route as ApiAuthVerifyEmailRouteImport } from "./routes/api/auth/verify
 import { Route as ApiAuthVerifyTokenRouteImport } from "./routes/api/auth/verify-token"
 import { Route as ApiBackupsAuthorizeRouteImport } from "./routes/api/backups/authorize"
 import { Route as ApiBackupsDownloadRouteImport } from "./routes/api/backups/download"
+import { Route as ApiBackupsOffsiteRouteImport } from "./routes/api/backups/offsite"
 import { Route as ApiBackupsRestoreRouteImport } from "./routes/api/backups/restore"
 import { Route as ApiBackupsRestoreMomentRouteImport } from "./routes/api/backups/restore-moment"
 import { Route as ApiBankingImportStatementRouteImport } from "./routes/api/banking/import-statement"
@@ -219,6 +221,9 @@ import { Route as ApiAuthPushSubscriptionIdRouteImport } from "./routes/api/auth
 import { Route as ApiAuthPushTestRouteImport } from "./routes/api/auth/push/test"
 import { Route as ApiAuthTokensTokenIdRouteImport } from "./routes/api/auth/tokens/$tokenId"
 import { Route as ApiAuthVerifyEmailSendRouteImport } from "./routes/api/auth/verify-email/send"
+import { Route as ApiBackupsOffsiteHealthRouteImport } from "./routes/api/backups/offsite/health"
+import { Route as ApiBackupsOffsiteRunRouteImport } from "./routes/api/backups/offsite/run"
+import { Route as ApiBackupsOffsiteTestRouteImport } from "./routes/api/backups/offsite/test"
 import { Route as ApiBackupsRestorePointsRestoreRouteImport } from "./routes/api/backups/restore-points/restore"
 import { Route as ApiBankingConnectionsSourceIdRouteImport } from "./routes/api/banking/connections/$sourceId"
 import { Route as ApiBankingPlaidExchangeRouteImport } from "./routes/api/banking/plaid/exchange"
@@ -772,6 +777,11 @@ const ApiAdminExportRoute = ApiAdminExportRouteImport.update({
   path: "/api/admin/export",
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiAdminExportFileRoute = ApiAdminExportFileRouteImport.update({
+  id: "/api/admin/export-file",
+  path: "/api/admin/export-file",
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAdminRestoreRoute = ApiAdminRestoreRouteImport.update({
   id: "/api/admin/restore",
   path: "/api/admin/restore",
@@ -890,6 +900,11 @@ const ApiBackupsAuthorizeRoute = ApiBackupsAuthorizeRouteImport.update({
 const ApiBackupsDownloadRoute = ApiBackupsDownloadRouteImport.update({
   id: "/download",
   path: "/download",
+  getParentRoute: () => ApiBackupsRoute,
+} as any)
+const ApiBackupsOffsiteRoute = ApiBackupsOffsiteRouteImport.update({
+  id: "/offsite",
+  path: "/offsite",
   getParentRoute: () => ApiBackupsRoute,
 } as any)
 const ApiBackupsRestoreRoute = ApiBackupsRestoreRouteImport.update({
@@ -1440,6 +1455,21 @@ const ApiAuthVerifyEmailSendRoute = ApiAuthVerifyEmailSendRouteImport.update({
   id: "/send",
   path: "/send",
   getParentRoute: () => ApiAuthVerifyEmailRoute,
+} as any)
+const ApiBackupsOffsiteHealthRoute = ApiBackupsOffsiteHealthRouteImport.update({
+  id: "/health",
+  path: "/health",
+  getParentRoute: () => ApiBackupsOffsiteRoute,
+} as any)
+const ApiBackupsOffsiteRunRoute = ApiBackupsOffsiteRunRouteImport.update({
+  id: "/run",
+  path: "/run",
+  getParentRoute: () => ApiBackupsOffsiteRoute,
+} as any)
+const ApiBackupsOffsiteTestRoute = ApiBackupsOffsiteTestRouteImport.update({
+  id: "/test",
+  path: "/test",
+  getParentRoute: () => ApiBackupsOffsiteRoute,
 } as any)
 const ApiBackupsRestorePointsRestoreRoute =
   ApiBackupsRestorePointsRestoreRouteImport.update({
@@ -2304,6 +2334,7 @@ export interface FileRoutesByFullPath {
   "/vendors/new": typeof appVendorsDotnewRoute
   "/agreements/$agreementId/edit": typeof appAgreementsDotagreementIdDoteditRoute
   "/api/admin/export": typeof ApiAdminExportRoute
+  "/api/admin/export-file": typeof ApiAdminExportFileRoute
   "/api/admin/restore": typeof ApiAdminRestoreRoute
   "/api/admin/seed-sql": typeof ApiAdminSeedSqlRoute
   "/api/admin/set-password": typeof ApiAdminSetPasswordRoute
@@ -2328,6 +2359,7 @@ export interface FileRoutesByFullPath {
   "/api/auth/verify-token": typeof ApiAuthVerifyTokenRoute
   "/api/backups/authorize": typeof ApiBackupsAuthorizeRoute
   "/api/backups/download": typeof ApiBackupsDownloadRoute
+  "/api/backups/offsite": typeof ApiBackupsOffsiteRouteWithChildren
   "/api/backups/restore": typeof ApiBackupsRestoreRoute
   "/api/backups/restore-moment": typeof ApiBackupsRestoreMomentRoute
   "/api/banking/import-statement": typeof ApiBankingImportStatementRoute
@@ -2431,6 +2463,9 @@ export interface FileRoutesByFullPath {
   "/api/auth/push/test": typeof ApiAuthPushTestRoute
   "/api/auth/tokens/$tokenId": typeof ApiAuthTokensTokenIdRoute
   "/api/auth/verify-email/send": typeof ApiAuthVerifyEmailSendRoute
+  "/api/backups/offsite/health": typeof ApiBackupsOffsiteHealthRoute
+  "/api/backups/offsite/run": typeof ApiBackupsOffsiteRunRoute
+  "/api/backups/offsite/test": typeof ApiBackupsOffsiteTestRoute
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
   "/api/banking/connections/$sourceId": typeof ApiBankingConnectionsSourceIdRouteWithChildren
   "/api/banking/plaid/exchange": typeof ApiBankingPlaidExchangeRoute
@@ -2648,6 +2683,7 @@ export interface FileRoutesByTo {
   "/vendors/new": typeof appVendorsDotnewRoute
   "/agreements/$agreementId/edit": typeof appAgreementsDotagreementIdDoteditRoute
   "/api/admin/export": typeof ApiAdminExportRoute
+  "/api/admin/export-file": typeof ApiAdminExportFileRoute
   "/api/admin/restore": typeof ApiAdminRestoreRoute
   "/api/admin/seed-sql": typeof ApiAdminSeedSqlRoute
   "/api/admin/set-password": typeof ApiAdminSetPasswordRoute
@@ -2672,6 +2708,7 @@ export interface FileRoutesByTo {
   "/api/auth/verify-token": typeof ApiAuthVerifyTokenRoute
   "/api/backups/authorize": typeof ApiBackupsAuthorizeRoute
   "/api/backups/download": typeof ApiBackupsDownloadRoute
+  "/api/backups/offsite": typeof ApiBackupsOffsiteRouteWithChildren
   "/api/backups/restore": typeof ApiBackupsRestoreRoute
   "/api/backups/restore-moment": typeof ApiBackupsRestoreMomentRoute
   "/api/banking/import-statement": typeof ApiBankingImportStatementRoute
@@ -2775,6 +2812,9 @@ export interface FileRoutesByTo {
   "/api/auth/push/test": typeof ApiAuthPushTestRoute
   "/api/auth/tokens/$tokenId": typeof ApiAuthTokensTokenIdRoute
   "/api/auth/verify-email/send": typeof ApiAuthVerifyEmailSendRoute
+  "/api/backups/offsite/health": typeof ApiBackupsOffsiteHealthRoute
+  "/api/backups/offsite/run": typeof ApiBackupsOffsiteRunRoute
+  "/api/backups/offsite/test": typeof ApiBackupsOffsiteTestRoute
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
   "/api/banking/connections/$sourceId": typeof ApiBankingConnectionsSourceIdRouteWithChildren
   "/api/banking/plaid/exchange": typeof ApiBankingPlaidExchangeRoute
@@ -2993,6 +3033,7 @@ export interface FileRoutesById {
   "/vendors/new": typeof appVendorsDotnewRoute
   "/agreements/$agreementId/edit": typeof appAgreementsDotagreementIdDoteditRoute
   "/api/admin/export": typeof ApiAdminExportRoute
+  "/api/admin/export-file": typeof ApiAdminExportFileRoute
   "/api/admin/restore": typeof ApiAdminRestoreRoute
   "/api/admin/seed-sql": typeof ApiAdminSeedSqlRoute
   "/api/admin/set-password": typeof ApiAdminSetPasswordRoute
@@ -3017,6 +3058,7 @@ export interface FileRoutesById {
   "/api/auth/verify-token": typeof ApiAuthVerifyTokenRoute
   "/api/backups/authorize": typeof ApiBackupsAuthorizeRoute
   "/api/backups/download": typeof ApiBackupsDownloadRoute
+  "/api/backups/offsite": typeof ApiBackupsOffsiteRouteWithChildren
   "/api/backups/restore": typeof ApiBackupsRestoreRoute
   "/api/backups/restore-moment": typeof ApiBackupsRestoreMomentRoute
   "/api/banking/import-statement": typeof ApiBankingImportStatementRoute
@@ -3120,6 +3162,9 @@ export interface FileRoutesById {
   "/api/auth/push/test": typeof ApiAuthPushTestRoute
   "/api/auth/tokens/$tokenId": typeof ApiAuthTokensTokenIdRoute
   "/api/auth/verify-email/send": typeof ApiAuthVerifyEmailSendRoute
+  "/api/backups/offsite/health": typeof ApiBackupsOffsiteHealthRoute
+  "/api/backups/offsite/run": typeof ApiBackupsOffsiteRunRoute
+  "/api/backups/offsite/test": typeof ApiBackupsOffsiteTestRoute
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
   "/api/banking/connections/$sourceId": typeof ApiBankingConnectionsSourceIdRouteWithChildren
   "/api/banking/plaid/exchange": typeof ApiBankingPlaidExchangeRoute
@@ -3339,6 +3384,7 @@ export interface FileRouteTypes {
     | "/vendors/new"
     | "/agreements/$agreementId/edit"
     | "/api/admin/export"
+    | "/api/admin/export-file"
     | "/api/admin/restore"
     | "/api/admin/seed-sql"
     | "/api/admin/set-password"
@@ -3363,6 +3409,7 @@ export interface FileRouteTypes {
     | "/api/auth/verify-token"
     | "/api/backups/authorize"
     | "/api/backups/download"
+    | "/api/backups/offsite"
     | "/api/backups/restore"
     | "/api/backups/restore-moment"
     | "/api/banking/import-statement"
@@ -3466,6 +3513,9 @@ export interface FileRouteTypes {
     | "/api/auth/push/test"
     | "/api/auth/tokens/$tokenId"
     | "/api/auth/verify-email/send"
+    | "/api/backups/offsite/health"
+    | "/api/backups/offsite/run"
+    | "/api/backups/offsite/test"
     | "/api/backups/restore-points/restore"
     | "/api/banking/connections/$sourceId"
     | "/api/banking/plaid/exchange"
@@ -3683,6 +3733,7 @@ export interface FileRouteTypes {
     | "/vendors/new"
     | "/agreements/$agreementId/edit"
     | "/api/admin/export"
+    | "/api/admin/export-file"
     | "/api/admin/restore"
     | "/api/admin/seed-sql"
     | "/api/admin/set-password"
@@ -3707,6 +3758,7 @@ export interface FileRouteTypes {
     | "/api/auth/verify-token"
     | "/api/backups/authorize"
     | "/api/backups/download"
+    | "/api/backups/offsite"
     | "/api/backups/restore"
     | "/api/backups/restore-moment"
     | "/api/banking/import-statement"
@@ -3810,6 +3862,9 @@ export interface FileRouteTypes {
     | "/api/auth/push/test"
     | "/api/auth/tokens/$tokenId"
     | "/api/auth/verify-email/send"
+    | "/api/backups/offsite/health"
+    | "/api/backups/offsite/run"
+    | "/api/backups/offsite/test"
     | "/api/backups/restore-points/restore"
     | "/api/banking/connections/$sourceId"
     | "/api/banking/plaid/exchange"
@@ -4027,6 +4082,7 @@ export interface FileRouteTypes {
     | "/vendors/new"
     | "/agreements/$agreementId/edit"
     | "/api/admin/export"
+    | "/api/admin/export-file"
     | "/api/admin/restore"
     | "/api/admin/seed-sql"
     | "/api/admin/set-password"
@@ -4051,6 +4107,7 @@ export interface FileRouteTypes {
     | "/api/auth/verify-token"
     | "/api/backups/authorize"
     | "/api/backups/download"
+    | "/api/backups/offsite"
     | "/api/backups/restore"
     | "/api/backups/restore-moment"
     | "/api/banking/import-statement"
@@ -4154,6 +4211,9 @@ export interface FileRouteTypes {
     | "/api/auth/push/test"
     | "/api/auth/tokens/$tokenId"
     | "/api/auth/verify-email/send"
+    | "/api/backups/offsite/health"
+    | "/api/backups/offsite/run"
+    | "/api/backups/offsite/test"
     | "/api/backups/restore-points/restore"
     | "/api/banking/connections/$sourceId"
     | "/api/banking/plaid/exchange"
@@ -4372,6 +4432,7 @@ export interface RootRouteChildren {
   appVendorsDotnewRoute: typeof appVendorsDotnewRoute
   appAgreementsDotagreementIdDoteditRoute: typeof appAgreementsDotagreementIdDoteditRoute
   ApiAdminExportRoute: typeof ApiAdminExportRoute
+  ApiAdminExportFileRoute: typeof ApiAdminExportFileRoute
   ApiAdminRestoreRoute: typeof ApiAdminRestoreRoute
   ApiAdminSeedSqlRoute: typeof ApiAdminSeedSqlRoute
   ApiAdminSetPasswordRoute: typeof ApiAdminSetPasswordRoute
@@ -5082,6 +5143,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiAdminExportRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/api/admin/export-file": {
+      id: "/api/admin/export-file"
+      path: "/api/admin/export-file"
+      fullPath: "/api/admin/export-file"
+      preLoaderRoute: typeof ApiAdminExportFileRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/api/admin/restore": {
       id: "/api/admin/restore"
       path: "/api/admin/restore"
@@ -5248,6 +5316,13 @@ declare module "@tanstack/react-router" {
       path: "/download"
       fullPath: "/api/backups/download"
       preLoaderRoute: typeof ApiBackupsDownloadRouteImport
+      parentRoute: typeof ApiBackupsRoute
+    }
+    "/api/backups/offsite": {
+      id: "/api/backups/offsite"
+      path: "/offsite"
+      fullPath: "/api/backups/offsite"
+      preLoaderRoute: typeof ApiBackupsOffsiteRouteImport
       parentRoute: typeof ApiBackupsRoute
     }
     "/api/backups/restore": {
@@ -5970,6 +6045,27 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/auth/verify-email/send"
       preLoaderRoute: typeof ApiAuthVerifyEmailSendRouteImport
       parentRoute: typeof ApiAuthVerifyEmailRoute
+    }
+    "/api/backups/offsite/health": {
+      id: "/api/backups/offsite/health"
+      path: "/health"
+      fullPath: "/api/backups/offsite/health"
+      preLoaderRoute: typeof ApiBackupsOffsiteHealthRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
+    }
+    "/api/backups/offsite/run": {
+      id: "/api/backups/offsite/run"
+      path: "/run"
+      fullPath: "/api/backups/offsite/run"
+      preLoaderRoute: typeof ApiBackupsOffsiteRunRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
+    }
+    "/api/backups/offsite/test": {
+      id: "/api/backups/offsite/test"
+      path: "/test"
+      fullPath: "/api/backups/offsite/test"
+      preLoaderRoute: typeof ApiBackupsOffsiteTestRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
     }
     "/api/backups/restore-points/restore": {
       id: "/api/backups/restore-points/restore"
@@ -6952,9 +7048,25 @@ const ApiAgreementsRouteWithChildren = ApiAgreementsRoute._addFileChildren(
   ApiAgreementsRouteChildren,
 )
 
+interface ApiBackupsOffsiteRouteChildren {
+  ApiBackupsOffsiteHealthRoute: typeof ApiBackupsOffsiteHealthRoute
+  ApiBackupsOffsiteRunRoute: typeof ApiBackupsOffsiteRunRoute
+  ApiBackupsOffsiteTestRoute: typeof ApiBackupsOffsiteTestRoute
+}
+
+const ApiBackupsOffsiteRouteChildren: ApiBackupsOffsiteRouteChildren = {
+  ApiBackupsOffsiteHealthRoute: ApiBackupsOffsiteHealthRoute,
+  ApiBackupsOffsiteRunRoute: ApiBackupsOffsiteRunRoute,
+  ApiBackupsOffsiteTestRoute: ApiBackupsOffsiteTestRoute,
+}
+
+const ApiBackupsOffsiteRouteWithChildren =
+  ApiBackupsOffsiteRoute._addFileChildren(ApiBackupsOffsiteRouteChildren)
+
 interface ApiBackupsRouteChildren {
   ApiBackupsAuthorizeRoute: typeof ApiBackupsAuthorizeRoute
   ApiBackupsDownloadRoute: typeof ApiBackupsDownloadRoute
+  ApiBackupsOffsiteRoute: typeof ApiBackupsOffsiteRouteWithChildren
   ApiBackupsRestoreRoute: typeof ApiBackupsRestoreRoute
   ApiBackupsRestoreMomentRoute: typeof ApiBackupsRestoreMomentRoute
   ApiBackupsRestorePointsRestoreRoute: typeof ApiBackupsRestorePointsRestoreRoute
@@ -6963,6 +7075,7 @@ interface ApiBackupsRouteChildren {
 const ApiBackupsRouteChildren: ApiBackupsRouteChildren = {
   ApiBackupsAuthorizeRoute: ApiBackupsAuthorizeRoute,
   ApiBackupsDownloadRoute: ApiBackupsDownloadRoute,
+  ApiBackupsOffsiteRoute: ApiBackupsOffsiteRouteWithChildren,
   ApiBackupsRestoreRoute: ApiBackupsRestoreRoute,
   ApiBackupsRestoreMomentRoute: ApiBackupsRestoreMomentRoute,
   ApiBackupsRestorePointsRestoreRoute: ApiBackupsRestorePointsRestoreRoute,
@@ -7841,6 +7954,7 @@ const rootRouteChildren: RootRouteChildren = {
   appAgreementsDotagreementIdDoteditRoute:
     appAgreementsDotagreementIdDoteditRoute,
   ApiAdminExportRoute: ApiAdminExportRoute,
+  ApiAdminExportFileRoute: ApiAdminExportFileRoute,
   ApiAdminRestoreRoute: ApiAdminRestoreRoute,
   ApiAdminSeedSqlRoute: ApiAdminSeedSqlRoute,
   ApiAdminSetPasswordRoute: ApiAdminSetPasswordRoute,
