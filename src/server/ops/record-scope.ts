@@ -284,7 +284,8 @@ function bodyValue(body: Record<string, unknown>, ...keys: string[]): string | n
  *   someone else: the entry is always theirs.
  * - members who see only their assigned projects can only log time on those (an entry already on a
  *   project they've since been taken off may keep it), and can't add projects or change their
- *   settings unless they manage the project (#681).
+ *   settings unless they manage the project (#681). A manager who sees only the clients they work
+ *   with can move the project only to one of those.
  * - child rows of an expense (taxes, attachments) need the expense to be in scope.
  * `existing` is the record being changed (omitted for a create). Returns the body to use.
  */
@@ -338,6 +339,20 @@ export function scopeWriteBody(
         ? "Your role can view its assigned projects but not change them"
         : "Your role can view its projects and track time on them; an owner, admin or manager changes their settings",
     );
+  }
+
+  // A project manager who sees only the clients they work with picks the project's client from
+  // those, as in FreshBooks, where Edit Project offers only the clients the member can see. Every
+  // key the repository reads is checked: a project's client makes that client theirs to read.
+  if (resource === "projects" && scope.clients === "related") {
+    const current = isRecord(existing)
+      ? bodyValue(existing, "clientSourceId", "client_source_id")
+      : undefined;
+    const related = clientRelatedLookup(ctx, scope);
+    for (const key of PROJECT_CLIENT_KEYS) {
+      const next = bodyValue(out, key);
+      if (next && next !== current && !related(next)) throw new OpError(404, "Client not found");
+    }
   }
 
   if (READ_ONLY_CLIENT_RESOURCES.has(resource) && scope.clients === "related") {
@@ -420,9 +435,12 @@ export function assertTimeEntryMember(
 }
 
 /**
- * Client Access: a record can't be put on (or moved to) a client the member can't see, nor added
- * under or linked to a record (an invoice, a project, an expense, ...) of such a client. 404s, so
- * ids of hidden clients' records leak nothing.
+ * A record can't be put on (or moved to) a client the member can't see, nor added under or linked
+ * to a record (an invoice, a project, an expense, ...) of such a client. That covers Client Access,
+ * and members who see only the clients they work with (employees, contractors): a client they name
+ * on their own expense or time would otherwise become one they work with, and so readable. As in
+ * FreshBooks, where the client pickers offer only the clients the member can see. 404s, so ids of
+ * hidden clients' records leak nothing. Every key a write reads is checked, not only the first.
  */
 export function assertClientRefsVisible(
   ctx: OpContext,
@@ -431,19 +449,30 @@ export function assertClientRefsVisible(
 ): void {
   if (!ctx.session) return;
   const scope = opts.scope ?? scopeOf(ctx);
-  if (!scope.clientAccess) return;
+  const related = scope.clients === "related" ? clientRelatedLookup(ctx, scope) : null;
+  if (!scope.clientAccess && !related) return;
+  const sees = (clientSourceId: string | null) =>
+    !clientSourceId ||
+    (clientAllowed(scope, clientSourceId) && (!related || related(clientSourceId)));
   if (!opts.skipClient) {
-    const clientId = bodyValue(body, ...CLIENT_KEYS);
-    if (clientId && !clientAllowed(scope, clientId)) throw new OpError(404, "Client not found");
+    for (const key of CLIENT_KEYS) {
+      const clientId = bodyValue(body, key);
+      if (clientId && !sees(clientId)) throw new OpError(404, "Client not found");
+    }
   }
   const parentClient = parentClientLookup(ctx);
   for (const [table, keys] of PARENT_KEYS) {
-    const id = bodyValue(body, ...keys);
-    if (id && !clientAllowed(scope, parentClient(table, id))) throw new OpError(404, "Not found");
+    for (const key of keys) {
+      const id = bodyValue(body, key);
+      if (id && !sees(parentClient(table, id))) throw new OpError(404, "Not found");
+    }
   }
 }
 
 const CLIENT_KEYS = ["clientSourceId", "client_source_id", "customerid", "clientid", "client_id"];
+
+/** The body keys a project create or update takes its client from. */
+export const PROJECT_CLIENT_KEYS = ["clientSourceId", "client_id", "clientid"] as const;
 
 /** Body keys that point at a record carrying a client, and that record's table. */
 const PARENT_KEYS: Array<[ClientParentTable, string[]]> = [
