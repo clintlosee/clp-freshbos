@@ -1,4 +1,10 @@
-import { formatMinor, parseScaled } from "../shared/money";
+import { storedEmailBody } from "../shared/account-emails";
+import { formatMinor, moneyDecimals, parseScaled } from "../shared/money";
+import { proposalSectionFileIds, richTextFileIds } from "../shared/rich-text";
+import { simplefinConnectionId, simplefinTransactionId } from "../shared/simplefin-ids";
+import { mergeUncategorizedCategories } from "./merge-uncategorized";
+import { INVOICE_REMINDERS_WHERE_SQL } from "./invoice-reminders-index";
+import { ACTIVE_RECURRING_SQL } from "./recurring-active";
 import { BASELINE_SCHEMA_SQL } from "./schema-sql";
 
 /** A line quantity as exact units of 1/10000 (migration 28). */
@@ -8,6 +14,23 @@ function scaledQuantity(value: string | null): bigint {
 
 function formatScaledQuantity(value: bigint): string {
   return formatMinor(value, 4).replace(/\.?0+$/, "");
+}
+
+/**
+ * The decimals the runtime's Intl reports for a currency (JPY 0, KWD 3, HUF and IQD 0): how tax
+ * payments and bank reconciliations kept integer amounts before migration 58.
+ */
+export function intlCurrencyDecimals(currencyCode?: string | null): number {
+  if (!currencyCode) return 2;
+  try {
+    const digits = new Intl.NumberFormat("en", {
+      style: "currency",
+      currency: currencyCode,
+    }).resolvedOptions().maximumFractionDigits;
+    return typeof digits === "number" ? digits : 2;
+  } catch {
+    return 2;
+  }
 }
 
 /**
@@ -1089,7 +1112,998 @@ export const MIGRATIONS: Migration[] = [
       `);
     },
   },
+  {
+    id: 33,
+    name: "redact_account_email_links",
+    // Sent Emails kept the full body of team invites and password resets, with the one-time link
+    // that sets the password, and members who could read Sent Emails could use it (security fix).
+    // New emails are stored without the link (storedEmailBody in src/shared/account-emails.ts);
+    // this removes it from the emails stored before. The links themselves stop working as they
+    // expire (7 days for invites, 30 minutes for resets).
+    up(db) {
+      const rows = db
+        .prepare("SELECT id, entity_type, body, raw_json FROM sent_emails")
+        .all() as Array<{
+        id: number;
+        entity_type: string | null;
+        body: string | null;
+        raw_json: string | null;
+      }>;
+      const update = db.prepare("UPDATE sent_emails SET body = ?, raw_json = ? WHERE id = ?");
+      for (const row of rows) {
+        const body = row.body === null ? null : storedEmailBody(row.entity_type, row.body);
+        const raw = row.raw_json === null ? null : storedEmailBody(row.entity_type, row.raw_json);
+        if (body !== row.body || raw !== row.raw_json) update.run(body, raw, row.id);
+      }
+    },
+  },
+  {
+    id: 34,
+    name: "backfill_recurring_expense_links",
+    // Some recurring expenses made before v0.5.1 lost the link to the template that created them,
+    // so the template showed "None created yet". Each run is recorded in recurring_expense_runs
+    // with the expense it created: link those expenses back to their template. A run with no
+    // expense recorded links the one unlinked expense with the template's vendor, currency and
+    // category on that date, when there is exactly one. Nothing else changes; safe to re-run.
+    up(db) {
+      db.exec(`
+        UPDATE expenses SET profile_source_id = (
+          SELECT r.profile_source_id FROM recurring_expense_runs r
+          WHERE r.expense_source_id = expenses.source_id
+        )
+        WHERE profile_source_id IS NULL
+          AND source_id IN (
+            SELECT expense_source_id FROM recurring_expense_runs WHERE expense_source_id IS NOT NULL
+          );
+      `);
+      const runs = db
+        .prepare(
+          `SELECT r.profile_source_id AS profile, r.issue_date AS date, t.vendor, t.currency_code AS currency,
+             t.category_source_id AS category
+           FROM recurring_expense_runs r JOIN recurring_expenses t ON t.source_id = r.profile_source_id
+           WHERE r.expense_source_id IS NULL`,
+        )
+        .all() as Array<{
+        profile: string;
+        date: string;
+        vendor: string | null;
+        currency: string | null;
+        category: string | null;
+      }>;
+      const candidates = db.prepare(
+        `SELECT source_id FROM expenses
+         WHERE profile_source_id IS NULL AND date = ? AND COALESCE(vendor, '') = COALESCE(?, '')
+           AND (? IS NULL OR currency_code = ?) AND (? IS NULL OR category_source_id = ?)
+         LIMIT 2`,
+      );
+      const link = db.prepare("UPDATE expenses SET profile_source_id = ? WHERE source_id = ?");
+      const record = db.prepare(
+        "UPDATE recurring_expense_runs SET expense_source_id = ? WHERE profile_source_id = ? AND issue_date = ?",
+      );
+      for (const run of runs) {
+        const found = candidates.all(
+          run.date,
+          run.vendor,
+          run.currency,
+          run.currency,
+          run.category,
+          run.category,
+        ) as Array<{ source_id: string }>;
+        if (found.length !== 1) continue;
+        link.run(run.profile, found[0].source_id);
+        record.run(found[0].source_id, run.profile, run.date);
+      }
+    },
+  },
+  {
+    id: 35,
+    name: "bill_paid_without_other_vendor_payments",
+    // Before v0.5.1 a bill payment could name one vendor's bill and another vendor, and the bill's
+    // paid amount and status counted it. Such a payment pays no bill now (#257): it is a Supplier
+    // Credit, listed under Bills → Payments to review. This works out again the paid and
+    // outstanding amounts and status of each bill such a payment named, from the payments that do
+    // pay it plus what FreshBooks says was paid elsewhere (as recomputeBillPaid does), so the Bills
+    // list, vendor balances and Accounts Payable Aging agree with the ledger. Nothing else changes.
+    up(db) {
+      const rows = db
+        .prepare(
+          `SELECT b.source_id AS id, b.amount, b.paid_amount AS paid, b.status, b.raw_json AS raw,
+             b.currency_code AS currency,
+             SUM(CASE WHEN p.vendor_source_id IS NOT NULL AND p.vendor_source_id <> ''
+                   AND b.vendor_source_id IS NOT NULL AND b.vendor_source_id <> ''
+                   AND p.vendor_source_id <> b.vendor_source_id
+                 THEN CAST(p.amount AS REAL) * 100 ELSE 0 END) AS other,
+             SUM(CASE WHEN p.vendor_source_id IS NOT NULL AND p.vendor_source_id <> ''
+                   AND b.vendor_source_id IS NOT NULL AND b.vendor_source_id <> ''
+                   AND p.vendor_source_id <> b.vendor_source_id
+                 THEN 0 ELSE CAST(p.amount AS REAL) * 100 END) AS own
+           FROM bills b JOIN bill_payments p ON p.bill_source_id = b.source_id
+           WHERE COALESCE(p.visibility_state, 0) <> 1
+             AND UPPER(COALESCE(p.currency_code, b.currency_code, '')) =
+                 UPPER(COALESCE(b.currency_code, p.currency_code, ''))
+           GROUP BY b.source_id`,
+        )
+        .all() as Array<{
+        id: string;
+        amount: string | null;
+        paid: string | null;
+        status: string | null;
+        raw: string | null;
+        currency: string | null;
+        other: number;
+        own: number;
+      }>;
+      const update = db.prepare(
+        "UPDATE bills SET paid_amount = ?, outstanding_amount = ?, status = ?, raw_json = ? WHERE source_id = ?",
+      );
+      const cents = (v: unknown) => Math.round(Number(v ?? 0) * 100) || 0;
+      for (const row of rows) {
+        const other = Math.round(row.other);
+        if (other <= 0) continue;
+        const own = Math.round(row.own);
+        let raw: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(row.raw ?? "{}") as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            raw = parsed as Record<string, unknown>;
+        } catch {
+          // Keep an unreadable raw_json as an empty object, like the app reads it.
+        }
+        // What was paid with no payment recorded here: kept, or what the stored paid amount has
+        // beyond the recorded payments (all of them, as it was worked out before).
+        const elsewhere =
+          raw.paid_elsewhere !== undefined && raw.paid_elsewhere !== null
+            ? Math.max(0, cents(raw.paid_elsewhere))
+            : Math.max(0, cents(row.paid) - own - other);
+        const paid = own + elsewhere;
+        const owed = Math.max(0, cents(row.amount) - paid);
+        const prev = (row.status ?? "").toLowerCase();
+        const status =
+          paid <= 0 ? (prev === "draft" ? "draft" : "unpaid") : owed <= 0 ? "paid" : "partial";
+        const money = (minor: number) => ({
+          amount: (minor / 100).toFixed(2),
+          code: row.currency ?? "",
+        });
+        const next = { ...raw, paid: money(paid), outstanding: money(owed), status };
+        update.run(
+          (paid / 100).toFixed(2),
+          (owed / 100).toFixed(2),
+          status,
+          JSON.stringify(next),
+          row.id,
+        );
+      }
+    },
+  },
+  {
+    id: 36,
+    name: "stripe_card_setups",
+    // Saving a client's card or bank account without charging it (src/server/payments/card-setup.ts):
+    // one row per setup-mode Stripe Checkout, so a setup whose webhook never arrived is read from
+    // Stripe by the alarm, and the Stripe customer made for the client is used again.
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS stripe_card_setups (
+          session_id TEXT PRIMARY KEY,
+          client_source_id TEXT NOT NULL,
+          customer_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          setup_intent_id TEXT,
+          check_at INTEGER,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS stripe_card_setups_client_idx ON stripe_card_setups (client_source_id);
+        CREATE INDEX IF NOT EXISTS stripe_card_setups_check_idx ON stripe_card_setups (status, check_at);
+      `);
+    },
+  },
+  {
+    id: 37,
+    name: "backfill_recategorised_recurring_expense_links",
+    // Migration 34 matched a run with no expense recorded by the template's vendor, currency and
+    // category, so an expense recategorised after it was made (QA round 3: category 14 where the
+    // template says 10) stayed unlinked. This matches by the template's vendor, currency and
+    // amount on the run's date, whatever the category, still only when exactly one unlinked,
+    // undeleted expense fits. Nothing else changes; safe to re-run.
+    up(db) {
+      const runs = db
+        .prepare(
+          `SELECT r.profile_source_id AS profile, r.issue_date AS date, t.vendor, t.currency_code AS currency,
+             t.amount
+           FROM recurring_expense_runs r JOIN recurring_expenses t ON t.source_id = r.profile_source_id
+           WHERE r.expense_source_id IS NULL AND t.amount IS NOT NULL AND TRIM(t.amount) <> ''`,
+        )
+        .all() as Array<{
+        profile: string;
+        date: string;
+        vendor: string | null;
+        currency: string | null;
+        amount: string;
+      }>;
+      const candidates = db.prepare(
+        `SELECT source_id, amount FROM expenses
+         WHERE profile_source_id IS NULL AND COALESCE(visibility_state, 0) <> 1 AND date = ?
+           AND COALESCE(vendor, '') = COALESCE(?, '')
+           AND (? IS NULL OR UPPER(currency_code) = UPPER(?))`,
+      );
+      const link = db.prepare("UPDATE expenses SET profile_source_id = ? WHERE source_id = ?");
+      const record = db.prepare(
+        "UPDATE recurring_expense_runs SET expense_source_id = ? WHERE profile_source_id = ? AND issue_date = ?",
+      );
+      const cents = (v: unknown) => {
+        const n = Number(String(v ?? "").replaceAll(",", ""));
+        return Number.isFinite(n) ? Math.round(n * 100) : Number.NaN;
+      };
+      for (const run of runs) {
+        const want = cents(run.amount);
+        if (!Number.isFinite(want)) continue;
+        const found = (
+          candidates.all(run.date, run.vendor, run.currency, run.currency) as Array<{
+            source_id: string;
+            amount: string | null;
+          }>
+        ).filter((e) => cents(e.amount) === want);
+        if (found.length !== 1) continue;
+        link.run(run.profile, found[0].source_id);
+        record.run(found[0].source_id, run.profile, run.date);
+      }
+    },
+  },
+  {
+    id: 38,
+    name: "url_safe_simplefin_ids",
+    // SimpleFIN connection and transaction ids held the bridge's ids as they were
+    // (`simplefin-Demo Checking`, `sfin-Demo Checking-t1`). They now use URL-safe ids
+    // (src/shared/simplefin-ids.ts, #309). This renames every older id that changes, and every
+    // reference to it: credentials, transactions, reconciliations and their items, matches and the
+    // expenses made from a transaction (column and raw_json). An id whose new form is already taken
+    // is left as it is (sync still finds it by raw_json.simplefinAccountId or its old id), so
+    // nothing is merged or duplicated. Ids that are already URL-safe don't change; safe to re-run.
+    up(db) {
+      const parse = (text: string | null): Record<string, any> => {
+        try {
+          const v = JSON.parse(text ?? "{}") as unknown;
+          return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : {};
+        } catch {
+          return {};
+        }
+      };
+      const exists = (table: string, column: string, id: string) =>
+        db.prepare(`SELECT 1 AS found FROM ${table} WHERE ${column} = ? LIMIT 1`).all(id).length >
+        0;
+      const setJson = (column: string, path: string) =>
+        `CASE WHEN json_valid(${column}) THEN json_set(${column}, '${path}', ?) ELSE ${column} END`;
+
+      // Connections: the SimpleFIN account id is in raw_json (or after the `simplefin-` prefix).
+      const connections = db
+        .prepare("SELECT source_id, raw_json FROM bank_connections")
+        .all() as Array<{ source_id: string; raw_json: string | null }>;
+      const accountOf = new Map<string, string>();
+      for (const conn of connections) {
+        const raw = parse(conn.raw_json);
+        if (raw.provider !== "simplefin") continue;
+        const accountId =
+          typeof raw.simplefinAccountId === "string" && raw.simplefinAccountId
+            ? raw.simplefinAccountId
+            : conn.source_id.startsWith("simplefin-")
+              ? conn.source_id.slice("simplefin-".length)
+              : null;
+        if (!accountId) continue;
+        const next = simplefinConnectionId(accountId);
+        accountOf.set(conn.source_id, accountId);
+        if (next === conn.source_id || exists("bank_connections", "source_id", next)) continue;
+        db.prepare(
+          `UPDATE bank_connections SET source_id = ?, raw_json = ${setJson("raw_json", "$.source_id")} WHERE source_id = ?`,
+        ).run(next, next, conn.source_id);
+        db.prepare(
+          "UPDATE bank_connection_credentials SET connection_source_id = ? WHERE connection_source_id = ?",
+        ).run(next, conn.source_id);
+        db.prepare(
+          "UPDATE bank_transactions SET bank_connection_source_id = ? WHERE bank_connection_source_id = ?",
+        ).run(next, conn.source_id);
+        db.prepare(
+          "UPDATE bank_reconciliations SET bank_connection_source_id = ? WHERE bank_connection_source_id = ?",
+        ).run(next, conn.source_id);
+        accountOf.set(next, accountId);
+      }
+
+      // Transactions: `sfin-<account id>-<transaction id>`, the transaction id kept in raw_json.raw.id.
+      const txs = db
+        .prepare(
+          "SELECT source_id, bank_connection_source_id AS conn, raw_json FROM bank_transactions WHERE source_id LIKE 'sfin-%'",
+        )
+        .all() as Array<{ source_id: string; conn: string | null; raw_json: string | null }>;
+      for (const tx of txs) {
+        const raw = parse(tx.raw_json);
+        const txId = raw.raw && typeof raw.raw === "object" ? raw.raw.id : null;
+        if (typeof txId !== "string" || !txId) continue;
+        const suffix = `-${txId}`;
+        if (!tx.source_id.endsWith(suffix)) continue;
+        const accountId =
+          (tx.conn ? accountOf.get(tx.conn) : undefined) ??
+          tx.source_id.slice("sfin-".length, -suffix.length);
+        if (`sfin-${accountId}${suffix}` !== tx.source_id) continue;
+        const next = simplefinTransactionId(accountId, txId);
+        if (next === tx.source_id || exists("bank_transactions", "source_id", next)) continue;
+        const old = tx.source_id;
+        db.prepare(
+          `UPDATE bank_transactions SET source_id = ?, raw_json = ${setJson("raw_json", "$.id")} WHERE source_id = ?`,
+        ).run(next, next, old);
+        db.prepare(
+          "UPDATE bank_transaction_matches SET bank_transaction_source_id = ? WHERE bank_transaction_source_id = ?",
+        ).run(next, old);
+        db.prepare(
+          "UPDATE bank_reconciliation_items SET bank_transaction_source_id = ? WHERE bank_transaction_source_id = ?",
+        ).run(next, old);
+        db.prepare(
+          `UPDATE expenses SET transaction_source_id = ?, raw_json = ${setJson("raw_json", "$.transactionid")}
+           WHERE transaction_source_id = ?
+              OR (json_valid(raw_json) AND json_extract(raw_json, '$.transactionid') = ?)`,
+        ).run(next, next, old, old);
+      }
+    },
+  },
+  {
+    id: 39,
+    name: "agreements",
+    // Agreements clients e-sign (#361, src/server/agreements): reusable templates, the agreements,
+    // their signers (each signs through their own link, a public_tokens row of type
+    // "agreement_signer") and an append-only trail of what happened, for the signed PDF's audit page.
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS agreement_templates (
+          source_id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body_html TEXT NOT NULL,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS agreements (
+          source_id TEXT PRIMARY KEY,
+          agreement_number TEXT NOT NULL,
+          title TEXT NOT NULL,
+          body_html TEXT NOT NULL,
+          content_html TEXT,
+          content_hash TEXT,
+          status TEXT NOT NULL,
+          language TEXT,
+          template_source_id TEXT,
+          client_source_id TEXT,
+          project_source_id TEXT,
+          estimate_source_id TEXT,
+          recurring_profile_source_id TEXT,
+          invoice_source_id TEXT,
+          on_signed_send_invoice INTEGER NOT NULL DEFAULT 0,
+          on_signed_activate_recurring INTEGER NOT NULL DEFAULT 0,
+          amount TEXT,
+          currency_code TEXT,
+          effective_date TEXT,
+          expires_on TEXT,
+          signing_order INTEGER NOT NULL DEFAULT 0,
+          requires_countersign INTEGER NOT NULL DEFAULT 0,
+          reminder_days INTEGER,
+          countersign_json TEXT,
+          sent_at TEXT,
+          completed_at TEXT,
+          declined_at TEXT,
+          voided_at TEXT,
+          void_reason TEXT,
+          expired_at TEXT,
+          signed_pdf_key TEXT,
+          signed_pdf_hash TEXT,
+          on_signed_result TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS agreements_client_idx ON agreements (client_source_id);
+        CREATE INDEX IF NOT EXISTS agreements_status_idx ON agreements (status);
+        CREATE TABLE IF NOT EXISTS agreement_signers (
+          source_id TEXT PRIMARY KEY,
+          agreement_source_id TEXT NOT NULL,
+          position INTEGER NOT NULL,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          client_contact_source_id TEXT,
+          status TEXT NOT NULL,
+          signature_json TEXT,
+          signed_at TEXT,
+          ip TEXT,
+          user_agent TEXT,
+          decline_reason TEXT,
+          sent_at TEXT,
+          viewed_at TEXT,
+          reminded_at TEXT,
+          reminder_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS agreement_signers_agreement_idx ON agreement_signers (agreement_source_id);
+        CREATE TABLE IF NOT EXISTS agreement_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          agreement_source_id TEXT NOT NULL,
+          signer_source_id TEXT,
+          action TEXT NOT NULL,
+          actor TEXT,
+          email TEXT,
+          ip TEXT,
+          user_agent TEXT,
+          detail TEXT,
+          content_hash TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS agreement_events_agreement_idx ON agreement_events (agreement_source_id, id);
+      `);
+    },
+  },
+  {
+    id: 40,
+    name: "link_proposal_images_to_estimates",
+    // Images pasted into proposal sections were stored as unlinked uploads, which any member could
+    // open by id. Saving an estimate now links them to it (relation `inline-image`, #379), so the
+    // estimate's own permission applies. This links the images of estimates saved before that.
+    // Ids of files that no longer exist are skipped; existing links are kept; safe to re-run.
+    up(db) {
+      const rows = db
+        .prepare(
+          "SELECT source_id, proposal_sections_json, raw_json FROM estimates WHERE proposal_sections_json IS NOT NULL OR raw_json LIKE '%data-file-id%'",
+        )
+        .all() as Array<{
+        source_id: string;
+        proposal_sections_json: string | null;
+        raw_json: string | null;
+      }>;
+      const fileExists = db.prepare("SELECT 1 FROM files WHERE source_id = ?");
+      const linked = db.prepare(
+        "SELECT 1 FROM file_links WHERE file_source_id = ? AND entity_type = 'estimate' AND entity_source_id = ? AND relation = 'inline-image'",
+      );
+      const link = db.prepare(
+        "INSERT INTO file_links (file_source_id, entity_type, entity_source_id, relation) VALUES (?, 'estimate', ?, 'inline-image')",
+      );
+      const parse = (text: string | null): unknown => {
+        try {
+          return text ? (JSON.parse(text) as unknown) : null;
+        } catch {
+          return null;
+        }
+      };
+      for (const row of rows) {
+        let sections = parse(row.proposal_sections_json);
+        if (!sections) {
+          const raw = parse(row.raw_json) as Record<string, unknown> | null;
+          sections = raw?.proposalSections ?? raw?.proposal_sections ?? null;
+        }
+        for (const id of proposalSectionFileIds(sections)) {
+          if (fileExists.all(id).length === 0 || linked.all(id, row.source_id).length > 0) continue;
+          link.run(id, row.source_id);
+        }
+      }
+    },
+  },
+  {
+    id: 41,
+    name: "other_income_client",
+    // Other income can be assigned to a client, as in FreshBooks (#362): Revenue by Client and
+    // Payments Collected then show it under that client. Existing entries have none. Safe to re-run.
+    up(db) {
+      const columns = new Set(
+        (db.prepare(`PRAGMA table_info("other_incomes")`).all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      );
+      if (!columns.has("client_source_id"))
+        db.exec(`ALTER TABLE other_incomes ADD COLUMN client_source_id TEXT`);
+    },
+  },
+  {
+    id: 42,
+    name: "unlock_api_payments_without_gateway_charge",
+    // Before #388, a payment created through the API or MCP with a `gateway` (e.g. "Stripe") was
+    // treated as an online payment: it couldn't be edited, deleted or refunded, though no charge was
+    // behind it (#421). Freshbos' Stripe and PayPal code (Checkout, the client portal, checkout
+    // links, AutoPay, Charge Card, PayPal captures) and the FreshBooks import always record an
+    // online_payment_orders row for an online payment, and name the charge in its note. A payment
+    // with a gateway but no order row, no transaction or order id and no charge in its note or
+    // raw_json becomes a manual payment; the gateway text it had is kept in its note. Real online
+    // payments stay locked. Safe to re-run.
+    up(db) {
+      const rows = db
+        .prepare(
+          `SELECT p.source_id, p.gateway, p.note, p.raw_json FROM payments p
+           WHERE TRIM(COALESCE(p.gateway, '')) <> ''
+             AND COALESCE(p.from_credit, 0) = 0
+             AND TRIM(COALESCE(p.transaction_id, '')) = ''
+             AND TRIM(COALESCE(p.order_id, '')) = ''
+             AND NOT EXISTS (SELECT 1 FROM online_payment_orders o WHERE o.payment_source_id = p.source_id)`,
+        )
+        .all() as Array<{
+        source_id: string;
+        gateway: string;
+        note: string | null;
+        raw_json: string | null;
+      }>;
+      // A note Freshbos wrote for a charge it took: "(Stripe pi_…)", "(PayPal 1AB…)".
+      const chargeNote = /\((?:Stripe|PayPal) [^)\s]+\)/;
+      const chargeKeys = [
+        "transactionid",
+        "transaction_id",
+        "orderid",
+        "order_id",
+        "order",
+        "payment_intent",
+        "charge_id",
+        "capture_id",
+      ];
+      const update = db.prepare(
+        "UPDATE payments SET gateway = NULL, note = ?, raw_json = ? WHERE source_id = ?",
+      );
+      for (const row of rows) {
+        if (row.note && chargeNote.test(row.note)) continue;
+        let raw: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(row.raw_json ?? "{}") as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            raw = parsed as Record<string, unknown>;
+        } catch {
+          // Unreadable raw_json: the columns say all there is.
+        }
+        const hasCharge = chargeKeys.some((key) => {
+          const v = raw[key];
+          return v !== null && v !== undefined && v !== "" && v !== 0;
+        });
+        if (hasCharge) continue;
+        const gateway = row.gateway.trim();
+        const added = `Recorded with gateway "${gateway}" through the API, with no online charge: now a manual payment.`;
+        const note = row.note && row.note.trim() ? `${row.note}\n${added}` : added;
+        update.run(
+          note,
+          JSON.stringify({ ...raw, gateway: null, note, api_gateway: gateway }),
+          row.source_id,
+        );
+      }
+    },
+  },
+  {
+    id: 43,
+    name: "indexes_for_large_books",
+    // Indexes for the lookups the app makes on every request at scale (a busy business after
+    // several years, or a big FreshBooks import: tens of thousands of invoices, payments,
+    // expenses and time entries). Without them each lookup by client, invoice, project, date or
+    // parent row reads the whole table. `pnpm run bench:scale` measures them (CONTRIBUTING.md).
+    up(db) {
+      db.exec(LARGE_BOOKS_INDEXES_SQL);
+    },
+  },
+  {
+    id: 44,
+    name: "merge_uncategorized_expense_categories",
+    // One "Uncategorized Expenses" category (#430): bank imports made an "Uncategorized" one next to
+    // FreshBooks' "Uncategorized Expenses". Merges them into one; a category that posts to another
+    // account (today or in a locked period) is left alone. See src/db/merge-uncategorized.ts.
+    up(db) {
+      mergeUncategorizedCategories(db);
+    },
+  },
+  {
+    id: 45,
+    name: "relabel_imported_other_income_categories",
+    // FreshBooks' API names other-income categories by key (`online_sales`); its screens show the
+    // labels (#466). Imports before #457 stored the keys. Relabels only imported rows whose category
+    // is still the key FreshBooks sent: rows made or renamed in Freshbos are left alone. A label
+    // only: amounts and accounts don't change, so locked periods keep their numbers.
+    up(db) {
+      const update = db.prepare(
+        `UPDATE other_incomes SET category_name = ?
+          WHERE category_name = ?
+            AND EXISTS (
+              SELECT 1 FROM source_records s
+               WHERE s.endpoint_id IN ('otherIncomes', 'otherIncome')
+                 AND s.source_id = other_incomes.source_id
+                 AND json_valid(s.raw_json)
+                 AND json_extract(s.raw_json, '$.category_name') = other_incomes.category_name
+            )`,
+      );
+      for (const [key, label] of Object.entries(FRESHBOOKS_OTHER_INCOME_CATEGORY_LABELS))
+        update.run(label, key);
+    },
+  },
+  {
+    id: 46,
+    name: "document_number_indexes",
+    // Invoice and estimate numbers are used once (#509): each create or renumber looks the number
+    // up, and the next default number reads the highest of the same shape. Indexed so both stay one
+    // quick lookup on large books (also in ./schema.ts).
+    up(db) {
+      db.exec(DOCUMENT_NUMBER_INDEXES_SQL);
+    },
+  },
+  {
+    id: 47,
+    name: "clear_oauth_client_dpop_flags",
+    // /api/mcp takes Bearer tokens only (#510), so tokens are never DPoP-bound. A client registered
+    // before #511 with dpop_bound_access_tokens kept the flag, and Better Auth then demands a DPoP
+    // proof at the token endpoint that Freshbos strips, so its refreshes failed (#522). Clears it;
+    // the column now always reads false (src/db/schema.ts).
+    up(db) {
+      db.exec(`
+        UPDATE oauth_client SET dpop_bound_access_tokens = 0 WHERE dpop_bound_access_tokens <> 0;
+        UPDATE oauth_client SET metadata = json_remove(metadata, '$.dpop_bound_access_tokens')
+         WHERE json_valid(metadata) AND json_type(metadata, '$.dpop_bound_access_tokens') IS NOT NULL;
+      `);
+    },
+  },
+  {
+    id: 48,
+    name: "invoice_reminders_index",
+    // After every change the alarm is planned for reminders and late fees (remindersPendingAt,
+    // #534). A partial index holding only the invoices that may have one switched on, so books
+    // without reminders read none of their invoices for it (also in ./schema.ts).
+    up(db) {
+      db.exec(INVOICE_REMINDERS_INDEX_SQL);
+    },
+  },
+  {
+    id: 49,
+    name: "client_portal_member_access",
+    // A client's invited team member can be limited to the invoices and estimates they received
+    // (#555, FreshBooks parity): "full" for everyone invited before, "documents" for the limited
+    // level. Safe to re-run.
+    up(db) {
+      const columns = new Set(
+        (
+          db.prepare(`PRAGMA table_info("client_portal_members")`).all() as Array<{ name: string }>
+        ).map((row) => row.name),
+      );
+      if (!columns.has("access"))
+        db.exec(`ALTER TABLE client_portal_members ADD COLUMN access TEXT NOT NULL DEFAULT 'full'`);
+    },
+  },
+  {
+    id: 50,
+    name: "project_member_rates",
+    // Team member rates per project (#559) and per-project cost rates (#578), also in
+    // ./schema.ts. Each member already on a project gets their current profile billable rate there,
+    // so nothing re-prices on upgrade and a later profile rate change applies to new projects only.
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS project_member_rates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          project_source_id TEXT NOT NULL,
+          user_source_id TEXT NOT NULL,
+          billable_rate REAL,
+          cost_rate REAL,
+          updated_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS project_member_rates_project_user_unique
+          ON project_member_rates (project_source_id, user_source_id);
+      `);
+      const rows = db
+        .prepare(
+          `SELECT u.source_id AS user_id, u.raw_json AS user_raw, m.raw_json AS member_raw
+             FROM users u LEFT JOIN memberships m ON m.user_source_id = u.source_id`,
+        )
+        .all() as Array<{ user_id: string; user_raw: unknown; member_raw: unknown }>;
+      const insert = db.prepare(
+        `INSERT OR IGNORE INTO project_member_rates
+           (project_source_id, user_source_id, billable_rate, cost_rate, updated_at)
+         VALUES (?, ?, ?, NULL, ?)`,
+      );
+      const parse = (v: unknown): Record<string, unknown> => {
+        if (typeof v !== "string") return {};
+        try {
+          const o = JSON.parse(v);
+          return o && typeof o === "object" && !Array.isArray(o) ? o : {};
+        } catch {
+          return {};
+        }
+      };
+      const now = new Date().toISOString().slice(0, 19);
+      for (const r of rows) {
+        const u = parse(r.user_raw);
+        const m = parse(r.member_raw);
+        const rate = Number(m.billableRate ?? m.rate ?? u.billableRate ?? 0);
+        if (!(Number.isFinite(rate) && rate > 0)) continue;
+        const projects = Array.isArray(m.assignedProjectIds)
+          ? m.assignedProjectIds
+          : Array.isArray(u.assignedProjectIds)
+            ? u.assignedProjectIds
+            : [];
+        for (const pid of projects) if (String(pid)) insert.run(String(pid), r.user_id, rate, now);
+      }
+    },
+  },
+  {
+    id: 51,
+    name: "notification_alert_indexes",
+    // The daily "not viewed after a week" and "now overdue" alerts (#570) read the emails sent one
+    // to two weeks ago and the invoices due in the last few days: indexed so large books read only
+    // those rows (also in ./schema.ts).
+    up(db) {
+      db.exec(NOTIFICATION_ALERT_INDEXES_SQL);
+    },
+  },
+  {
+    id: 52,
+    name: "document_comment_replies",
+    // Replies to a project discussion post (#608): the post a comment answers, also in
+    // ./schema.ts. Safe to re-run.
+    up(db) {
+      const columns = new Set(
+        (db.prepare(`PRAGMA table_info("document_comments")`).all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      );
+      if (!columns.has("parent_source_id"))
+        db.exec(`ALTER TABLE document_comments ADD COLUMN parent_source_id TEXT`);
+    },
+  },
+  {
+    id: 53,
+    name: "recurring_profile_events",
+    // Recurring template history for Monthly Recurring Revenue by month (#635), also in
+    // ./schema.ts. Backfilled in two statements (cheap on large books): each template started at
+    // its create date with its current amount, and one that isn't active now stopped at its last
+    // update. Only templates with no history yet, so it's safe to re-run.
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS recurring_profile_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          profile_source_id TEXT NOT NULL,
+          event_date TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          active INTEGER NOT NULL,
+          status TEXT,
+          amount TEXT,
+          frequency TEXT,
+          currency_code TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS recurring_profile_events_profile_idx
+          ON recurring_profile_events (profile_source_id, event_date);
+      `);
+      const now = new Date().toISOString();
+      const today = now.slice(0, 10);
+      const day = (col: string) =>
+        `CASE WHEN ${col} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' THEN substr(${col}, 1, 10) END`;
+      const start = `coalesce(${day("create_date")}, min(coalesce(${day("updated_at")}, '${today}'), '${today}'))`;
+      const fresh = `NOT EXISTS (SELECT 1 FROM recurring_profile_events e WHERE e.profile_source_id = recurring_profiles.source_id)`;
+      db.prepare(
+        `INSERT INTO recurring_profile_events
+           (profile_source_id, event_date, kind, active, status, amount, frequency, currency_code, created_at)
+         SELECT source_id, ${start}, 'started', 1, status, amount, frequency, currency_code, ?
+         FROM recurring_profiles WHERE ${fresh}`,
+      ).run(now);
+      // The stop of each inactive template just backfilled.
+      db.prepare(
+        `INSERT INTO recurring_profile_events
+           (profile_source_id, event_date, kind, active, status, amount, frequency, currency_code, created_at)
+         SELECT source_id,
+           max(${start}, min(coalesce(${day("updated_at")}, '${today}'), '${today}')),
+           CASE WHEN lower(coalesce(status, '')) LIKE '%paus%' THEN 'paused' ELSE 'stopped' END,
+           0, status, amount, frequency, currency_code, ?
+         FROM recurring_profiles
+         WHERE NOT ${ACTIVE_RECURRING_SQL}
+           AND source_id IN (SELECT profile_source_id FROM recurring_profile_events
+                             WHERE created_at = ? AND kind = 'started')`,
+      ).run(now, now);
+    },
+  },
+  {
+    id: 54,
+    name: "bank_transaction_match_records",
+    // The records of a bank transaction matched to several (also in ./schema.ts). Safe to re-run.
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bank_transaction_match_records (
+          match_type TEXT NOT NULL,
+          match_source_id TEXT NOT NULL,
+          bank_transaction_source_id TEXT NOT NULL
+            REFERENCES bank_transaction_matches(bank_transaction_source_id) ON DELETE CASCADE,
+          PRIMARY KEY (match_type, match_source_id)
+        );
+        CREATE INDEX IF NOT EXISTS bank_transaction_match_records_transaction_idx
+          ON bank_transaction_match_records (bank_transaction_source_id);
+      `);
+    },
+  },
+  {
+    id: 55,
+    name: "project_member_rate_currency",
+    // A project's team member billable rate keeps its currency (#756), so a USD rate is never billed
+    // as yen after the project's client changes. Existing rows came from profile rates or Team Rates
+    // in the base currency, so null (= base currency) is right for them (also in ./schema.ts).
+    up(db) {
+      const columns = new Set(
+        (
+          db.prepare(`PRAGMA table_info("project_member_rates")`).all() as Array<{ name: string }>
+        ).map((row) => row.name),
+      );
+      if (!columns.has("currency_code"))
+        db.exec(`ALTER TABLE project_member_rates ADD COLUMN currency_code TEXT`);
+    },
+  },
+  {
+    id: 56,
+    name: "bank_connection_ledger_account",
+    // The ledger account each bank account and credit card posts to (null: the Cash account, as
+    // before, so no books change on upgrade), also in ./schema.ts. Safe to re-run.
+    up(db) {
+      const columns = new Set(
+        (db.prepare(`PRAGMA table_info("bank_connections")`).all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      );
+      if (!columns.has("account_source_id"))
+        db.exec(`ALTER TABLE bank_connections ADD COLUMN account_source_id TEXT`);
+    },
+  },
+  {
+    id: 57,
+    name: "client_source_id_indexes",
+    // Indexes client_source_id on linked tables that lacked one (also in ./schema.ts). Safe to re-run.
+    up(db) {
+      db.exec(CLIENT_SOURCE_ID_INDEXES_SQL);
+    },
+  },
+  {
+    id: 58,
+    name: "minor_units_from_currency_table",
+    // Tax payments and bank reconciliations kept integer amounts in the decimals the runtime's Intl
+    // reports, which for HUF, IQD, COP, IDR and others (0) aren't the ones invoices keep (2, IQD 3).
+    // They now use the currency table (moneyDecimals), so each stored integer is rescaled from what
+    // this runtime read it as: every amount shows as it did before the upgrade.
+    // Set-based: one UPDATE per table per changed currency, the code its one bound parameter, exact integer
+    // arithmetic (no row is read into memory), and run once like every migration (in a transaction
+    // with its schema_migrations row). Currencies whose decimals don't change are never touched.
+    up(db) {
+      const codes = (
+        db
+          .prepare(
+            `SELECT currency_code AS code FROM tax_payments
+             UNION SELECT currency_code AS code FROM bank_reconciliations`,
+          )
+          .all() as Array<{ code: string | null }>
+      ).map((row) => row.code);
+      for (const code of codes) {
+        if (code == null) continue;
+        const from = intlCurrencyDecimals(code);
+        const to = moneyDecimals(code);
+        if (from === to) continue;
+        const factor = 10 ** Math.abs(to - from);
+        // More decimals: multiply (exact). Fewer (no current currency, but in case a runtime's Intl
+        // ever reports more than the table): divide, rounding half away from zero like parseScaled.
+        // The factor is a power of ten this code computed (10, 100 or 1000), so it's inlined.
+        const scaled = (col: string) =>
+          to > from
+            ? `${col} * ${factor}`
+            : `(${col} + CASE WHEN ${col} < 0 THEN ${-(factor / 2)} ELSE ${factor / 2} END) / ${factor}`;
+        db.prepare(
+          `UPDATE tax_payments SET amount_minor = ${scaled("amount_minor")} WHERE currency_code = ?`,
+        ).run(code);
+        db.prepare(
+          `UPDATE bank_reconciliation_items SET amount_minor = ${scaled("amount_minor")}
+           WHERE reconciliation_source_id IN
+             (SELECT source_id FROM bank_reconciliations WHERE currency_code = ?)`,
+        ).run(code);
+        db.prepare(
+          `UPDATE bank_reconciliations
+           SET opening_balance_minor = ${scaled("opening_balance_minor")},
+               ending_balance_minor = ${scaled("ending_balance_minor")}
+           WHERE currency_code = ?`,
+        ).run(code);
+      }
+    },
+  },
+  {
+    id: 59,
+    name: "link_agreement_images",
+    // Images pasted into agreements and agreement templates were left unlinked, so the unlinked
+    // image purge deleted them a week later and sent agreements no longer matched their
+    // fingerprint. Saving now links them (relation `inline-image`); this links the ones still
+    // stored. Existing links are kept; safe to re-run.
+    up(db) {
+      const rows = db
+        .prepare(
+          `SELECT 'agreement' AS type, source_id, body_html || COALESCE(content_html, '') AS html
+             FROM agreements WHERE deleted_at IS NULL AND body_html || COALESCE(content_html, '') LIKE '%data-file-id%'
+           UNION ALL
+           SELECT 'agreement_template', source_id, body_html
+             FROM agreement_templates WHERE deleted_at IS NULL AND body_html LIKE '%data-file-id%'`,
+        )
+        .all() as Array<{ type: string; source_id: string; html: string }>;
+      const fileExists = db.prepare("SELECT 1 FROM files WHERE source_id = ?");
+      const linked = db.prepare(
+        "SELECT 1 FROM file_links WHERE file_source_id = ? AND entity_type = ? AND entity_source_id = ? AND relation = 'inline-image'",
+      );
+      const link = db.prepare(
+        "INSERT INTO file_links (file_source_id, entity_type, entity_source_id, relation) VALUES (?, ?, ?, 'inline-image')",
+      );
+      for (const row of rows)
+        for (const id of richTextFileIds(row.html)) {
+          if (fileExists.all(id).length === 0) continue;
+          if (linked.all(id, row.type, row.source_id).length > 0) continue;
+          link.run(id, row.type, row.source_id);
+        }
+    },
+  },
 ];
+
+/** Migration 57's indexes (also in ./schema.ts). */
+export const CLIENT_SOURCE_ID_INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS sent_emails_client_idx ON sent_emails (client_source_id);
+  CREATE INDEX IF NOT EXISTS online_payment_orders_client_idx ON online_payment_orders (client_source_id);
+  CREATE INDEX IF NOT EXISTS other_incomes_client_idx ON other_incomes (client_source_id);
+  CREATE INDEX IF NOT EXISTS projects_client_idx ON projects (client_source_id);
+  CREATE INDEX IF NOT EXISTS journal_entry_details_client_idx ON journal_entry_details (client_source_id);
+  CREATE INDEX IF NOT EXISTS recurring_profiles_client_idx ON recurring_profiles (client_source_id);
+  CREATE INDEX IF NOT EXISTS retainers_client_idx ON retainers (client_source_id);
+  CREATE INDEX IF NOT EXISTS notification_emails_client_idx ON notification_emails (client_source_id);
+  CREATE INDEX IF NOT EXISTS document_comments_client_idx ON document_comments (client_source_id);
+  CREATE INDEX IF NOT EXISTS mileage_trips_client_idx ON mileage_trips (client_source_id);
+`;
+
+/** Migration 51's indexes (also in ./schema.ts). */
+export const NOTIFICATION_ALERT_INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS sent_emails_sent_at_idx ON sent_emails (sent_at);
+  CREATE INDEX IF NOT EXISTS invoices_due_date_idx ON invoices (due_date);
+`;
+
+/** Migration 48's index (also in ./schema.ts). */
+export const INVOICE_REMINDERS_INDEX_SQL = `
+  CREATE INDEX IF NOT EXISTS invoices_reminders_idx ON invoices (due_date)
+    WHERE ${INVOICE_REMINDERS_WHERE_SQL};
+`;
+
+/** Migration 46's indexes (also in ./schema.ts). */
+export const DOCUMENT_NUMBER_INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS invoices_number_idx ON invoices (invoice_number);
+  CREATE INDEX IF NOT EXISTS estimates_number_idx ON estimates (estimate_number);
+`;
+
+/**
+ * Migration 45: the labels FreshBooks shows for its other-income category keys.
+ * https://www.freshbooks.com/api/other-income. Kept here so it stays what the migration ran.
+ */
+export const FRESHBOOKS_OTHER_INCOME_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  advertising: "Advertising & Affiliate Income",
+  in_person_sales: "In-Person Sales",
+  online_sales: "Online Sales",
+  rentals: "Rental Income",
+  other: "Other",
+};
+
+/** Migration 43's indexes (also in ./schema.ts). Each is `IF NOT EXISTS`, so safe to re-run. */
+export const LARGE_BOOKS_INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS invoices_client_idx ON invoices (client_source_id);
+  CREATE INDEX IF NOT EXISTS invoices_create_date_idx ON invoices (create_date);
+  CREATE INDEX IF NOT EXISTS payments_invoice_idx ON payments (invoice_source_id);
+  CREATE INDEX IF NOT EXISTS payments_client_idx ON payments (client_source_id);
+  CREATE INDEX IF NOT EXISTS payments_date_idx ON payments (date);
+  CREATE INDEX IF NOT EXISTS estimates_client_idx ON estimates (client_source_id);
+  CREATE INDEX IF NOT EXISTS expenses_date_idx ON expenses (date);
+  CREATE INDEX IF NOT EXISTS expenses_client_idx ON expenses (client_source_id);
+  CREATE INDEX IF NOT EXISTS expenses_category_idx ON expenses (category_source_id);
+  CREATE INDEX IF NOT EXISTS expenses_project_idx ON expenses (project_source_id);
+  CREATE INDEX IF NOT EXISTS expenses_invoice_idx ON expenses (invoice_source_id);
+  CREATE INDEX IF NOT EXISTS expenses_transaction_idx ON expenses (transaction_source_id);
+  CREATE INDEX IF NOT EXISTS expense_attachments_expense_idx ON expense_attachments (expense_source_id);
+  CREATE INDEX IF NOT EXISTS time_entries_project_idx ON time_entries (project_source_id);
+  CREATE INDEX IF NOT EXISTS time_entries_client_idx ON time_entries (client_source_id);
+  CREATE INDEX IF NOT EXISTS time_entries_invoice_idx ON time_entries (invoice_source_id);
+  CREATE INDEX IF NOT EXISTS time_entries_started_idx ON time_entries (started_at);
+  CREATE INDEX IF NOT EXISTS bills_vendor_idx ON bills (vendor_source_id);
+  CREATE INDEX IF NOT EXISTS bill_lines_bill_idx ON bill_lines (bill_source_id);
+  CREATE INDEX IF NOT EXISTS bill_payments_bill_idx ON bill_payments (bill_source_id);
+  CREATE INDEX IF NOT EXISTS credit_notes_client_idx ON credit_notes (client_source_id);
+  CREATE INDEX IF NOT EXISTS recurring_runs_invoice_idx ON recurring_runs (invoice_source_id);
+  CREATE INDEX IF NOT EXISTS bank_transactions_connection_idx ON bank_transactions (bank_connection_source_id, date);
+  CREATE INDEX IF NOT EXISTS bank_transactions_expense_idx ON bank_transactions (matched_expense_source_id);
+  CREATE INDEX IF NOT EXISTS sent_emails_entity_idx ON sent_emails (entity_type, entity_source_id);
+  CREATE INDEX IF NOT EXISTS app_events_received_idx ON app_events (received_at);
+`;
 
 const CATEGORIZER_ID = "expense-categorizer";
 const LEGACY_CATEGORIZER_ID = /^[a-z0-9]+-expense-categorizer$/;
@@ -1126,7 +2140,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
  * Bring a database up to the latest schema version. Idempotent and safe to call
  * on every startup. Returns the names of migrations applied by this call.
  */
-export function migrateDatabase(db: MigratableDatabase): string[] {
+export function migrateDatabase(
+  db: MigratableDatabase,
+  /**
+   * `transaction: false` when the caller already holds a transaction (a file restore runs the
+   * migrations inside its commit, so the restored data is never served un-migrated): each migration
+   * then runs in the caller's transaction instead of its own.
+   */
+  { transaction = true }: { transaction?: boolean } = {},
+): string[] {
   db.exec(MIGRATIONS_TABLE_SQL);
   const done = new Set(
     (db.prepare("SELECT id FROM schema_migrations").all() as Array<{ id: number }>).map((row) =>
@@ -1136,15 +2158,16 @@ export function migrateDatabase(db: MigratableDatabase): string[] {
   const applied: string[] = [];
   for (const migration of MIGRATIONS) {
     if (done.has(migration.id)) continue;
-    const run = db.transaction(() => {
+    const apply = () => {
       migration.up(db);
       db.prepare("INSERT INTO schema_migrations (id, name, applied_at) VALUES (?, ?, ?)").run(
         migration.id,
         migration.name,
         new Date().toISOString(),
       );
-    });
-    run();
+    };
+    if (transaction) db.transaction(apply)();
+    else apply();
     applied.push(`${migration.id}_${migration.name}`);
   }
   return applied;

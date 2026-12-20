@@ -5,6 +5,7 @@
 import type { z } from "zod";
 import { fileResponseHeaders, MAX_UPLOAD_BYTES } from "../file-storage";
 import { ApiError, opResponse, UPLOAD_BODY_LIMIT } from "../rpc";
+import { BodyTooLargeError, readLimitedBytes } from "../request-body";
 import { StatementInput } from "./domain-banking";
 import { TOO_LARGE_ERROR, UploadInput } from "./domain-files";
 import type { DocumentResult } from "./domain-reporting";
@@ -62,6 +63,15 @@ export function documentResponse(result: OpResult<DocumentResult>): Response {
       },
     });
   }
+  if (doc.kind === "json") {
+    return new Response(JSON.stringify({ data: doc.data }), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "private, no-store",
+      },
+    });
+  }
   return new Response(doc.html, {
     status: 200,
     headers: { "Content-Type": "text/html; charset=UTF-8", "Content-Security-Policy": doc.csp },
@@ -86,29 +96,12 @@ export async function readBodyBytes(
   maxBytes: number,
   tooLarge = "Request body is too large",
 ): Promise<Uint8Array> {
-  if (Number(request.headers.get("content-length") ?? "0") > maxBytes)
-    throw new ApiError(413, tooLarge);
-  if (!request.body) return new Uint8Array();
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw new ApiError(413, tooLarge);
-    }
-    chunks.push(value);
+  try {
+    return await readLimitedBytes(request, maxBytes, tooLarge);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw new ApiError(413, err.message);
+    throw err;
   }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
-  }
-  return out;
 }
 
 export function isMultipart(request: Request): boolean {
@@ -214,6 +207,12 @@ export async function readUpload(request: Request): Promise<z.infer<typeof Uploa
   });
 }
 
+/** importFrom of a statement import: omitted (the account's start date), or a date, or "" / null for none. */
+function optionalDate(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 /**
  * POST /api/banking/parse-preview and /import-statement: a multipart form (`file` or `statement`, or
  * `content`) or JSON (`content`, `csv`, `ofx` or `base64`), plus the statement options.
@@ -240,6 +239,8 @@ export async function readStatement(request: Request): Promise<StatementInput> {
       accountName: field(form.get("accountName")),
       defaultCurrency: field(form.get("defaultCurrency")),
       autoConvertExpenses: auto !== null ? auto !== "false" && auto !== "0" : true,
+      amountSign: field(form.get("amountSign")) as StatementInput["amountSign"],
+      importFrom: optionalDate(field(form.get("importFrom"))),
     };
   } else {
     const body = parseJsonObject(raw);
@@ -258,6 +259,8 @@ export async function readStatement(request: Request): Promise<StatementInput> {
       defaultCurrency: textOf(body.defaultCurrency ?? body.currencyCode),
       autoConvertExpenses:
         body.autoConvertExpenses !== undefined ? Boolean(body.autoConvertExpenses) : true,
+      amountSign: textOf(body.amountSign) as StatementInput["amountSign"],
+      importFrom: optionalDate(body.importFrom),
     };
   }
   const parsed = StatementInput.safeParse(input);

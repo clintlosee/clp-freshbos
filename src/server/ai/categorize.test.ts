@@ -17,7 +17,8 @@ import {
   scrubDescription,
   testAiCategorizer,
 } from "./categorize";
-import { configureAiBinding } from "./decider";
+import { configureAiBinding, setWorkersAiLocalOnly } from "./decider";
+import { TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import type { WorkersAiBinding } from "./decider";
 
 /** Category names the fake model picks for each merchant. Anything else gets "none". */
@@ -105,7 +106,10 @@ function setup(ai: Record<string, unknown> = { provider: "cloudflare" }) {
   return { ...app, deps: { db: app.db, sqlite: app.sqlite }, addExpense, categoryOf, cat };
 }
 
-afterEach(() => configureAiBinding(null));
+afterEach(() => {
+  configureAiBinding(null);
+  setWorkersAiLocalOnly(false);
+});
 
 describe("AI categorization settings", () => {
   it("is off until a provider is chosen", () => {
@@ -163,6 +167,50 @@ describe("AI categorization settings", () => {
   it("requires the AI binding for Workers AI", async () => {
     const { deps } = setup();
     await expect(categorizeExpenses(deps)).rejects.toThrow(/no AI binding/);
+  });
+});
+
+describe("Workers AI status (Settings → AI)", () => {
+  async function ownerStatus() {
+    const t = setup();
+    const res = await t.request("POST", "/api/setup", {
+      business: TEST_BUSINESS,
+      owner: TEST_OWNER,
+    });
+    expect(res.status).toBe(200);
+    return async () => (await t.request("GET", "/api/expenses/ai/status")).json;
+  }
+
+  it("says Workers AI works when the Worker has the binding", async () => {
+    fakeBinding();
+    const status = await ownerStatus();
+    expect(await status()).toMatchObject({ workersAiAvailable: true, workersAiProblem: null });
+  });
+
+  // Was a bug: the local dev server has an AI binding, but without remote bindings every call
+  // fails, and the status said Workers AI was available until a test run failed.
+  it("warns up front on the local dev server without remote bindings", async () => {
+    fakeBinding();
+    setWorkersAiLocalOnly(true);
+    const status = await ownerStatus();
+    const body = await status();
+    expect(body.workersAiAvailable).toBe(false);
+    expect(body.workersAiProblem).toMatch(/FRESHBOS_REMOTE_BINDINGS=1/);
+    expect(body.problem).toMatch(/local development/);
+  });
+
+  it("learns it from the first call that has to run remotely", async () => {
+    configureAiBinding({
+      async run() {
+        throw new Error("Binding AI needs to be run remotely");
+      },
+    });
+    const status = await ownerStatus();
+    expect((await status()).workersAiAvailable).toBe(true);
+    const t = setup();
+    t.addExpense("Acme Hosting");
+    await categorizeExpenses(t.deps).catch(() => undefined);
+    expect((await status()).workersAiAvailable).toBe(false);
   });
 });
 
@@ -424,10 +472,13 @@ describe("hidden categories", () => {
 
   it("drop out of suggestions made before they were hidden", async () => {
     fakeBinding();
-    const { deps, db, addExpense, cat, categoryOf, sqlite } = setup({
+    const { deps, db, addExpense, cat, categoryOf, sqlite, request } = setup({
       provider: "cloudflare",
       autoApplyThreshold: 99,
     });
+    expect(
+      (await request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER })).status,
+    ).toBe(200);
     const flight = addExpense("Globex Air");
     await categorizeExpenses(deps);
     expect(listSuggestions(sqlite)[0].categoryName).toBe("Travel");
@@ -436,8 +487,17 @@ describe("hidden categories", () => {
       categorySourceId: null,
       categoryName: null,
     });
-    expect(acceptSuggestion(deps, flight)).toBe(false);
+    const accept = (categorySourceId?: string) =>
+      request("POST", `/api/expenses/ai/suggestions/${flight}`, {
+        action: "accept",
+        categorySourceId,
+      });
+    expect((await accept()).status).toBe(404);
+    expect((await accept(cat("Travel"))).status).toBe(404);
     expect(categoryOf(flight)).toBeNull();
+    expect(listSuggestions(sqlite)).toHaveLength(1);
+    expect((await accept(cat("Office Supplies"))).status).toBe(200);
+    expect(categoryOf(flight)).toBe("Office Supplies");
   });
 
   it("are never suggested by the rule-based categorizer, from history or keywords", () => {

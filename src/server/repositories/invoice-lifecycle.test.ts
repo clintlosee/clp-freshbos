@@ -13,6 +13,7 @@ import {
   deleteTypedResource,
   executeResourceAction,
   getResource,
+  listResources,
   updateTypedResource,
 } from "./resources";
 
@@ -189,7 +190,7 @@ describe("invoice totals", () => {
     expect(capped.amount).toBe("0.00");
   });
 
-  it("supports negative (credit) lines and never produces a negative total", () => {
+  it("supports negative (credit) lines and refuses a total below zero", () => {
     const db = setup();
     const withCredit = newInvoice(db, {
       lines: [
@@ -199,8 +200,17 @@ describe("invoice totals", () => {
     });
     expect(withCredit.amount).toBe("75.00");
 
-    const allCredit = newInvoice(db, { lines: [{ name: "Refund", qty: 1, unitCost: -10 }] });
-    expect(allCredit.amount).toBe("0.00");
+    // A total below zero would be stored as 0.00 and no longer match its lines (#269).
+    expect(() => newInvoice(db, { lines: [{ name: "Refund", qty: 1, unitCost: -10 }] })).toThrow(
+      "The total can't be less than zero (the lines come to -10.00)",
+    );
+    const writtenOff = newInvoice(db, {
+      lines: [
+        { name: "Work", qty: 1, unitCost: 100 },
+        { name: "Bad debt", qty: 1, unitCost: -100 },
+      ],
+    });
+    expect(writtenOff.amount).toBe("0.00");
   });
 
   it("drops empty lines and turns a bare amount into a single line", () => {
@@ -265,7 +275,11 @@ describe("invoice totals", () => {
 describe("invoice status", () => {
   it("starts as a draft unless created as sent; a sent invoice past its due date is overdue", () => {
     const db = setup();
-    const draft = newInvoice(db, { dueDate: PAST, lines: [{ name: "A", qty: 1, unitCost: 10 }] });
+    const draft = newInvoice(db, {
+      createDate: PAST,
+      dueDate: PAST,
+      lines: [{ name: "A", qty: 1, unitCost: 10 }],
+    });
     expect([draft.status, draft.v3Status, draft.displayStatus, draft.paymentStatus]).toEqual([
       "draft",
       "draft",
@@ -420,15 +434,49 @@ describe("invoice status", () => {
 
     deleteTypedResource(db, "payments", p.sourceId);
     deleteTypedResource(db, "invoices", inv.sourceId);
-    expect([invoice(db, inv.sourceId).visibilityState, invoice(db, inv.sourceId).status]).toEqual([
-      1,
-      "deleted",
-    ]);
+    // Its display status says deleted too, not "sent" (#763).
+    expect([
+      invoice(db, inv.sourceId).visibilityState,
+      invoice(db, inv.sourceId).status,
+      invoice(db, inv.sourceId).displayStatus,
+    ]).toEqual([1, "deleted", "deleted"]);
 
     await executeResourceAction(db, "invoices", inv.sourceId, "undelete");
     const back = invoice(db, inv.sourceId);
     expect(back.visibilityState).toBe(0);
     expect(back.status).toBe("sent");
+    expect(back.displayStatus).toBe("sent");
+  });
+
+  it("lists deleted invoices and estimates on their own, and restore brings them back as they were", async () => {
+    const db = setup();
+    const c = newClient(db);
+    const inv = newInvoice(db, {
+      clientSourceId: c.sourceId,
+      status: "sent",
+      dueDate: FUTURE,
+      lines: [{ name: "A", qty: 1, unitCost: 50 }],
+    });
+    const est = any(createTypedResource(db, "estimates", { lines: [{ name: "B", unitCost: 5 }] }));
+    deleteTypedResource(db, "invoices", inv.sourceId);
+    deleteTypedResource(db, "estimates", est.sourceId);
+    const ids = (resource: "invoices" | "estimates", visibilityState?: string) =>
+      (listResources(db, resource, undefined, { visibilityState }) as any[]).map((r) => r.sourceId);
+    expect(ids("invoices")).not.toContain(inv.sourceId);
+    expect(ids("invoices", "2")).not.toContain(inv.sourceId);
+    expect(ids("invoices", "1")).toEqual([inv.sourceId]);
+    expect(ids("estimates", "1")).toEqual([est.sourceId]);
+
+    // The list's Restore uses the restore action for archived and deleted documents alike.
+    await executeResourceAction(db, "invoices", inv.sourceId, "restore");
+    await executeResourceAction(db, "estimates", est.sourceId, "restore");
+    expect([invoice(db, inv.sourceId).visibilityState, invoice(db, inv.sourceId).status]).toEqual([
+      0,
+      "sent",
+    ]);
+    expect(ids("invoices")).toContain(inv.sourceId);
+    expect(ids("estimates")).toContain(est.sourceId);
+    expect(any(getResource(db, "estimates", est.sourceId)).status).not.toBe("deleted");
   });
 });
 
@@ -450,7 +498,7 @@ describe("payments", () => {
     expect(invoice(db, inv.sourceId).paidAmount).toBe("5.00");
   });
 
-  it("rounds the stored amount to the cent and inherits the invoice's currency and client", () => {
+  it("refuses a third decimal (it would be shown one way and stored another) and inherits the invoice's currency and client", () => {
     const db = setup("USD");
     const c = newClient(db, { currencyCode: "CAD" });
     const inv = newInvoice(db, {
@@ -458,7 +506,10 @@ describe("payments", () => {
       status: "sent",
       lines: [{ name: "A", qty: 1, unitCost: 10 }],
     });
-    const p = pay(db, { invoiceSourceId: inv.sourceId, amount: "3.335" });
+    expect(() => pay(db, { invoiceSourceId: inv.sourceId, amount: "3.335" })).toThrow(
+      /2 decimal places/,
+    );
+    const p = pay(db, { invoiceSourceId: inv.sourceId, amount: "3.34" });
     expect(p.amount).toBe("3.34");
     expect(p.currencyCode).toBe("CAD");
     expect(p.clientSourceId).toBe(c.sourceId);
@@ -580,10 +631,16 @@ describe("credit notes", () => {
       dueDate: FUTURE,
       lines: [{ name: "B", qty: 1, unitCost: 50 }],
     });
+    // Asking for more than is left is refused, not cut down; without an amount, what's left is used.
+    await expect(
+      executeResourceAction(db, "creditNotes", cn.sourceId, "apply_credit", {
+        invoiceSourceId: inv2.sourceId,
+        amount: 999,
+      }),
+    ).rejects.toThrow(/The credit only has 10.00 remaining/);
     const res2 = any(
       await executeResourceAction(db, "creditNotes", cn.sourceId, "apply_credit", {
         invoiceSourceId: inv2.sourceId,
-        amount: 999,
       }),
     );
     expect(res2.payment.amount).toBe("10.00");
@@ -729,17 +786,68 @@ describe("estimates", () => {
     expect(res.estimate.uiStatus).toBe("invoiced");
   });
 
+  it("keeps a fixed discount, the deposit and each line's saved item when converted or duplicated", async () => {
+    const db = setup();
+    const c = newClient(db);
+    const item = any(createTypedResource(db, "items", { name: "Widget", unitCost: 100 }));
+    // 5 × 100 = 500 − 50 = 450, + 8.5% = 38.25 -> 488.25; 20% deposit = 97.65.
+    const est = any(
+      createTypedResource(db, "estimates", {
+        clientSourceId: c.sourceId,
+        discountTotal: 50,
+        depositPercent: 20,
+        lines: [
+          {
+            name: "Widget",
+            qty: 5,
+            unitCost: 100,
+            taxName1: "Sales Tax",
+            taxPercent1: 8.5,
+            itemSourceId: item.sourceId,
+          },
+        ],
+      }),
+    );
+    expect([est.amount, est.discountTotal]).toEqual(["488.25", "-50.00"]);
+
+    const dupEst = any(await executeResourceAction(db, "estimates", est.sourceId, "duplicate"));
+    const estCopy = any(getResource(db, "estimates", dupEst.sourceId));
+    expect([estCopy.amount, estCopy.discountTotal]).toEqual(["488.25", "-50.00"]);
+    expect(estCopy.lines[0].itemSourceId).toBe(item.sourceId);
+
+    const conv = any(
+      await executeResourceAction(db, "estimates", est.sourceId, "convert_to_invoice"),
+    );
+    expect([conv.data.amount, conv.data.discountTotal, conv.data.depositAmount]).toEqual([
+      "488.25",
+      "-50.00",
+      "97.65",
+    ]);
+    expect(conv.data.lines[0].itemSourceId).toBe(item.sourceId);
+
+    const dupInv = any(
+      await executeResourceAction(db, "invoices", conv.invoiceSourceId, "duplicate"),
+    );
+    const invCopy = invoice(db, dupInv.sourceId);
+    expect([invCopy.amount, invCopy.discountTotal]).toEqual(["488.25", "-50.00"]);
+    expect(invCopy.lines[0].itemSourceId).toBe(item.sourceId);
+  });
+
   it("accept and decline record the decision in the audit log", async () => {
     const db = setup();
-    const est = any(createTypedResource(db, "estimates", { lines }));
-    const acc = any(await executeResourceAction(db, "estimates", est.sourceId, "accept"));
-    expect([acc.data.accepted, acc.data.uiStatus]).toEqual([true, "accepted"]);
+    const est = any(createTypedResource(db, "estimates", { lines, status: "sent" }));
     const dec = any(await executeResourceAction(db, "estimates", est.sourceId, "decline"));
     expect([dec.data.accepted, dec.data.uiStatus]).toEqual([false, "declined"]);
-    expect(dec.data.auditLogsJson.map((l: any) => l.event).slice(-2)).toEqual([
-      "Accepted",
+    const acc = any(await executeResourceAction(db, "estimates", est.sourceId, "accept"));
+    expect([acc.data.accepted, acc.data.uiStatus]).toEqual([true, "accepted"]);
+    expect(acc.data.auditLogsJson.map((l: any) => l.event).slice(-2)).toEqual([
       "Declined",
+      "Accepted",
     ]);
+    // FreshBooks has no unaccept (#509): an accepted estimate can't be declined.
+    await expect(executeResourceAction(db, "estimates", est.sourceId, "decline")).rejects.toThrow(
+      /accepted/,
+    );
   });
 });
 
@@ -786,6 +894,26 @@ describe("recurring profiles", () => {
 });
 
 describe("deposit requested", () => {
+  it("shows an estimate's deposit in the same fields as an invoice's", () => {
+    const db = setup();
+    const pct = any(
+      createTypedResource(db, "estimates", {
+        depositPercent: 20,
+        lines: [{ name: "Work", qty: 1, unitCost: 488.25 }],
+      }),
+    );
+    expect([pct.depositPercentage, pct.depositAmount]).toEqual(["20", "97.65"]);
+    const flat = any(
+      createTypedResource(db, "estimates", {
+        depositAmount: 30,
+        lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+      }),
+    );
+    expect([flat.depositPercentage, flat.depositAmount]).toEqual([null, "30.00"]);
+    const none = any(createTypedResource(db, "estimates", { lines: [{ name: "W", unitCost: 1 }] }));
+    expect([none.depositPercentage, none.depositAmount]).toEqual([null, null]);
+  });
+
   it("keeps the editor's deposit on an invoice through create and update", () => {
     const db = setup();
     // 50% of 200.00 = 100.00; the editor sends both, as forms.tsx does.
@@ -980,5 +1108,35 @@ describe("deposit requested", () => {
     expect(invoice(db, inv.sourceId).rawJson).toMatchObject({ allowPartialPayments: false });
     updateTypedResource(db, "invoices", inv.sourceId, { allowPartialPayments: null });
     expect(invoice(db, inv.sourceId).rawJson).not.toHaveProperty("allowPartialPayments");
+  });
+});
+
+describe("invoice dates and totals (#269)", () => {
+  it("refuses a due date before the date of issue, on create and on update", () => {
+    const db = setup();
+    const lines = [{ name: "A", qty: 1, unitCost: 10 }];
+    expect(() =>
+      newInvoice(db, { createDate: "2026-06-01", dueDate: "2026-01-01", lines }),
+    ).toThrow("The due date can't be before the date of issue");
+    const inv = newInvoice(db, { createDate: "2026-06-01", dueDate: "2026-06-15", lines });
+    expect(() =>
+      updateTypedResource(db, "invoices", inv.sourceId, { dueDate: "2026-05-31" }),
+    ).toThrow("The due date can't be before the date of issue");
+    expect(() =>
+      updateTypedResource(db, "invoices", inv.sourceId, { createDate: "2026-07-01" }),
+    ).toThrow("The due date can't be before the date of issue");
+    // The same day is fine.
+    const same = any(updateTypedResource(db, "invoices", inv.sourceId, { dueDate: "2026-06-01" }));
+    expect(same.dueDate).toBe("2026-06-01");
+  });
+
+  it("refuses edited lines that total below zero", () => {
+    const db = setup();
+    const inv = newInvoice(db, { lines: [{ name: "Work", qty: 1, unitCost: 100 }] });
+    expect(() =>
+      updateTypedResource(db, "invoices", inv.sourceId, {
+        lines: [{ name: "Refund", qty: 1, unitCost: -200, taxName1: "GST", taxPercent1: 5 }],
+      }),
+    ).toThrow("the lines come to -210.00");
   });
 });

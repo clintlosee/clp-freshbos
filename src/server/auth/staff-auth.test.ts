@@ -7,6 +7,7 @@ import { createHash, createHmac } from "node:crypto";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { hashPassword, sha256Hex } from "../security/passwords";
 import { ensureAuthTables } from "../services/auth-store";
+import { TWO_FACTOR_MAX_FAILURES } from "./handler";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 
 type App = ReturnType<typeof createTestApp>;
@@ -33,7 +34,9 @@ async function setupOwner() {
 
 function ownerId(app: App): string {
   return (
-    app.sqlite.prepare("SELECT id FROM auth_user WHERE email = ?").get(TEST_OWNER.email) as {
+    app.directory.sqlite
+      .prepare("SELECT id FROM auth_user WHERE email = ?")
+      .get(TEST_OWNER.email) as {
       id: string;
     }
   ).id;
@@ -65,19 +68,21 @@ function totp(base32: string, at = Date.now()): string {
 
 describe("staff sign-in on Better Auth", () => {
   it("signs in with a password stored before the move to Better Auth", async () => {
-    const app = await setupOwner();
-    const id = ownerId(app);
+    const older = await setupOwner();
+    const id = ownerId(older);
     // An older install: the password lives in auth_credentials, Better Auth has none yet.
-    app.sqlite.prepare("DELETE FROM auth_account WHERE user_id = ?").run(id);
-    app.sqlite
+    older.sqlite
       .prepare(
         "INSERT OR REPLACE INTO auth_credentials (user_source_id, password_hash, updated_at) VALUES (?, ?, ?)",
       )
       .run(id, hashPassword("an-older-password-1"), new Date().toISOString());
-    ensureAuthTables(app.sqlite); // startup copies it across
-    app.setCookie("");
+    ensureAuthTables(older.sqlite); // startup copies it across
+    // This version's first start on that database copies it to a new directory.
+    const app = createTestApp({}, { database: older });
     expect((await login(app, "an-older-password-1")).status).toBe(200);
     expect((await app.request("GET", "/api/auth/session")).json.authenticated).toBe(true);
+    older.close();
+    t = app;
   });
 
   it("upgrades a legacy SHA-256 password on sign-in", async () => {
@@ -85,12 +90,12 @@ describe("staff sign-in on Better Auth", () => {
     const id = ownerId(app);
     const salt = "s9";
     const hex = createHash("sha256").update(`${salt}:legacy-pass-42:freshbos-v1`).digest("hex");
-    app.sqlite
+    app.directory.sqlite
       .prepare("UPDATE auth_account SET password = ? WHERE user_id = ?")
       .run(`legacy-sha256$${salt}$${hex}`, id);
     app.setCookie("");
     expect((await login(app, "legacy-pass-42")).status).toBe(200);
-    const stored = app.sqlite
+    const stored = app.directory.sqlite
       .prepare("SELECT password FROM auth_account WHERE user_id = ?")
       .get(id) as { password: string };
     expect(stored.password.startsWith("scrypt$")).toBe(true);
@@ -152,7 +157,7 @@ describe("two-factor authentication", () => {
     expect(backupCodes.length).toBeGreaterThan(5);
     // Not on until the first code is confirmed.
     expect(
-      (app.sqlite.prepare("SELECT two_factor_enabled FROM auth_user").get() as any)
+      (app.directory.sqlite.prepare("SELECT two_factor_enabled FROM auth_user").get() as any)
         .two_factor_enabled,
     ).toBeFalsy();
     const confirmed = await app.request(
@@ -169,7 +174,7 @@ describe("two-factor authentication", () => {
     const app = await setupOwner();
     const { secret } = await enableTwoFactor(app);
     // The secret isn't kept in plain text.
-    const stored = app.sqlite.prepare("SELECT secret FROM auth_two_factor").get() as {
+    const stored = app.directory.sqlite.prepare("SELECT secret FROM auth_two_factor").get() as {
       secret: string;
     };
     expect(stored.secret).not.toContain(secret);
@@ -230,7 +235,7 @@ describe("two-factor authentication", () => {
     await enableTwoFactor(app);
     const id = ownerId(app);
     const { createUserToken } = await import("../services/auth-store");
-    const { token } = createUserToken(app.sqlite, id, "reset");
+    const { token } = createUserToken(app.directory.sqlite, id, "reset");
     app.setCookie("");
     const reset = await app.request("POST", "/api/auth/reset-password", {
       token,
@@ -256,5 +261,127 @@ describe("two-factor authentication", () => {
     app.setCookie("");
     const signIn = await login(app);
     expect(signIn.json.authenticated).toBe(true);
+  });
+
+  it("records turning it on, new backup codes and turning it off in the audit log", async () => {
+    const app = await setupOwner();
+    const events = () =>
+      (
+        app.sqlite
+          .prepare(
+            "SELECT type, payload_json AS p FROM app_events WHERE type LIKE 'auth.two_factor.%' ORDER BY id",
+          )
+          .all() as Array<{ type: string; p: string }>
+      ).map((e) => ({ type: e.type, user: JSON.parse(e.p).userSourceId }));
+    const { secret } = await enableTwoFactor(app);
+    const fresh = await app.request(
+      "POST",
+      "/api/auth/two-factor/generate-backup-codes",
+      { password: TEST_OWNER.password },
+      ip(),
+    );
+    expect(fresh.status).toBe(200);
+    // Signing in with a code is not a change, so it isn't logged as one.
+    app.setCookie("");
+    await login(app);
+    await app.request("POST", "/api/auth/two-factor/verify-totp", { code: totp(secret) }, ip());
+    await app.request(
+      "POST",
+      "/api/auth/two-factor/disable",
+      { password: TEST_OWNER.password },
+      ip(),
+    );
+    const id = ownerId(app);
+    expect(events()).toEqual([
+      { type: "auth.two_factor.enable", user: id },
+      { type: "auth.two_factor.backup_codes", user: id },
+      { type: "auth.two_factor.disable", user: id },
+    ]);
+  });
+
+  it("records two-factor sign-ins (with the method), wrong codes and lockouts", async () => {
+    const app = await setupOwner();
+    const { secret, backupCodes } = await enableTwoFactor(app);
+    const id = ownerId(app);
+    const since = (app.sqlite.prepare("SELECT max(id) AS n FROM app_events").get() as { n: number })
+      .n;
+    const events = () =>
+      (
+        app.sqlite
+          .prepare(
+            "SELECT type, payload_json AS p FROM app_events WHERE id > ? AND type LIKE 'auth.%' ORDER BY id",
+          )
+          .all(since) as Array<{ type: string; p: string }>
+      ).map((e) => {
+        const p = JSON.parse(e.p);
+        return { type: e.type, user: p.userSourceId, method: p.method };
+      });
+
+    app.setCookie("");
+    await login(app);
+    await app.request("POST", "/api/auth/two-factor/verify-totp", { code: totp(secret) }, ip());
+    app.setCookie("");
+    await login(app);
+    await app.request(
+      "POST",
+      "/api/auth/two-factor/verify-backup-code",
+      { code: backupCodes[0] },
+      ip(),
+    );
+    app.setCookie("");
+    await login(app);
+    let last = 0;
+    for (let i = 0; i < 8; i++) {
+      last = (
+        await app.request("POST", "/api/auth/two-factor/verify-totp", { code: "000000" }, ip())
+      ).status;
+    }
+    expect(last).not.toBe(200);
+    const seen = events();
+    expect(seen.slice(0, 2)).toEqual([
+      { type: "auth.login", user: id, method: "totp" },
+      { type: "auth.login", user: id, method: "backup_code" },
+    ]);
+    const after = seen.slice(2);
+    expect(after.some((e) => e.type === "auth.two_factor.failed" && e.user === id)).toBe(true);
+    expect(after.some((e) => e.type === "auth.two_factor.locked" && e.user === id)).toBe(true);
+  });
+
+  it("locks a member's codes after too many wrong ones, across new sign-ins and addresses", async () => {
+    const app = await setupOwner();
+    const { secret } = await enableTwoFactor(app);
+    let wrong = 0;
+    // Each sign-in gets a fresh two_factor cookie (and its own tries); the member's count carries on.
+    while (wrong < TWO_FACTOR_MAX_FAILURES) {
+      app.setCookie("");
+      expect((await login(app)).json.twoFactorRequired).toBe(true);
+      for (let i = 0; i < 3 && wrong < TWO_FACTOR_MAX_FAILURES; i++, wrong++) {
+        const res = await app.request(
+          "POST",
+          "/api/auth/two-factor/verify-totp",
+          { code: "000000" },
+          ip(),
+        );
+        expect(res.status).not.toBe(200);
+      }
+    }
+    app.setCookie("");
+    expect((await login(app)).json.twoFactorRequired).toBe(true);
+    const locked = await app.request(
+      "POST",
+      "/api/auth/two-factor/verify-totp",
+      { code: totp(secret) },
+      ip(),
+    );
+    expect(locked.status).toBe(429);
+    expect(app.getCookie()).not.toContain("freshbos_session=");
+    // Backup codes are locked too.
+    const backup = await app.request(
+      "POST",
+      "/api/auth/two-factor/verify-backup-code",
+      { code: "abcde-fghij" },
+      ip(),
+    );
+    expect(backup.status).toBe(429);
   });
 });

@@ -8,7 +8,9 @@
  * creates, captures or refunds twice. Payments are recorded from PayPal's own answers (the capture
  * Freshbos made) or verified webhooks, never from what the browser says.
  */
-import { formatMinor, parseMinor } from "../shared/money";
+import { gatewayFetch } from "./gateway-fetch";
+import { parseMinor } from "../shared/money";
+import { toPayPalValue } from "../shared/gateway-amounts";
 
 export type PayPalConfig = {
   clientId: string;
@@ -18,14 +20,8 @@ export type PayPalConfig = {
   sandbox: boolean;
 };
 
-/** Currencies PayPal takes without decimals. */
-const ZERO_DECIMAL = new Set(["HUF", "JPY", "TWD"]);
-
-/** An amount as PayPal wants it: a string with the currency's decimals ("12.50", "1250" for JPY). */
-export function toPayPalValue(minor: number, currency: string): string {
-  if (ZERO_DECIMAL.has(currency.toUpperCase())) return String(Math.round(minor / 100));
-  return formatMinor(minor);
-}
+// PayPal's decimals per currency (HUF, JPY and TWD take none) live in shared/gateway-amounts.ts.
+export { toPayPalValue } from "../shared/gateway-amounts";
 
 export function paypalApiBase(config: Pick<PayPalConfig, "sandbox">): string {
   return config.sandbox ? "https://api-m.sandbox.paypal.com" : "https://api-m.paypal.com";
@@ -52,7 +48,7 @@ async function accessToken(config: PayPalConfig): Promise<string> {
   const key = `${config.sandbox ? "sandbox" : "live"}:${config.clientId}`;
   const cached = tokens.get(key);
   if (cached && cached.expiresAt > Date.now() + 60_000) return cached.token;
-  const resp = await fetch(`${paypalApiBase(config)}/v1/oauth2/token`, {
+  const resp = await gatewayFetch("PayPal", `${paypalApiBase(config)}/v1/oauth2/token`, {
     method: "POST",
     headers: {
       Authorization: basicAuth(config),
@@ -61,7 +57,7 @@ async function accessToken(config: PayPalConfig): Promise<string> {
     },
     body: "grant_type=client_credentials",
   });
-  const json = (await resp.json().catch(() => ({}))) as {
+  const json = resp.json as {
     access_token?: string;
     expires_in?: number;
     error_description?: string;
@@ -101,7 +97,7 @@ async function paypalCall(
     headers.Prefer = "return=representation";
   }
   if (requestId) headers["PayPal-Request-Id"] = requestId.slice(0, 108);
-  const resp = await fetch(`${paypalApiBase(config)}${path}`, {
+  const resp = await gatewayFetch("PayPal", `${paypalApiBase(config)}${path}`, {
     method,
     headers,
     body:
@@ -111,8 +107,7 @@ async function paypalCall(
           : JSON.stringify(body ?? {})
         : undefined,
   });
-  const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
-  return { ok: resp.ok, status: resp.status, json };
+  return resp;
 }
 
 function paypalError(status: number, json: Record<string, any>): PayPalError {
@@ -132,11 +127,35 @@ export type PayPalCapture = {
   netMinor: number | null;
   /** What the order was created with: the invoice's source id. */
   customId: string | null;
+  /** The business that made the order, when its custom_id names one (#826). */
+  business?: string | null;
   orderId: string | null;
 };
 
+/** Separates the invoice id from the business in a PayPal order's custom_id (#826). */
+const BUSINESS_SEPARATOR = "|";
+
+/** A PayPal order's custom_id: the invoice, and the business that made it. */
+export function paypalCustomId(invoiceSourceId: string, business: string): string {
+  return `${invoiceSourceId}${BUSINESS_SEPARATOR}${business}`;
+}
+
+/** The invoice and business a custom_id names; an older one names only the invoice. */
+export function parsePayPalCustomId(customId: unknown): {
+  invoiceSourceId: string | null;
+  business: string | null;
+} {
+  if (typeof customId !== "string" || !customId) return { invoiceSourceId: null, business: null };
+  const at = customId.indexOf(BUSINESS_SEPARATOR);
+  return at < 0
+    ? { invoiceSourceId: customId, business: null }
+    : { invoiceSourceId: customId.slice(0, at), business: customId.slice(at + 1) || null };
+}
+
 export type PayPalRefund = {
   id: string;
+  /** What the refund was made with: Freshbos sets its refund form's request id. */
+  customId?: string | null;
   captureId: string | null;
   amountMinor: number;
   currency: string;
@@ -150,6 +169,8 @@ export type PayPalOrder = {
   /** CREATED, PAYER_ACTION_REQUIRED, APPROVED, COMPLETED, VOIDED. */
   status: string;
   customId: string | null;
+  /** The business that made the order, when its custom_id names one (#826). */
+  business?: string | null;
   amountMinor: number;
   currency: string;
   captures: PayPalCapture[];
@@ -185,7 +206,8 @@ export function parsePayPalCapture(
     currency: String(c.amount?.currency_code ?? "").toUpperCase(),
     feeMinor: breakdown.paypal_fee ? minorOf(breakdown.paypal_fee) : null,
     netMinor: breakdown.net_amount ? minorOf(breakdown.net_amount) : null,
-    customId: typeof c.custom_id === "string" ? c.custom_id : null,
+    customId: parsePayPalCustomId(c.custom_id).invoiceSourceId,
+    business: parsePayPalCustomId(c.custom_id).business,
     orderId: typeof related === "string" ? related : orderId,
   };
 }
@@ -200,6 +222,7 @@ export function parsePayPalRefund(obj: unknown): PayPalRefund | null {
   const created = Date.parse(String(r.create_time ?? ""));
   return {
     id: r.id,
+    customId: typeof r.custom_id === "string" ? r.custom_id : null,
     captureId,
     amountMinor: minorOf(r.amount),
     currency: String(r.amount?.currency_code ?? "").toUpperCase(),
@@ -226,7 +249,8 @@ export function parsePayPalOrder(json: Record<string, any>): PayPalOrder {
   return {
     id,
     status: String(json.status ?? ""),
-    customId: typeof units[0]?.custom_id === "string" ? units[0].custom_id : null,
+    customId: parsePayPalCustomId(units[0]?.custom_id).invoiceSourceId,
+    business: parsePayPalCustomId(units[0]?.custom_id).business,
     amountMinor: minorOf(units[0]?.amount),
     currency: String(units[0]?.amount?.currency_code ?? "").toUpperCase(),
     captures,
@@ -322,6 +346,8 @@ export async function refundPayPalCapture(
     amountMinor: number;
     currency: string;
     requestId: string;
+    /** Kept on the refund (custom_id), so a later sync knows which refund form made it. */
+    customId?: string;
     note?: string;
   },
 ): Promise<PayPalRefund> {
@@ -332,6 +358,7 @@ export async function refundPayPalCapture(
     `/v2/payments/captures/${encodeURIComponent(input.captureId)}/refund`,
     {
       amount: { currency_code: currency, value: toPayPalValue(input.amountMinor, currency) },
+      ...(input.customId ? { custom_id: input.customId.slice(0, 127) } : {}),
       ...(input.note ? { note_to_payer: input.note.slice(0, 255) } : {}),
     },
     input.requestId,

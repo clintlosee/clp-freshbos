@@ -104,6 +104,15 @@ function addGlobexRecords(t: Awaited<ReturnType<typeof setup>>["t"]) {
     })
     .run();
   t.db
+    .insert(schema.otherIncomes)
+    .values({
+      sourceId: "oi-g1",
+      clientSourceId: "c-globex",
+      amount: "25.00",
+      rawJson: raw({ clientid: "c-globex" }),
+    })
+    .run();
+  t.db
     .insert(schema.clientPortalMembers)
     .values({
       sourceId: "cpm-g1",
@@ -154,6 +163,7 @@ describe("merging clients", () => {
         savedCard: 1,
         portalTeam: 1,
         mileageTrips: 1,
+        otherIncome: 1,
       },
     });
     // pay-g1 and pay-mixed both pointed at an Acme or Globex client; only pay-g1 was Globex's.
@@ -175,6 +185,12 @@ describe("merging clients", () => {
       .where(eq(schema.invoices.sourceId, "inv-g1"))
       .get();
     expect(inv?.rawJson).toEqual({ customerid: "c-acme", note: "kept" });
+    const income = t.db
+      .select()
+      .from(schema.otherIncomes)
+      .where(eq(schema.otherIncomes.sourceId, "oi-g1"))
+      .get();
+    expect(income).toMatchObject({ clientSourceId: "c-acme", rawJson: { clientid: "c-acme" } });
     const te = t.db
       .select()
       .from(schema.timeEntries)
@@ -435,8 +451,12 @@ describe("merging clients", () => {
   it("rolls everything back when a step fails", async () => {
     const { t, staffCookie } = await setup();
     // A trigger makes the last step (deleting the duplicate) fail.
-    t.sqlite.exec(`CREATE TRIGGER fail_merge BEFORE UPDATE OF visibility_state ON clients
-      BEGIN SELECT RAISE(ABORT, 'boom'); END;`);
+    t.sqlite
+      .prepare(
+        `CREATE TRIGGER fail_merge BEFORE UPDATE OF visibility_state ON clients
+      BEGIN SELECT RAISE(ABORT, 'boom'); END`,
+      )
+      .run();
     t.setCookie(staffCookie);
     const res = await t.request("POST", "/api/clients/c-acme/merge", {
       duplicateSourceId: "c-globex",

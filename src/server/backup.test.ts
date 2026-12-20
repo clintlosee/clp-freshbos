@@ -5,6 +5,7 @@ import {
   IncompleteBackupError,
   parseBackupSql,
   restoreBackup,
+  sortTablesForRestore,
 } from "../scripts/lib/backup-file";
 import type { ParsedBackup, Row } from "../scripts/lib/backup-file";
 import { appTables, exportTablePage, listExportTables, MAX_SQL_STATEMENT_BYTES } from "./ops/admin";
@@ -101,6 +102,15 @@ function syntheticPdf(size: number): Uint8Array {
 }
 
 describe("backup export and restore", () => {
+  it("loads a bank transaction's match before the records it is made of", () => {
+    const tables = ["bank_transaction_match_records", "bank_transaction_matches", "clients"];
+    expect(sortTablesForRestore(tables.map((name) => ({ name }))).map((t) => t.name)).toEqual([
+      "bank_transaction_matches",
+      "bank_transaction_match_records",
+      "clients",
+    ]);
+  });
+
   it("exports every table through the admin endpoints and restores it into a fresh database", async () => {
     const source = app();
     await setUp(source);
@@ -385,6 +395,18 @@ describe("backup export and restore", () => {
     });
   });
 
+  it("leaves the sign-in secret out of the backup", async () => {
+    const t = app();
+    await setUp(t);
+    // An install from before the directory keeps the secret it handed over to it.
+    t.sqlite
+      .prepare("INSERT INTO app_meta (key, value) VALUES ('better_auth_secret', 'secret-value-1')")
+      .run();
+    const backup = JSON.stringify(await backUp(t, 500));
+    expect(backup).toContain("app_meta");
+    expect(backup).not.toContain("secret-value-1");
+  });
+
   it("refuses raw seed SQL statements over the Durable Object limit", async () => {
     const t = app();
     const big = `INSERT INTO seed_check VALUES ('${"x".repeat(MAX_SQL_STATEMENT_BYTES)}')`;
@@ -399,5 +421,209 @@ describe("backup export and restore", () => {
     expect(
       t.sqlite.prepare("SELECT name FROM sqlite_master WHERE name = 'seed_check'").get(),
     ).toBeUndefined();
+  });
+});
+
+describe("BACKUP_TOKEN", () => {
+  const BACKUP = "a-very-long-backup-only-token";
+  const backupAuth = { Authorization: `Bearer ${BACKUP}` };
+
+  it("exports with the backup token, which matches the admin export", async () => {
+    const t = app({ backupToken: BACKUP });
+    await setUp(t);
+    const list = await t.request("GET", "/api/admin/export", undefined, backupAuth);
+    expect(list.status).toBe(200);
+    const page = await t.request(
+      "POST",
+      "/api/admin/export",
+      { table: "clients", limit: 10 },
+      backupAuth,
+    );
+    expect(page.status).toBe(200);
+    const admin = await t.request("GET", "/api/admin/export", undefined, auth);
+    expect(admin.status).toBe(200);
+    expect((list.json as { tables: unknown }).tables).toEqual(
+      (admin.json as { tables: unknown }).tables,
+    );
+  });
+
+  it("works on its own, without ADMIN_SEED_TOKEN", async () => {
+    const t = app({ adminToken: null, backupToken: BACKUP });
+    await setUp(t);
+    expect((await t.request("GET", "/api/admin/export", undefined, backupAuth)).status).toBe(200);
+    // The other admin endpoints still don't exist.
+    expect((await t.request("GET", "/api/admin/status", undefined, backupAuth)).status).toBe(404);
+  });
+
+  it("can't restore, seed, set passwords or read status", async () => {
+    const t = app({ backupToken: BACKUP });
+    await setUp(t);
+    const refused = [
+      await t.request("GET", "/api/admin/status", undefined, backupAuth),
+      await t.request("POST", "/api/admin/restore", { step: "abort" }, backupAuth),
+      await t.request("POST", "/api/admin/seed-sql", { statements: ["SELECT 1"] }, backupAuth),
+      await t.request(
+        "POST",
+        "/api/admin/set-password",
+        { identifier: TEST_OWNER.email, password: "another-long-password-1" },
+        backupAuth,
+      ),
+    ];
+    expect(refused.map((r) => r.status)).toEqual([401, 401, 401, 401]);
+    // The owner's password is unchanged.
+    const login = await t.request("POST", "/api/auth/login", {
+      identifier: TEST_OWNER.email,
+      password: TEST_OWNER.password,
+    });
+    expect(login.status).toBe(200);
+  });
+
+  it("checks the token before reading a restore, seed or set-password body", async () => {
+    const t = app();
+    await setUp(t);
+    for (const path of ["/api/admin/restore", "/api/admin/seed-sql", "/api/admin/set-password"]) {
+      let pulled = false;
+      const body = new ReadableStream(
+        {
+          pull(controller) {
+            pulled = true;
+            controller.enqueue(new TextEncoder().encode("{not json"));
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const res = await t.app.request(`https://books.example.com${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://books.example.com" },
+        body,
+        // @ts-expect-error Node's fetch needs this for a streamed body.
+        duplex: "half",
+      });
+      expect(res.status, path).toBe(401);
+      expect(pulled, path).toBe(false);
+    }
+    // With the token, a bad body is still refused as before.
+    const bad = await t.app.request("https://books.example.com/api/admin/restore", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: "{not json",
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  it("refuses a wrong token, and the export doesn't exist with neither token", async () => {
+    const t = app({ backupToken: BACKUP });
+    await setUp(t);
+    const wrong = { Authorization: `Bearer ${BACKUP}x` };
+    expect((await t.request("GET", "/api/admin/export", undefined, wrong)).status).toBe(401);
+    const bare = app({ adminToken: null });
+    await setUp(bare);
+    expect((await bare.request("GET", "/api/admin/export", undefined, backupAuth)).status).toBe(
+      404,
+    );
+  });
+
+  it("caps authenticated raw-text seed-sql bodies at the seed limit", async () => {
+    const t = app();
+    await setUp(t);
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          if (sent >= 27) {
+            controller.close();
+            return;
+          }
+          sent += 1;
+          controller.enqueue(chunk);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = await t.app.request("https://books.example.com/api/admin/seed-sql", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain" },
+      body,
+      // @ts-expect-error Node's fetch needs this for a streamed body.
+      duplex: "half",
+    });
+    expect(res.status).toBe(413);
+    expect(sent).toBeLessThan(27);
+  });
+
+  describe("seed-r2", () => {
+    const streamOfMb = (count: number) => {
+      const chunk = new Uint8Array(1024 * 1024);
+      let sent = 0;
+      const body = new ReadableStream(
+        {
+          pull(controller) {
+            if (sent >= count) {
+              controller.close();
+              return;
+            }
+            sent += 1;
+            controller.enqueue(chunk);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return { body, sent: () => sent };
+    };
+
+    it("rejects a malformed percent-encoded key with 400", async () => {
+      const t = app();
+      await setUp(t);
+      const res = await t.app.request(
+        "https://books.example.com/api/admin/seed-r2/%25E0%25A4%25A",
+        {
+          method: "PUT",
+          headers: auth,
+          body: "hi",
+        },
+      );
+      expect(res.status).toBe(400);
+    });
+
+    it("caps uploads at MAX_UPLOAD_BYTES when R2 is not bound", async () => {
+      const t = app();
+      await setUp(t);
+      const noR2 = streamOfMb(12);
+      const res = await t.app.request("https://books.example.com/api/admin/seed-r2/big.bin", {
+        method: "PUT",
+        headers: auth,
+        body: noR2.body,
+        // @ts-expect-error Node's fetch needs this for a streamed body.
+        duplex: "half",
+      });
+      expect(res.status).toBe(413);
+      expect(noR2.sent()).toBeLessThan(12);
+    });
+
+    it("streams and caps R2 uploads at 5 * MAX_UPLOAD_BYTES", async () => {
+      const t = app();
+      await setUp(t);
+      let putCalled = false;
+      t.backend.bindings = {
+        FILES: {
+          put: async () => {
+            putCalled = true;
+          },
+        },
+      };
+      const withR2 = streamOfMb(52);
+      const res = await t.app.request("https://books.example.com/api/admin/seed-r2/huge.bin", {
+        method: "PUT",
+        headers: auth,
+        body: withR2.body,
+        // @ts-expect-error Node's fetch needs this for a streamed body.
+        duplex: "half",
+      });
+      expect(res.status).toBe(413);
+      expect(withR2.sent()).toBeLessThan(52);
+      expect(putCalled).toBe(false);
+    });
   });
 });

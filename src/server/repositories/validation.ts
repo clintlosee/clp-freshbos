@@ -1,3 +1,4 @@
+import { invalidDateMessage, isRealIsoDay } from "../../shared/iso-date";
 import { z } from "zod";
 
 /**
@@ -32,7 +33,7 @@ const numeric = z.union([
 const isoDate = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}([T ][\d:.]+(Z|[+-]\d{2}:?\d{2})?)?$/, "must be a date (YYYY-MM-DD)")
-  .refine((s) => !Number.isNaN(Date.parse(s.slice(0, 10))), "must be a valid date");
+  .refine(isRealIsoDay, { error: (iss) => invalidDateMessage(String(iss.input)) });
 
 const currency = z
   .string()
@@ -104,10 +105,35 @@ const bodySchema = z
   })
   .passthrough();
 
+const taxNameOf = (v: unknown): string => (typeof v === "string" ? v.trim().toLowerCase() : "");
+
+/**
+ * True when a record or line names the same tax in both tax slots (QST + QST charges it twice).
+ * FreshBooks only lets each tax be picked once per line.
+ */
+export function hasDuplicateTax(row: Record<string, unknown>): boolean {
+  const a = taxNameOf(row.taxName1 ?? row.tax_name1 ?? row.tax_name_1);
+  const b = taxNameOf(row.taxName2 ?? row.tax_name2 ?? row.tax_name_2);
+  return a !== "" && a === b;
+}
+
 /** Throws an Error (mapped to HTTP 400 by the routes) describing every invalid field. */
 export function validateResourceBody(body: Record<string, unknown>): void {
   const result = bodySchema.safeParse(body);
-  if (result.success) return;
-  const problems = result.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`);
-  throw new Error(`Invalid input: ${problems.join("; ")}`);
+  if (!result.success) {
+    const problems = result.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`);
+    throw new Error(`Invalid input: ${problems.join("; ")}`);
+  }
+  if (hasDuplicateTax(body))
+    throw new Error(
+      "Invalid input: the same tax can't be charged twice. Pick a different second tax.",
+    );
+  if (Array.isArray(body.lines)) {
+    body.lines.forEach((line, i) => {
+      if (line && typeof line === "object" && hasDuplicateTax(line as Record<string, unknown>))
+        throw new Error(
+          `Invalid input: line ${i + 1} has the same tax twice. Pick a different second tax.`,
+        );
+    });
+  }
 }

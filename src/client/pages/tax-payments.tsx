@@ -10,7 +10,7 @@ import { apiGet, apiSend, errorMessage, useResourceList } from "../lib/api";
 import type { GenericRow } from "../lib/api";
 import { EmptyState, Loading, PageHeader } from "../components/ui";
 import { Field, Modal } from "../components/form-bits";
-import { MoneyInput, Select } from "../components/inputs";
+import { DatePicker, MoneyInput, Select } from "../components/inputs";
 import { useToast } from "../components/toast";
 import { formatDate, money } from "../lib/format";
 import { useCanRequest } from "../lib/can";
@@ -29,6 +29,8 @@ type TaxPayment = {
   notes: string | null;
   matched: boolean;
   reconciled: boolean;
+  /** Dated inside the locked period: the server refuses edits and deletes. */
+  locked?: boolean;
 };
 
 const QUERY_KEY = ["tax-payments"];
@@ -97,7 +99,9 @@ export function TaxPaymentsPage() {
               <th>Period covered</th>
               <th>Reference</th>
               <th style={{ textAlign: "right" }}>Amount</th>
-              <th />
+              <th>
+                <span className="sr-only">Actions</span>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -112,7 +116,15 @@ export function TaxPaymentsPage() {
                 </td>
                 <td>
                   {p.reference || "—"}
-                  {p.reconciled ? (
+                  {p.locked ? (
+                    <span
+                      className="muted"
+                      style={{ marginLeft: 8, fontSize: 12 }}
+                      title="Dated on or before the lock date (Settings → Accounting)"
+                    >
+                      Locked
+                    </span>
+                  ) : p.reconciled ? (
                     <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>
                       Reconciled
                     </span>
@@ -128,7 +140,7 @@ export function TaxPaymentsPage() {
                     : money(p.amount, p.currencyCode)}
                 </td>
                 <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                  {canWrite ? (
+                  {canWrite && !p.locked ? (
                     <button
                       type="button"
                       className="btn sm"
@@ -138,7 +150,7 @@ export function TaxPaymentsPage() {
                       <Edit2 size={14} />
                     </button>
                   ) : null}{" "}
-                  {canDelete && !p.reconciled ? (
+                  {canDelete && !p.reconciled && !p.locked ? (
                     <button
                       type="button"
                       className="btn sm"
@@ -278,12 +290,7 @@ function TaxPaymentModal({
           )}
         </Field>
         <Field label="Payment date" required>
-          <input
-            className="input"
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-          />
+          <DatePicker value={date} onChange={(v) => setDate(v)} />
         </Field>
         <Field label="Amount" required>
           <MoneyInput value={amount} onChange={setAmount} currency={currency} />
@@ -298,23 +305,13 @@ function TaxPaymentModal({
           </label>
         </Field>
         <Field label="Period covered: start">
-          <input
-            className="input"
-            type="date"
-            value={periodStart}
-            onChange={(e) => setPeriodStart(e.target.value)}
-          />
+          <DatePicker value={periodStart} onChange={(v) => setPeriodStart(v)} />
         </Field>
         <Field
           label="Period covered: end"
-          hint="The filing period this pays for. Reports count the payment in that period."
+          hint="The filing period this pays for, kept for your records. Reports count the payment on its date, so a closed period stays as it was."
         >
-          <input
-            className="input"
-            type="date"
-            value={periodEnd}
-            onChange={(e) => setPeriodEnd(e.target.value)}
-          />
+          <DatePicker value={periodEnd} onChange={(v) => setPeriodEnd(v)} />
         </Field>
         <Field label="Reference">
           <input

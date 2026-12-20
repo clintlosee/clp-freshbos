@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { runProfile } from "../recurring/recurring";
 import { runRetainer } from "../recurring/retainers";
+import { runReport } from "../repositories/reports";
 import { createTypedResource } from "../repositories/resources";
 import { getOrCreatePublicToken } from "../services/auth-store";
 import { configureEmailBinding } from "../services/email-service";
@@ -15,6 +16,7 @@ import {
   listNotificationEmails,
   MAX_ATTEMPTS,
   notificationsPendingAt,
+  plainPaymentReason,
 } from "./notification-emails";
 
 const WEBHOOK_SECRET = "whsec_test";
@@ -92,7 +94,11 @@ async function setup(opts: { email?: boolean; failSends?: number } = {}) {
         amount_total: cents,
         currency: "usd",
         payment_intent: `pi_${id}`,
-        metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId },
+        metadata: {
+          freshbos_kind: "invoice",
+          freshbos_business: "primary",
+          invoice_source_id: invoiceId,
+        },
       },
     },
   });
@@ -134,7 +140,8 @@ describe("online payments", () => {
     await s.deliver(); // a retried alarm sends nothing new
     expect(s.sends).toHaveLength(2);
     const owner = s.sends.find((m) => to(m) === TEST_OWNER.email)!;
-    expect(owner.subject).toBe(`Globex has paid invoice ${number}`);
+    // A balance is still due: a partial payment, not "has paid".
+    expect(owner.subject).toBe(`Globex made a partial payment on invoice ${number}`);
     expect(owner.text).toContain("Globex paid $40.00 online");
     expect(owner.text).toContain("Amount outstanding: $60.00");
     expect(owner.text).toContain(`https://books.example.com/invoices/${inv}`);
@@ -178,6 +185,8 @@ describe("online payments", () => {
     await s.webhook(s.paidOnline(inv, 4000));
     await s.deliver();
     expect(s.sends.every((m) => m.text.includes("The invoice is now paid in full."))).toBe(true);
+    const owner = s.sends.find((m) => to(m) === TEST_OWNER.email)!;
+    expect(owner.subject).toBe(`Globex has paid invoice ${s.invoiceNumber(inv)}`);
   });
 
   it("sends nothing when the settings are off", async () => {
@@ -291,7 +300,7 @@ describe("recorded payments", () => {
     );
     expect(s.sends[0].text).toContain("$25.00");
     // The payment date in the client's date format.
-    expect(s.sends[0].text).toContain("on Jan 5, 2027");
+    expect(s.sends[0].text).toContain("on 01/05/2027");
     expect(s.sends[0].text).toContain("Amount outstanding: $50.00");
   });
 });
@@ -348,12 +357,15 @@ describe("estimates", () => {
 describe("invoice viewed", () => {
   it("is off by default; when on, emails the owner on the first view only", async () => {
     const s = await setup();
-    const view = (id: string) =>
-      s.t.request(
+    // The client opens the link: signed out (a team member's view isn't counted, #762).
+    const view = (id: string) => {
+      s.t.setCookie("");
+      return s.t.request(
         "POST",
         `/api/public/invoices/${getOrCreatePublicToken(s.t.sqlite, "invoice", id)}/viewed`,
         {},
       );
+    };
     expect((await view(s.sentInvoice(100))).status).toBe(200);
     await s.deliver();
     expect(s.sends).toHaveLength(0);
@@ -518,11 +530,15 @@ describe("failed automatic payments", () => {
     expect((await s.webhook(failed("pi_x", 1))).status).toBe(200);
     expect((await s.webhook(failed("pi_x", 1))).status).toBe(200);
     await s.deliver();
-    expect(s.sends).toHaveLength(1);
-    expect(s.sends[0].subject).toBe("Failed Payment to Acme Inc.");
-    expect(s.sends[0].text).toContain("Your card was declined.");
-    expect(s.sends[0].text).toContain("We'll try Visa ending 4242 again on ");
-    expect(s.sends[0].text).toContain("Reason: Your card was declined.");
+    // The client, and the owner too, from the first failure (#834).
+    expect(s.sends).toHaveLength(2);
+    const first = s.sends.find((m) => m.subject === "Failed Payment to Acme Inc.")!;
+    expect(first.text).toContain("Your card was declined.");
+    expect(first.text).toContain("We'll try Visa ending 4242 again on ");
+    expect(first.text).toContain("Reason: Your card was declined.");
+    expect(s.sends.find((m) => m.subject.startsWith("Globex"))!.text).toContain(
+      "It will be tried again within 24 hours",
+    );
 
     // The retry (attempt 2) fails too: declined, the owner and the client hear about it.
     s.t.db
@@ -534,13 +550,13 @@ describe("failed automatic payments", () => {
       .run();
     expect((await s.webhook(failed("pi_y", 2))).status).toBe(200);
     await s.deliver();
-    expect(s.sends).toHaveLength(3);
-    const subjects = s.sends.slice(1).map((m) => m.subject);
+    expect(s.sends).toHaveLength(4);
+    const subjects = s.sends.slice(2).map((m) => m.subject);
     expect(subjects).toContain(
       `Globex has had an unsuccessful payment on invoice ${s.invoiceNumber(inv)}`,
     );
     expect(subjects).toContain("Failed Payment to Acme Inc.");
-    const owner = s.sends.slice(1).find((m) => m.subject.startsWith("Globex"))!;
+    const owner = s.sends.slice(2).find((m) => m.subject.startsWith("Globex"))!;
     expect(owner.text).toContain("Retry payment");
   });
 
@@ -566,6 +582,162 @@ describe("failed automatic payments", () => {
     });
     expect(res.status).toBe(200);
     await s.deliver();
-    expect(s.sends).toHaveLength(0);
+    // Only the owner hears (#834).
+    expect(s.sends.map((m) => m.subject)).toEqual([
+      `Globex has had an unsuccessful payment on invoice ${s.invoiceNumber(inv)}`,
+    ]);
+  });
+});
+
+describe("failed automatic charges, worded for who reads them", () => {
+  const failure = (inv: string, code: string, message: string) => ({
+    id: `evt_${code}_${inv}`,
+    type: "payment_intent.payment_failed",
+    data: {
+      object: {
+        id: `pi_${code}_${inv}`,
+        last_payment_error: { code, message },
+        metadata: { freshbos_kind: "autobill", invoice_source_id: inv },
+      },
+    },
+  });
+  const markCharging = (s: Awaited<ReturnType<typeof setup>>, inv: string) =>
+    s.t.db
+      .update(schema.invoices)
+      .set({ rawJson: { autobill: { status: "pending", card: "Visa ending 4242" } } })
+      .where(eq(schema.invoices.sourceId, inv))
+      .run();
+
+  it("tells the client their bank needs them to confirm, in words for the client", async () => {
+    const s = await setup();
+    const inv = s.sentInvoice(100);
+    markCharging(s, inv);
+    const res = await s.webhook(
+      failure(inv, "authentication_required", "This payment requires authentication."),
+    );
+    expect(res.status).toBe(200);
+    await s.deliver();
+    const client = s.sends.find((m) => to(m) === "ap@example.com")!;
+    expect(client.text).toContain(
+      "Reason: Your bank needs you to confirm this payment, so it couldn't be charged automatically.",
+    );
+    expect(client.text).not.toContain("The client's bank");
+    // QA round 3: "Please pay the invoice online." was said twice in a row.
+    expect(client.text.match(/pay the invoice online/gi)).toHaveLength(1);
+  });
+
+  it("sends no pay link for an invoice that is still a draft, and tells the owner to send it", async () => {
+    const s = await setup();
+    const inv = String(
+      (
+        createTypedResource(s.t.db, "invoices", {
+          clientSourceId: s.client.sourceId,
+          status: "draft",
+          createDate: "2027-01-01",
+          lines: [{ name: "Consulting", qty: 1, unitCost: 100 }],
+        }) as Record<string, unknown>
+      ).sourceId,
+    );
+    markCharging(s, inv);
+    expect((await s.webhook(failure(inv, "card_declined", "Your card was declined."))).status).toBe(
+      200,
+    );
+    await s.deliver();
+    expect(s.sends.map(to)).toEqual([TEST_OWNER.email]);
+    expect(s.sends[0].text).toContain("The invoice is still a draft, so the client wasn't emailed");
+  });
+});
+
+describe("money for a deleted invoice", () => {
+  // QA round 3: paid at 19:47 in New York on Dec 18, the receipt said "Dec 19" (UTC's day).
+  it("dates the client's receipt in the business's timezone", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T00:47:00Z"));
+    try {
+      const s = await setup();
+      writeSettingsSection(s.t.db, "business", { timezone: "America/New_York" });
+      const inv = s.sentInvoice(100);
+      expect((await s.t.request("DELETE", `/api/resources/invoices/${inv}`)).status).toBe(200);
+      expect((await s.webhook(s.paidOnline(inv, 10000))).status).toBe(200);
+      await s.deliver();
+      const receipt = s.sends.find((m) => to(m) === "ap@example.com")!;
+      expect(receipt.text).toContain("12/18/2026");
+      expect(receipt.text).not.toContain("12/19/2026");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a Stripe payment as the client's credit, tells the owner, and acknowledges Stripe once", async () => {
+    const s = await setup();
+    const inv = s.sentInvoice(100);
+    const number = s.invoiceNumber(inv);
+    // The client is on Stripe's page when the invoice is deleted.
+    expect((await s.t.request("DELETE", `/api/resources/invoices/${inv}`)).status).toBe(200);
+
+    const res = await s.webhook(s.paidOnline(inv, 10000));
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ recordedAsCredit: true });
+    // Stripe retries: nothing is recorded twice.
+    expect((await s.webhook(s.paidOnline(inv, 10000))).json).toMatchObject({ duplicate: true });
+
+    expect(s.t.db.select().from(schema.payments).all()).toHaveLength(0);
+    const credits = s.t.db.select().from(schema.creditNotes).all();
+    expect(credits).toHaveLength(1);
+    expect(credits[0]).toMatchObject({
+      clientSourceId: s.client.sourceId,
+      creditType: "overpayment",
+      amount: "100.00",
+      remainingAmount: "100.00",
+      currencyCode: "USD",
+    });
+    expect(credits[0].description).toContain(`deleted invoice #${number}`);
+
+    // The books: the cash arrived and is owed to the client, nothing is receivable.
+    const tb = runReport(s.t.db, "trial-balance", { currency: "USD", asOf: "2099-12-31" });
+    const bal = (name: string) =>
+      tb.rows
+        .filter((r) => String(r.label).startsWith(name + " ("))
+        .reduce((n, r) => n + Number(r.cells[1] || 0) - Number(r.cells[2] || 0), 0);
+    expect([bal("Cash"), bal("Client Credits"), bal("Accounts Receivable")]).toEqual([
+      100, -100, 0,
+    ]);
+
+    await s.deliver();
+    expect(s.sends.map(to).sort()).toEqual(["ap@example.com", TEST_OWNER.email].sort());
+    const owner = s.sends.find((m) => to(m) === TEST_OWNER.email)!;
+    expect(owner.subject).toBe(
+      `A payment for deleted invoice ${number} was recorded as credit for Globex`,
+    );
+    expect(owner.text).toContain("Apply it to another of their invoices, or refund it.");
+    // The client paid: a receipt that says the money is their credit (FreshBooks sends a receipt).
+    const receipt = s.sends.find((m) => to(m) === "ap@example.com")!;
+    expect(receipt.subject).toBe(`Acme Inc. has received your payment for invoice ${number}`);
+    expect(receipt.text).toContain("Thank you for your payment of $100.00");
+    expect(receipt.text).toContain("added to your account as a credit of $100.00");
+    expect(receipt.text).not.toContain("View the invoice");
+
+    // The owner applies the credit to the client's next invoice.
+    const next = s.sentInvoice(100);
+    const applied = await s.t.request(
+      "POST",
+      `/api/resources/invoices/${next}/actions/apply_credit`,
+      {},
+    );
+    expect(applied.status).toBe(200);
+    expect(Number(applied.json.data.outstanding)).toBe(0);
+  });
+});
+
+describe("Unsuccessful payment emails in plain words (#766)", () => {
+  it("replaces Stripe's developer text", () => {
+    expect(
+      plainPaymentReason(
+        "This payment requires authentication. If the customer is off session, ask them to return to your application to complete it.",
+      ),
+    ).toBe(
+      "The client's bank wants them to confirm this payment themselves, so it wasn't charged.",
+    );
+    expect(plainPaymentReason("Your card was declined.")).toBe("Your card was declined.");
   });
 });

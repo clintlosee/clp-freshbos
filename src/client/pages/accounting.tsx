@@ -2,7 +2,9 @@ import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, Edit2, Landmark, Plus, Star, Trash2, X } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  apiSend,
   useCreateResource,
   useDeleteResource,
   useResourceList,
@@ -11,13 +13,20 @@ import {
 import type { GenericRow } from "../lib/api";
 import { ListTable as DataTable, OnboardingBanner, StackedCell } from "../components/kit";
 import type { ListColumn } from "../components/kit";
-import { Loading } from "../components/ui";
+import { Loading, useMenuDismiss } from "../components/ui";
 import { TeamMemberModal } from "./forms";
 import { useToast } from "../components/toast";
-import { formatDate, money } from "../lib/format";
-import { fromMinor, toMinor } from "../../shared/business";
+import { useCanRequest } from "../lib/can";
+import { defaultCurrency, formatDate, money } from "../lib/format";
+import { fromMinor as fromMinorAt, toMinor as toMinorAt } from "../../shared/business";
+import { moneyScale, storedMoney } from "../../shared/money";
+import { isCreditAccount } from "../../shared/bank-account-kind";
 import { useBusinessProfile, useToday } from "../lib/business";
-import { apiErrorMessage, parseAccounts } from "./reporting/chart-of-accounts";
+import {
+  apiErrorMessage,
+  parseAccounts,
+  useBankAccountOptions,
+} from "./reporting/chart-of-accounts";
 import type { AccountApiRow } from "./reporting/chart-of-accounts";
 import {
   connectionLabel,
@@ -27,6 +36,12 @@ import {
 } from "./reporting/bank-connections";
 import type { BankConnectionRow } from "./reporting/bank-connections";
 import { currencyChoices } from "./reporting/currencies";
+import { DecimalInput } from "../components/decimal-input";
+import { DialogBox, ModalBackdrop } from "../components/form-bits";
+import { DatePicker } from "../components/date-input";
+
+/** The "Posts To" choice that adds an account to the chart of accounts for the bank account. */
+const NEW_ACCOUNT = "new";
 
 // ---------- 9 Accounting Reports Metadata ----------
 
@@ -229,15 +244,17 @@ export function AccountingPage() {
   const toast = useToast();
   const [showInvite, setShowInvite] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const inviteMenuRef = useMenuDismiss(inviteOpen, () => setInviteOpen(false));
   const [bankSplitOpen, setBankSplitOpen] = useState(false);
+  const bankSplitMenuRef = useMenuDismiss(bankSplitOpen, () => setBankSplitOpen(false));
   const [openingBalFor, setOpeningBalFor] = useState<BankConnectionRow | null>(null);
   const [openingBalance, setOpeningBalance] = useState<string>("");
   const [openingBalanceDate, setOpeningBalanceDate] = useState<string>("");
   const today = useToday();
   const bankConnections = useResourceList<BankConnectionRow>("bankConnections");
-  const bankTransactions = useResourceList<GenericRow & { bankConnectionSourceId?: string | null }>(
-    "bankTransactions",
-  );
+  const bankTransactions = useResourceList<
+    GenericRow & { bankConnectionSourceId?: string | null; date?: string | null; amount?: unknown }
+  >("bankTransactions");
   const updateConnection = useUpdateResource("bankConnections");
   const txCountByConnection = useMemo(() => {
     const m = new Map<string, number>();
@@ -248,6 +265,58 @@ export function AccountingPage() {
     }
     return m;
   }, [bankTransactions.data]);
+  const bankAccountOptions = useBankAccountOptions();
+  const can = useCanRequest();
+  const canSetPostsTo =
+    can("PUT", "/api/resources/bankConnections/x") &&
+    can("POST", "/api/resources/journalEntryAccounts");
+  const qc = useQueryClient();
+  const [savingAccountFor, setSavingAccountFor] = useState<string | null>(null);
+  const savePostsTo = async (c: BankConnectionRow, value: string) => {
+    setSavingAccountFor(c.sourceId);
+    try {
+      if (value === NEW_ACCOUNT)
+        await apiSend(
+          `/api/banking/connections/${encodeURIComponent(c.sourceId)}/ledger-account`,
+          "POST",
+        );
+      else
+        await updateConnection.mutateAsync({
+          sourceId: c.sourceId,
+          body: { accountSourceId: value || null },
+        });
+      await qc.invalidateQueries();
+      toast(`Updated where ${connectionLabel(c)} posts`, "success");
+    } catch (err) {
+      toast(apiErrorMessage(err, "Could not change the account"), "error");
+    } finally {
+      setSavingAccountFor(null);
+    }
+  };
+  /**
+   * A manually added account has no balance from a bank: it is its opening balance plus the
+   * transactions from the opening date on, in minor units (#757). Positive amounts are money out.
+   */
+  const manualBalance = (c: BankConnectionRow): string | null => {
+    const raw = (c.rawJson ?? {}) as {
+      openingBalance?: string | number;
+      openingBalanceDate?: string;
+    };
+    if (c.status !== "manual" || raw.openingBalance === undefined) return null;
+    const scale = moneyScale(c.currencyCode);
+    const owed = isCreditAccount(c.accountType, c.rawJson);
+    let minor = toMinorAt(Number(raw.openingBalance) || 0, scale);
+    for (const t of bankTransactions.data ?? []) {
+      const id =
+        t.bankConnectionSourceId ?? (t.rawJson?.bankConnectionSourceId as string | undefined);
+      if (id !== c.sourceId) continue;
+      if (raw.openingBalanceDate && String(t.date ?? "").slice(0, 10) < raw.openingBalanceDate)
+        continue;
+      const amount = toMinorAt(Number(t.amount) || 0, scale);
+      minor += owed ? amount : -amount;
+    }
+    return storedMoney(fromMinorAt(minor, scale), c.currencyCode);
+  };
   const openOpeningBalance = (c: BankConnectionRow) => {
     const raw = (c.rawJson ?? {}) as {
       openingBalance?: string | number;
@@ -257,22 +326,33 @@ export function AccountingPage() {
     setOpeningBalanceDate(raw.openingBalanceDate ?? today);
     setOpeningBalFor(c);
   };
-  const saveOpeningBalance = async () => {
+  const saveOpeningBalance = async (clear = false) => {
     if (!openingBalFor) return;
+    // An empty amount (or Remove) clears the opening balance and its opening entry (#757).
+    const empty = clear || openingBalance.trim() === "";
     const amount = Number(openingBalance);
-    if (!Number.isFinite(amount)) {
+    if (!empty && !Number.isFinite(amount)) {
       toast("Enter a valid opening balance", "error");
+      return;
+    }
+    if (!empty && openingBalanceDate > today) {
+      toast("The opening balance can't be dated in the future", "error");
       return;
     }
     try {
       await updateConnection.mutateAsync({
         sourceId: openingBalFor.sourceId,
-        body: {
-          openingBalance: amount.toFixed(2),
-          openingBalanceDate: openingBalanceDate || today,
-        },
+        body: empty
+          ? { openingBalance: null }
+          : {
+              openingBalance: storedMoney(amount, openingBalFor.currencyCode),
+              openingBalanceDate: openingBalanceDate || today,
+            },
       });
-      toast(`Opening balance saved for ${connectionLabel(openingBalFor)}`, "success");
+      toast(
+        `Opening balance ${empty ? "removed" : "saved"} for ${connectionLabel(openingBalFor)}`,
+        "success",
+      );
       setOpeningBalFor(null);
     } catch (err) {
       toast(err instanceof Error ? err.message : "Could not save the opening balance", "error");
@@ -319,11 +399,12 @@ export function AccountingPage() {
           <h1>Accounting</h1>
         </div>
         <div className="actions">
-          <div className="dropdown" style={{ position: "relative" }}>
+          <div ref={inviteMenuRef} className="dropdown" style={{ position: "relative" }}>
             <button
               type="button"
               className="btn"
               style={{ fontWeight: 700, fontSize: 15, padding: "8px 18px" }}
+              aria-expanded={inviteOpen}
               onClick={() => setInviteOpen((v) => !v)}
             >
               <span>Invite</span>
@@ -392,7 +473,7 @@ export function AccountingPage() {
             </h2>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
             <Link
               to="/banking"
               style={{
@@ -404,7 +485,7 @@ export function AccountingPage() {
               Manage Bank Connections
             </Link>
 
-            <div className="dropdown" style={{ position: "relative" }}>
+            <div ref={bankSplitMenuRef} className="dropdown" style={{ position: "relative" }}>
               <div className="btn-split">
                 <button type="button" onClick={() => navigate({ to: "/banking" })}>
                   Add Bank Account
@@ -413,6 +494,7 @@ export function AccountingPage() {
                   type="button"
                   className="split-caret"
                   aria-label="Add Bank Account options"
+                  aria-expanded={bankSplitOpen}
                   onClick={() => setBankSplitOpen((v) => !v)}
                 >
                   <ChevronDown size={15} />
@@ -436,79 +518,119 @@ export function AccountingPage() {
           ) : (bankConnections.data ?? []).length === 0 ? (
             <NoBankConnections />
           ) : (
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th style={{ width: "36%" }}>Your Bank Accounts</th>
-                  <th style={{ width: "26%" }}>Transactions</th>
-                  <th className="num">Bank Balance</th>
-                  <th className="num">Opening Balance</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(bankConnections.data ?? []).map((c) => {
-                  const raw = (c.rawJson ?? {}) as {
-                    openingBalance?: string | number;
-                    openingBalanceDate?: string;
-                  };
-                  const cur = c.currencyCode || undefined;
-                  const badge = statusBadge(c.status);
-                  const txCount = txCountByConnection.get(c.sourceId) ?? 0;
-                  return (
-                    <tr key={c.sourceId} style={{ cursor: "default" }}>
-                      <td>
-                        <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                          <Landmark
-                            size={16}
-                            style={{ color: "var(--ui-navy)", marginTop: 3, flex: "none" }}
-                          />
-                          <div>
-                            <div style={{ fontWeight: 700, color: "var(--ui-navy)" }}>
-                              {c.institutionName || "Bank account"}
-                            </div>
-                            <div style={{ color: "var(--text)", fontSize: 13.5, marginTop: 2 }}>
-                              {connectionLabel(c)}
-                              {cur ? ` · ${cur}` : ""}
-                            </div>
-                            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
-                              <span className={badge.className}>{badge.label}</span> · Updated{" "}
-                              {relativeTime(c.lastSyncedAt)}
+            // Scrolls inside the card on phones instead of widening the page (#686).
+            <div className="table-wrap">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th style={{ width: "32%" }}>Your Bank Accounts</th>
+                    <th style={{ width: "18%" }}>Transactions</th>
+                    {bankAccountOptions.bank.length > 0 && <th>Posts To</th>}
+                    <th className="num">Bank Balance</th>
+                    <th className="num">Opening Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(bankConnections.data ?? []).map((c) => {
+                    const raw = (c.rawJson ?? {}) as {
+                      openingBalance?: string | number;
+                      openingBalanceDate?: string;
+                    };
+                    const cur = c.currencyCode || undefined;
+                    const badge = statusBadge(c.status);
+                    const txCount = txCountByConnection.get(c.sourceId) ?? 0;
+                    const postsTo =
+                      bankAccountOptions[
+                        isCreditAccount(c.accountType, c.rawJson) ? "credit" : "bank"
+                      ];
+                    return (
+                      <tr key={c.sourceId} style={{ cursor: "default" }}>
+                        <td>
+                          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                            <Landmark
+                              size={16}
+                              style={{ color: "var(--ui-navy)", marginTop: 3, flex: "none" }}
+                            />
+                            <div>
+                              <div style={{ fontWeight: 700, color: "var(--ui-navy)" }}>
+                                {c.institutionName || "Bank account"}
+                              </div>
+                              <div style={{ color: "var(--text)", fontSize: 13.5, marginTop: 2 }}>
+                                {connectionLabel(c)}
+                                {cur ? ` · ${cur}` : ""}
+                              </div>
+                              <div
+                                style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}
+                              >
+                                <span className={badge.className}>{badge.label}</span> · Updated{" "}
+                                {relativeTime(c.lastSyncedAt)}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      </td>
-                      <td style={{ verticalAlign: "middle" }}>
-                        <Link to="/banking" style={{ color: "var(--accent)", fontWeight: 500 }}>
-                          {txCount} transaction{txCount === 1 ? "" : "s"}
-                        </Link>
-                      </td>
-                      <td className="num" style={{ verticalAlign: "middle", fontWeight: 600 }}>
-                        {c.balance != null && c.balance !== "" ? money(c.balance, cur) : "-"}
-                      </td>
-                      <td className="num" style={{ verticalAlign: "middle" }}>
-                        <button
-                          type="button"
-                          style={{
-                            border: 0,
-                            background: "transparent",
-                            color: "var(--accent)",
-                            fontWeight: 600,
-                            fontSize: 14,
-                            cursor: "pointer",
-                            padding: 0,
-                          }}
-                          onClick={() => openOpeningBalance(c)}
-                        >
-                          {raw.openingBalance !== undefined
-                            ? `${money(raw.openingBalance, cur)}${raw.openingBalanceDate ? ` (${formatDate(raw.openingBalanceDate)})` : ""}`
-                            : "Set opening balance"}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        </td>
+                        <td style={{ verticalAlign: "middle" }}>
+                          <Link to="/banking" style={{ color: "var(--accent)", fontWeight: 500 }}>
+                            {txCount} transaction{txCount === 1 ? "" : "s"}
+                          </Link>
+                        </td>
+                        {bankAccountOptions.bank.length > 0 && (
+                          <td style={{ verticalAlign: "middle" }}>
+                            <select
+                              className="select"
+                              aria-label={`Account ${connectionLabel(c)} posts to`}
+                              title="The account in your Chart of Accounts this bank account's matched transactions post to"
+                              style={{ maxWidth: 220 }}
+                              value={c.accountSourceId ?? ""}
+                              disabled={!canSetPostsTo || savingAccountFor === c.sourceId}
+                              onChange={(e) => void savePostsTo(c, e.target.value)}
+                            >
+                              {postsTo.map((o) => (
+                                <option key={o.value} value={o.value}>
+                                  {o.label}
+                                </option>
+                              ))}
+                              {c.accountSourceId &&
+                                !postsTo.some((o) => o.value === c.accountSourceId) && (
+                                  <option value={c.accountSourceId}>Another account</option>
+                                )}
+                              {!c.accountSourceId && (
+                                <option value={NEW_ACCOUNT}>Add an account for it</option>
+                              )}
+                            </select>
+                          </td>
+                        )}
+                        <td className="num" style={{ verticalAlign: "middle", fontWeight: 600 }}>
+                          {manualBalance(c) !== null
+                            ? money(manualBalance(c) as string, cur)
+                            : c.balance != null && c.balance !== ""
+                              ? money(c.balance, cur)
+                              : "-"}
+                        </td>
+                        <td className="num" style={{ verticalAlign: "middle" }}>
+                          <button
+                            type="button"
+                            style={{
+                              border: 0,
+                              background: "transparent",
+                              color: "var(--accent)",
+                              fontWeight: 600,
+                              fontSize: 14,
+                              cursor: "pointer",
+                              padding: 0,
+                            }}
+                            onClick={() => openOpeningBalance(c)}
+                          >
+                            {raw.openingBalance !== undefined
+                              ? `${money(raw.openingBalance, cur)}${raw.openingBalanceDate ? ` (${formatDate(raw.openingBalanceDate)})` : ""}`
+                              : "Set opening balance"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       </section>
@@ -568,7 +690,7 @@ export function AccountingPage() {
                   <Star
                     size={16}
                     style={{
-                      color: isStarred ? "#f59e0b" : "#94a3b8",
+                      color: isStarred ? "var(--amber)" : "var(--text-faint)",
                       fill: isStarred ? "#f59e0b" : "transparent",
                     }}
                   />
@@ -692,47 +814,59 @@ export function AccountingPage() {
 
       {/* Set Opening Balance Modal (saved on the bank connection) */}
       {openingBalFor && (
-        <div
+        <ModalBackdrop
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(10, 31, 68, 0.45)",
+            background: "var(--scrim)",
             display: "grid",
             placeItems: "center",
             zIndex: 100,
           }}
-          onClick={() => setOpeningBalFor(null)}
+          onClose={() => setOpeningBalFor(null)}
         >
-          <div
+          <DialogBox
             className="card pad"
+            onClose={() => setOpeningBalFor(null)}
             style={{ width: 420, maxWidth: "calc(100vw - 32px)" }}
-            onClick={(e) => e.stopPropagation()}
           >
             <h3 style={{ marginTop: 0 }}>Set Opening Balance — {connectionLabel(openingBalFor)}</h3>
             <div className="field" style={{ marginBottom: 14 }}>
-              <label>
+              <label htmlFor="opening-balance-amount">
                 Opening Balance Amount
                 {openingBalFor.currencyCode ? ` (${openingBalFor.currencyCode})` : ""}
               </label>
-              <input
-                type="number"
-                step="0.01"
+              <DecimalInput
+                currency={openingBalFor.currencyCode || defaultCurrency()}
+                id="opening-balance-amount"
+                allowNegative
                 className="input"
                 placeholder="0.00"
                 value={openingBalance}
-                onChange={(e) => setOpeningBalance(e.target.value)}
+                onValueChange={(_, text) => setOpeningBalance(text)}
               />
             </div>
             <div className="field" style={{ marginBottom: 14 }}>
               <label>As of</label>
-              <input
-                type="date"
-                className="input"
+              <DatePicker
+                aria-label="As of"
                 value={openingBalanceDate}
-                onChange={(e) => setOpeningBalanceDate(e.target.value)}
+                onChange={(v) => setOpeningBalanceDate(v)}
               />
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              {(openingBalFor.rawJson as { openingBalance?: unknown } | null)?.openingBalance !==
+              undefined ? (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginRight: "auto" }}
+                  disabled={updateConnection.isPending}
+                  onClick={() => void saveOpeningBalance(true)}
+                >
+                  Remove
+                </button>
+              ) : null}
               <button type="button" className="btn" onClick={() => setOpeningBalFor(null)}>
                 Cancel
               </button>
@@ -740,13 +874,13 @@ export function AccountingPage() {
                 type="button"
                 className="btn primary"
                 disabled={updateConnection.isPending}
-                onClick={saveOpeningBalance}
+                onClick={() => void saveOpeningBalance()}
               >
                 {updateConnection.isPending ? "Saving…" : "Save Opening Balance"}
               </button>
             </div>
-          </div>
-        </div>
+          </DialogBox>
+        </ModalBackdrop>
       )}
     </>
   );
@@ -795,6 +929,7 @@ export function JournalEntriesPage() {
   const accountsQuery = useResourceList<GenericRow>("journalEntryAccounts");
   const createManualEntry = useCreateResource("manualJournalEntries");
   const deleteManualEntry = useDeleteResource("manualJournalEntries");
+  const updateManualEntry = useUpdateResource("manualJournalEntries");
 
   const profile = useBusinessProfile();
   const today = useToday();
@@ -840,7 +975,9 @@ export function JournalEntriesPage() {
     const lines = Array.isArray(entry.linesJson)
       ? (entry.linesJson as Array<Record<string, unknown>>)
       : [];
-    const amount = (v: unknown) => (Number(v) > 0 ? fromMinor(toMinor(Number(v))).toFixed(2) : "");
+    // In the entry's currency's decimals: a KWD entry keeps its fils (#460).
+    const amount = (v: unknown) =>
+      Number(v) > 0 ? storedMoney(Number(v), String(entry.currencyCode || profile.currency)) : "";
     setEditingEntryId(entryId);
     setEntryName(String(entry.name ?? entry.title ?? ""));
     setEntryDate(String(entry.userEnteredDate ?? ""));
@@ -883,11 +1020,15 @@ export function JournalEntriesPage() {
   const accountOptions = useMemo(() => {
     const opts: Array<{ value: string; label: string }> = [];
     for (const a of parseAccounts(accountsQuery.data as AccountApiRow[] | undefined)) {
-      opts.push({ value: `${a.sourceId}|`, label: `${a.accountNumber} — ${a.accountName}` });
+      // Archived accounts stay listed (an older entry may use one) but say so.
+      opts.push({
+        value: `${a.sourceId}|`,
+        label: `${a.accountNumber} — ${a.accountName}${a.archived ? " (archived)" : ""}`,
+      });
       for (const sub of a.subAccounts) {
         opts.push({
           value: `${a.sourceId}|${sub.sourceId}`,
-          label: `${[a.accountNumber, sub.number].filter(Boolean).join("-")} — ${sub.name} (${a.accountName})`,
+          label: `${[a.accountNumber, sub.number].filter(Boolean).join("-")} — ${sub.name} (${a.accountName})${sub.archived ? " (archived)" : ""}`,
         });
       }
     }
@@ -934,6 +1075,10 @@ export function JournalEntriesPage() {
     [ledgerRows, profile.currency],
   );
 
+  // Minor units of the entry's currency: cents, or fils for KWD (#460).
+  const entryScale = moneyScale(entryCurrency);
+  const toMinor = (v: string | number) => toMinorAt(Number(v), entryScale);
+  const fromMinor = (m: number) => fromMinorAt(m, entryScale);
   const totalDebitsMinor = draftLines.reduce((sum, l) => sum + toMinor(l.debit || 0), 0);
   const totalCreditsMinor = draftLines.reduce((sum, l) => sum + toMinor(l.credit || 0), 0);
   const totalDebits = fromMinor(totalDebitsMinor);
@@ -970,34 +1115,21 @@ export function JournalEntriesPage() {
       };
     });
 
+    const entry = {
+      name: entryName.trim(),
+      userEnteredDate: entryDate,
+      currencyCode: entryCurrency,
+      description: entryMemo,
+      lines,
+    };
     try {
-      await createManualEntry.mutateAsync({
-        name: entryName.trim(),
-        userEnteredDate: entryDate,
-        currencyCode: entryCurrency,
-        description: entryMemo,
-        lines,
-      });
+      // Editing saves the entry in place: it keeps its number (as in FreshBooks).
+      if (editingEntryId)
+        await updateManualEntry.mutateAsync({ sourceId: editingEntryId, body: entry });
+      else await createManualEntry.mutateAsync(entry);
     } catch (err) {
       toast(apiErrorMessage(err, "Could not save the journal entry"), "error");
       return;
-    }
-    // Editing saves the corrected entry first, then removes the original, so a failure
-    // never leaves the books without the entry.
-    if (editingEntryId) {
-      try {
-        await deleteManualEntry.mutateAsync(editingEntryId);
-      } catch (err) {
-        toast(
-          apiErrorMessage(
-            err,
-            "Saved the corrected entry, but could not remove the original. Delete it from the list.",
-          ),
-          "error",
-        );
-        setShowNewModal(false);
-        return;
-      }
     }
     toast(
       `${editingEntryId ? "Updated" : "Created"} journal entry "${entryName.trim()}" (${money(totalDebits, entryCurrency)})`,
@@ -1151,9 +1283,9 @@ export function JournalEntriesPage() {
           />
         </svg>
         <div style={{ maxWidth: 560 }}>
-          <h3 style={{ margin: "0 0 8px", fontSize: 18, color: "var(--ui-navy)" }}>
+          <h2 style={{ margin: "0 0 8px", fontSize: 18, color: "var(--ui-navy)" }}>
             Ensure your books are up to date with Journal Entries
-          </h3>
+          </h2>
           <p style={{ margin: 0, fontSize: 13.5, color: "var(--text)", lineHeight: 1.5 }}>
             Journal Entries allow you to track transactions outside of Invoices and Expenses-like
             depreciation or loans. They give you flexibility so you can make sure your books stay
@@ -1240,27 +1372,27 @@ export function JournalEntriesPage() {
 
       {/* New Journal Entry Double-Entry Creator Modal */}
       {showNewModal && (
-        <div
+        <ModalBackdrop
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(10, 31, 68, 0.45)",
+            background: "var(--scrim)",
             display: "grid",
             placeItems: "center",
             zIndex: 100,
             padding: 20,
           }}
-          onClick={() => setShowNewModal(false)}
+          onClose={() => setShowNewModal(false)}
         >
-          <div
+          <DialogBox
             className="card pad"
+            onClose={() => setShowNewModal(false)}
             style={{
               width: 900,
               maxWidth: "calc(100vw - 32px)",
               maxHeight: "calc(100vh - 48px)",
               overflowY: "auto",
             }}
-            onClick={(e) => e.stopPropagation()}
           >
             <div
               style={{
@@ -1299,12 +1431,7 @@ export function JournalEntriesPage() {
               </div>
               <div className="field">
                 <label>Date *</label>
-                <input
-                  type="date"
-                  className="input"
-                  value={entryDate}
-                  onChange={(e) => setEntryDate(e.target.value)}
-                />
+                <DatePicker aria-label="Date" value={entryDate} onChange={(v) => setEntryDate(v)} />
               </div>
               <div className="field">
                 <label>Currency</label>
@@ -1386,35 +1513,31 @@ export function JournalEntriesPage() {
                       />
                     </td>
                     <td className="num">
-                      <input
-                        type="number"
-                        step="0.01"
+                      <DecimalInput
+                        currency={entryCurrency}
                         className="input"
+                        aria-label={`Line ${idx + 1} debit`}
                         style={{ width: "100%", textAlign: "right" }}
                         placeholder="0.00"
                         value={line.debit}
-                        onChange={(e) =>
+                        onValueChange={(_, text) =>
                           setDraftLines((prev) =>
-                            prev.map((l, i) =>
-                              i === idx ? { ...l, debit: e.target.value, credit: "" } : l,
-                            ),
+                            prev.map((l, i) => (i === idx ? { ...l, debit: text, credit: "" } : l)),
                           )
                         }
                       />
                     </td>
                     <td className="num">
-                      <input
-                        type="number"
-                        step="0.01"
+                      <DecimalInput
+                        currency={entryCurrency}
                         className="input"
+                        aria-label={`Line ${idx + 1} credit`}
                         style={{ width: "100%", textAlign: "right" }}
                         placeholder="0.00"
                         value={line.credit}
-                        onChange={(e) =>
+                        onValueChange={(_, text) =>
                           setDraftLines((prev) =>
-                            prev.map((l, i) =>
-                              i === idx ? { ...l, credit: e.target.value, debit: "" } : l,
-                            ),
+                            prev.map((l, i) => (i === idx ? { ...l, credit: text, debit: "" } : l)),
                           )
                         }
                       />
@@ -1448,8 +1571,12 @@ export function JournalEntriesPage() {
               style={{
                 marginTop: 16,
                 padding: "14px 18px",
-                background: isBalanced ? "#ecfdf5" : isEmptyEntry ? "#f8fafc" : "#fef2f2",
-                border: `1px solid ${isBalanced ? "#34d399" : isEmptyEntry ? "#cbd5e1" : "#fca5a5"}`,
+                background: isBalanced
+                  ? "var(--green-soft)"
+                  : isEmptyEntry
+                    ? "var(--surface-subtle)"
+                    : "var(--danger-bg)",
+                border: `1px solid ${isBalanced ? "var(--green-border)" : isEmptyEntry ? "var(--border-strong)" : "var(--danger-border)"}`,
                 borderRadius: 6,
                 display: "flex",
                 alignItems: "center",
@@ -1475,7 +1602,11 @@ export function JournalEntriesPage() {
               <div
                 style={{
                   fontWeight: 700,
-                  color: isBalanced ? "#047857" : isEmptyEntry ? "#475569" : "#b91c1c",
+                  color: isBalanced
+                    ? "var(--green-text)"
+                    : isEmptyEntry
+                      ? "var(--text-muted)"
+                      : "var(--danger-text)",
                   fontSize: 14,
                 }}
               >
@@ -1511,13 +1642,18 @@ export function JournalEntriesPage() {
                 type="button"
                 className="btn primary"
                 onClick={handleSaveManualEntry}
-                disabled={!isBalanced || createManualEntry.isPending || deleteManualEntry.isPending}
+                disabled={
+                  !isBalanced ||
+                  createManualEntry.isPending ||
+                  updateManualEntry.isPending ||
+                  deleteManualEntry.isPending
+                }
               >
                 {editingEntryId ? "Save Changes" : "Save Journal Entry"}
               </button>
             </div>
-          </div>
-        </div>
+          </DialogBox>
+        </ModalBackdrop>
       )}
     </>
   );

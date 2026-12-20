@@ -143,6 +143,7 @@ describe("auth endpoints", () => {
       purpose: "invite",
       email: "sam@example.com",
       firstName: "Sam",
+      business: expect.any(String),
     });
     const badPeek = await t!.request("GET", "/api/auth/reset-password?token=nope");
     expect(badPeek.status).toBe(400);
@@ -196,12 +197,13 @@ describe("auth endpoints", () => {
     ).toBe(400);
     const noPw = await t!.request("POST", "/api/auth/profile", { email: "new@example.com" });
     expect(noPw.status).toBe(400);
+    // A new email needs its emailed link, so it can't change without email set up.
     const withPw = await t!.request("POST", "/api/auth/profile", {
       email: "New@Example.com",
       currentPassword: TEST_OWNER.password,
     });
-    expect(withPw.status).toBe(200);
-    expect(withPw.json.user.email).toBe("new@example.com");
+    expect(withPw.status).toBe(503);
+    expect(withPw.json.code).toBe("email_not_configured");
   });
 });
 
@@ -250,7 +252,12 @@ describe("team member endpoints", () => {
     expect((await t!.request("DELETE", `/api/team-members/${member.userSourceId}`)).json).toEqual({
       ok: true,
     });
-    expect((await t!.request("GET", "/api/team-members")).json.data).toHaveLength(1);
+    // Deleted members stay on the list as Deleted (the deleted view), so they can be undeleted.
+    const after = (await t!.request("GET", "/api/team-members")).json.data;
+    expect(after).toHaveLength(2);
+    expect(
+      after.find((m: { userSourceId: string }) => m.userSourceId === member.userSourceId),
+    ).toMatchObject({ status: "Deleted", visibilityState: 2 });
   });
 
   it("enforces role limits for non-owners", async () => {

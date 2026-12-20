@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { createTestApp } from "../test-utils";
+import { defaultInvoiceDueDate } from "../../shared/invoice-terms";
 import {
   createTypedResource,
   deleteTypedResource,
@@ -46,11 +47,11 @@ const action = async (
 ) => any(await executeResourceAction(db, resource, id, name, body));
 
 describe("generate_invoice", () => {
-  it("bills each entry at its project rate, as hours to 4 decimals", async () => {
+  it("bills each entry at its project rate, as hours to 6 decimals", async () => {
     const db = setup();
     const c = create(db, "clients", { organization: "Acme Inc." });
     const p = create(db, "projects", { title: "Website", clientSourceId: c.sourceId, rate: 120 });
-    // 90 minutes = 1.5 h × 120 = 180.00; 20 minutes = 0.3333 h × 120 = 39.996 -> 40.00.
+    // 90 minutes = 1.5 h × 120 = 180.00; 20 minutes = 0.333333 h × 120 = 39.99996 -> 40.00.
     const a = entry(db, {
       projectSourceId: p.sourceId,
       clientSourceId: c.sourceId,
@@ -70,9 +71,12 @@ describe("generate_invoice", () => {
     const inv = res.data;
     expect(inv.clientSourceId).toBe(c.sourceId);
     expect(inv.v3Status).toBe("draft");
+    // The same default terms as "New invoice": due 30 days after it is issued (#217).
+    expect(inv.dueDate).toBe(defaultInvoiceDueDate(inv.createDate));
+    expect(inv.dueDate).not.toBe(inv.createDate);
     expect(inv.lines.map((l: any) => [l.name, l.quantity, l.unitCostAmount, l.amount])).toEqual([
       ["Website", "1.5", "120.00", "180.00"],
-      ["Website", "0.3333", "120.00", "40.00"],
+      ["Website", "0.333333", "120.00", "40.00"],
     ]);
     expect(inv.lines[0].description).toBe("Kickoff");
     expect(inv.amount).toBe("220.00");
@@ -136,6 +140,34 @@ describe("generate_invoice", () => {
     const explicit = await action(db2, "timeEntries", e.sourceId, "generate_invoice", { rate: 99 });
     // 0.5 h × 99 = 49.50
     expect(explicit.data.amount).toBe("49.50");
+  });
+
+  it("simple format: one line per project even with several service rates", async () => {
+    const db = setup();
+    const c = create(db, "clients", { organization: "Acme Inc." });
+    const design = create(db, "services", { name: "Design", rate: 120 });
+    const dev = create(db, "services", { name: "Development", rate: 140 });
+    const p = create(db, "projects", {
+      title: "Service Proj",
+      clientSourceId: c.sourceId,
+      billingMethod: "service_rate",
+    });
+    for (const svc of [design, dev])
+      entry(db, {
+        projectSourceId: p.sourceId,
+        clientSourceId: c.sourceId,
+        serviceSourceId: svc.sourceId,
+        duration: 3600,
+      });
+
+    const res = await action(db, "projects", p.sourceId, "generate_invoice", { format: "simple" });
+    expect(res.ok).toBe(true);
+    // 1 h × 120 + 1 h × 140 = 260 over 2 h: a 130 blended rate.
+    expect(
+      res.data.lines.map((l: any) => [l.name, l.quantity, l.unitCostAmount, l.amount]),
+    ).toEqual([["Service Proj", "2", "130.00", "260.00"]]);
+    expect(res.data.lines[0].description).toContain("(1 h × 120, 1 h × 140)");
+    expect(res.data.amount).toBe("260.00");
   });
 
   it("refuses to invent a rate when none is configured, and bills nothing", async () => {
@@ -245,5 +277,95 @@ describe("timers and project totals", () => {
     const db = setup();
     expect(entry(db, { hours: 1.25 }).duration).toBe(4500);
     expect(entry(db, { hours: "0.5" }).duration).toBe(1800);
+  });
+});
+
+describe("billed time stays as billed (#275)", () => {
+  const billedHour = async () => {
+    const db = setup();
+    const c = create(db, "clients", { organization: "Example Customer" });
+    const p = create(db, "projects", {
+      title: "Site build",
+      clientSourceId: c.sourceId,
+      rate: 100,
+    });
+    const e = entry(db, {
+      projectSourceId: p.sourceId,
+      clientSourceId: c.sourceId,
+      duration: 3600,
+    });
+    const res = await action(db, "timeEntries", "all", "generate_invoice", {
+      clientSourceId: c.sourceId,
+    });
+    expect(res.data.amount).toBe("100.00");
+    return { db, c, p, e, inv: res.data };
+  };
+
+  it("start_timer and stop_timer refuse time billed on an invoice", async () => {
+    const { db, e } = await billedHour();
+    await expect(action(db, "timeEntries", e.sourceId, "start_timer", {})).rejects.toThrow(
+      /billed on invoice/,
+    );
+    await expect(
+      action(db, "timeEntries", e.sourceId, "stop_timer", { duration: 3600 }),
+    ).rejects.toThrow(/billed on invoice/);
+    expect(any(getResource(db, "timeEntries", e.sourceId)).duration).toBe(3600);
+  });
+
+  it("stop_timer with an unknown id doesn't stop someone else's running timer", async () => {
+    const db = setup();
+    const running = await action(db, "timeEntries", "new", "start_timer", {});
+    const res = await action(db, "timeEntries", "999999", "stop_timer", {});
+    expect(res.ok).toBe(false);
+    // Nor does start_timer start a blank timer for it.
+    const start = await action(db, "timeEntries", "999999", "start_timer", {});
+    expect(start.ok).toBe(false);
+    expect(any(getResource(db, "timeEntries", running.data.sourceId)).activeTimer).toBe(true);
+  });
+
+  it("restoring a deleted invoice is refused when its time changed since", async () => {
+    const { db, e, inv } = await billedHour();
+    deleteTypedResource(db, "invoices", inv.sourceId);
+    expect(any(getResource(db, "timeEntries", e.sourceId)).billed).toBe(false);
+    updateTypedResource(db, "timeEntries", e.sourceId, { duration: 10800 });
+    await expect(action(db, "invoices", inv.sourceId, "restore", {})).rejects.toThrow(
+      /changed since it was deleted/,
+    );
+    expect(any(getResource(db, "timeEntries", e.sourceId))).toMatchObject({
+      billed: false,
+      duration: 10800,
+    });
+    // Changed back, it restores and bills the hour again.
+    updateTypedResource(db, "timeEntries", e.sourceId, { duration: 3600 });
+    const restored = await action(db, "invoices", inv.sourceId, "restore", {});
+    expect(restored.ok).toBe(true);
+    expect(any(getResource(db, "timeEntries", e.sourceId))).toMatchObject({
+      billed: true,
+      invoiceSourceId: inv.sourceId,
+    });
+  });
+
+  it("Mark as Unbilled applies to all of the selection or none of it", async () => {
+    const { db, c, e } = await billedHour();
+    const byHand = entry(db, { clientSourceId: c.sourceId, duration: 1800 });
+    updateTypedResource(db, "timeEntries", byHand.sourceId, { billed: true });
+    const res = await action(db, "timeEntries", byHand.sourceId, "mark_unbilled", {
+      timeEntryIds: [byHand.sourceId, e.sourceId],
+    });
+    expect(res.ok).toBe(false);
+    expect(any(getResource(db, "timeEntries", byHand.sourceId)).billed).toBe(true);
+  });
+
+  it("Non-Billable time can't be marked billed", async () => {
+    const db = setup();
+    const e = entry(db, { duration: 3600, billable: false });
+    expect(() => updateTypedResource(db, "timeEntries", e.sourceId, { billed: true })).toThrow(
+      /Non-billable/,
+    );
+    const res = await action(db, "timeEntries", e.sourceId, "mark_billed", {
+      timeEntryIds: [e.sourceId],
+    });
+    expect(res.ok).toBe(false);
+    expect(any(getResource(db, "timeEntries", e.sourceId)).billed).toBe(false);
   });
 });

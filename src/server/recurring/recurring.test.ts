@@ -67,15 +67,28 @@ function setup(opts: { email?: boolean } = {}) {
   const client = any(
     createTypedResource(t.db, "clients", { organization: "Globex", email: "ap@example.com" }),
   );
-  const template = (body: Record<string, unknown>) =>
-    any(
+  // A past next date can't be saved on an Active template (the API refuses it), so a template that
+  // fell behind (the Worker was down on its issue date) is made with a later date and moved back.
+  const template = (body: Record<string, unknown>) => {
+    const { nextDate } = body;
+    const past = typeof nextDate === "string" && nextDate < new Date().toISOString().slice(0, 10);
+    const tpl = any(
       createTypedResource(t.db, "recurringProfiles", {
         clientSourceId: client.sourceId,
         frequency: "m",
         lines: [{ name: "Retainer for ::month:: ::year::", qty: 1, unitCost: 1500 }],
         ...body,
+        ...(past ? { nextDate: "2999-01-01" } : {}),
       }),
     );
+    if (past)
+      t.db
+        .update(schema.recurringProfiles)
+        .set({ nextDate })
+        .where(eq(schema.recurringProfiles.sourceId, tpl.sourceId))
+        .run();
+    return tpl;
+  };
   const deps = { db: t.db, sqlite: t.sqlite };
   const invoices = () =>
     t.db
@@ -121,6 +134,17 @@ describe("schedule math", () => {
     expect(fillDatePlaceholders("::month-1::", "2027-01-10")).toBe("December");
     expect(fillDatePlaceholders("no placeholders", "2027-01-10")).toBe("no placeholders");
   });
+
+  it("fills ::quarter:: as Q1-Q4, with offsets that wrap around the year", () => {
+    expect(fillDatePlaceholders("Support for ::quarter:: ::year::", "2027-06-01")).toBe(
+      "Support for Q2 2027",
+    );
+    expect(fillDatePlaceholders("::quarter-1::", "2027-06-01")).toBe("Q1");
+    expect(fillDatePlaceholders("::quarter-1::", "2027-02-01")).toBe("Q4");
+    expect(fillDatePlaceholders("::quarter+1::", "2027-12-31")).toBe("Q1");
+    expect(fillDatePlaceholders("::QUARTER+6::", "2027-01-01")).toBe("Q3");
+    expect(fillDatePlaceholders("::quarter::", "2027-10-01")).toBe("Q4");
+  });
 });
 
 describe("issuing recurring invoices", () => {
@@ -141,6 +165,36 @@ describe("issuing recurring invoices", () => {
     expect(full.lines[0].name).toBe("Retainer for January 2027");
     expect(full.displayStatus ?? full.status).toMatch(/draft/i);
     expect(profile(tpl.sourceId)).toMatchObject({ nextDate: "2027-02-28", occurrences: 1 });
+  });
+
+  it("fills placeholders in the PO number, and month names in the client's language (R3-Sales)", async () => {
+    const { t, deps, template, invoices, profile } = setup();
+    const french = any(
+      createTypedResource(t.db, "clients", {
+        organization: "Acme SARL",
+        email: "jean@example.com",
+        language: "fr",
+      }),
+    );
+    const tpl = template({
+      clientSourceId: french.sourceId,
+      nextDate: "2027-12-05",
+      poNumber: "PO-::quarter::-::year::",
+      notes: "Période ::month:: ::year::",
+    });
+    await runProfile(deps, profile(tpl.sourceId), { today: "2027-12-05" });
+    const [inv] = invoices();
+    expect(inv.poNumber).toBe("PO-Q4-2027");
+    expect(inv.notes).toBe("Période décembre 2027");
+  });
+
+  it("keeps the template's fixed discount on the invoices it issues", async () => {
+    const { deps, template, invoices, profile } = setup();
+    const tpl = template({ nextDate: "2027-01-31", discountTotal: 100 });
+    expect(tpl.amount).toBe("1400.00");
+    await runProfile(deps, profile(tpl.sourceId), { today: "2027-01-31" });
+    const [inv] = invoices();
+    expect([inv.amount, inv.discountTotal]).toEqual(["1400.00", "-100.00"]);
   });
 
   it("never issues the same date twice, even when run again", async () => {
@@ -268,9 +322,67 @@ describe("issuing recurring invoices", () => {
     expect(recurringPendingAt(deps.db, now)).toBe(now + 2_000);
   });
 
-  it("'Generate now' issues a draft dated today and counts it", async () => {
+  it("'Generate now' delivers the invoice as the template says, and stands in for today's run only", async () => {
+    const { deps, template, invoices, profile, sends } = setup({ email: true });
+    const today = new Date().toISOString().slice(0, 10);
+    // Due today, emailed automatically, with AutoPay (Stripe is off here, so the charge is skipped).
+    const due = template({ nextDate: today, sendEmail: true, autoBill: true });
+    const r = await generateNow(deps, due.sourceId);
+    expect(r.sent).toBe(true);
+    expect(r.autoBill).toMatchObject({ status: "skipped", reason: "stripe-off" });
+    expect(sends).toHaveLength(1);
+    expect(invoices()[0].displayStatus).toBe("sent");
+    // It was today's invoice: the schedule moves on, and the scheduler doesn't issue today again.
+    expect(profile(due.sourceId).nextDate).not.toBe(today);
+    expect(await runProfile(deps, profile(due.sourceId), { today })).toEqual([]);
+
+    // A template with missed dates: today's invoice stands in for them, so the schedule moves past
+    // today and the scheduler doesn't bill those periods again.
+    const missed = template({ nextDate: "2000-01-01", sendEmail: false, totalOccurrences: 0 });
+    await generateNow(deps, missed.sourceId);
+    expect(profile(missed.sourceId).nextDate! > today).toBe(true);
+    expect(profile(missed.sourceId).nextDate!.slice(8)).toBe("01");
+  });
+
+  // R3-Sales QA bug 1: a new template dated in the past billed three invoices and emailed twice.
+  describe("a new template dated 18 days ago, every 10 days", () => {
+    const day = (offset: number) => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() + offset);
+      return d.toISOString().slice(0, 10);
+    };
+
+    it("left to the scheduler: issues the two missed dates and emails only the latest", async () => {
+      const { deps, template, invoices, profile, sends } = setup({ email: true });
+      const tpl = template({ nextDate: day(-18), frequency: "10d", sendEmail: true });
+      await runRecurringStep({ ...deps, recordEvent: () => {} });
+      await runRecurringStep({ ...deps, recordEvent: () => {} });
+      const issued = invoices().sort((a, b) => a.createDate!.localeCompare(b.createDate!));
+      expect(issued.map((i) => [i.createDate, i.displayStatus])).toEqual([
+        [day(-18), "draft"],
+        [day(-8), "sent"],
+      ]);
+      expect(sends).toHaveLength(1);
+      expect(profile(tpl.sourceId)).toMatchObject({ nextDate: day(2), occurrences: 2 });
+    });
+
+    it("with Generate Now right after saving (the old editor): one invoice today, one email", async () => {
+      const { deps, template, invoices, profile, sends } = setup({ email: true });
+      const tpl = template({ nextDate: day(-18), frequency: "10d", sendEmail: true });
+      const r = await generateNow(deps, tpl.sourceId);
+      expect(r.sent).toBe(true);
+      await runRecurringStep({ ...deps, recordEvent: () => {} });
+      await runRecurringStep({ ...deps, recordEvent: () => {} });
+      expect(invoices().map((i) => [i.createDate, i.displayStatus])).toEqual([[day(0), "sent"]]);
+      expect(sends).toHaveLength(1);
+      // The schedule keeps its cadence from the start date (-18, -8, +2).
+      expect(profile(tpl.sourceId)).toMatchObject({ nextDate: day(2), occurrences: 1 });
+    });
+  });
+
+  it("'Generate now' leaves a draft for a template that doesn't email, and counts it", async () => {
     const { deps, template, invoices, profile } = setup();
-    const tpl = template({ nextDate: "2999-01-01" });
+    const tpl = template({ nextDate: "2999-01-01", sendEmail: false });
     const r = await generateNow(deps, tpl.sourceId);
     expect(r.invoiceSourceId).toBeTruthy();
     expect(invoices()).toHaveLength(1);

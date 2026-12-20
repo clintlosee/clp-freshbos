@@ -3,6 +3,8 @@
 // authenticated /api/resources/* APIs.
 import { setFormatDefaults } from "../../lib/format";
 import { countryDisplayName } from "../../../shared/countries";
+import { documentAddress } from "../../../shared/address";
+import type { PostalAddress } from "../../../shared/address";
 import type { DocumentStringKey, Translate } from "../../../shared/document-i18n";
 import type {
   PaperClientInfo,
@@ -45,17 +47,52 @@ export class PublicFetchError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** The error's other fields (`code`, …). */
+    public details: Raw = {},
   ) {
     super(message);
   }
 }
 
+/** A public document names its business in its token. Portal and checkout links use the
+ * query string. A bare link always belongs to the primary business, even in a reused tab. */
+export function shownBusiness(
+  pathname = typeof window === "undefined" ? "" : window.location.pathname,
+): string | null {
+  const tokenPage = /^\/(?:view\/(?:invoice|estimate)|sign)\/([^/?#]+)/.exec(pathname);
+  if (!tokenPage) {
+    if (typeof window === "undefined") return null;
+    const id = new URLSearchParams(window.location.search).get("business");
+    return id && /^biz_[a-f0-9]{10}$/.test(id) ? id : null;
+  }
+  let token = tokenPage[1]!;
+  try {
+    token = decodeURIComponent(token);
+  } catch {
+    return null;
+  }
+  const prefix = token.slice(0, Math.max(0, token.indexOf(".")));
+  return /^biz_[a-f0-9]{10}$/.test(prefix) ? prefix : null;
+}
+
+/** The client portal of the page's business: `/portal`, or `/portal?business=<id>` (#751). */
+export function clientPortalHref(): string {
+  return withPageBusiness("/portal");
+}
+
+/** Add the current page's business to a client-facing link or request. */
+export function withPageBusiness(url: string): string {
+  const business = shownBusiness();
+  if (!business || /[?&]business=/.test(url)) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}business=${encodeURIComponent(business)}`;
+}
+
 /** GET a public endpoint. Throws PublicFetchError with the HTTP status on failure. */
 export async function publicGet<T>(url: string): Promise<T> {
-  const res = await fetch(url, { headers: { Accept: "application/json" } });
-  const body = (await res.json().catch(() => ({}))) as { error?: string };
+  const res = await fetch(withPageBusiness(url), { headers: { Accept: "application/json" } });
+  const body = (await res.json().catch(() => ({}))) as Raw & { error?: string };
   if (!res.ok)
-    throw new PublicFetchError(res.status, body.error || `Request failed (${res.status})`);
+    throw new PublicFetchError(res.status, body.error || `Request failed (${res.status})`, body);
   return body as T;
 }
 
@@ -64,7 +101,7 @@ export async function publicPost<T = Raw>(
   url: string,
   body: unknown,
 ): Promise<{ ok: boolean; status: number; data: T & { error?: string } }> {
-  const res = await fetch(url, {
+  const res = await fetch(withPageBusiness(url), {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(body ?? {}),
@@ -80,7 +117,11 @@ export function businessToCompany(b: unknown): PaperCompanyInfo {
   const locale = str(r.locale);
   const currency = str(r.currency);
   if (locale || currency)
-    setFormatDefaults({ locale: locale || undefined, currency: currency || undefined });
+    setFormatDefaults({
+      locale: locale || undefined,
+      currency: currency || undefined,
+      dateFormat: str(r.dateFormat),
+    });
   const city = str(r.city);
   const province = str(r.province);
   const postal = str(r.postalCode ?? r.postal_code ?? r.code);
@@ -94,6 +135,27 @@ export function businessToCompany(b: unknown): PaperCompanyInfo {
     country: countryDisplayName(str(r.country), locale || undefined),
     taxNumber: str(r.taxNumber) || undefined,
     logoUrl: str(r.logoUrl) || undefined,
+  };
+}
+
+/** Each tax's registration number by tax name, from a portal payload's business (when shown). */
+export function businessTaxNumbers(b: unknown): Record<string, string> {
+  const r = isRecord(b) && isRecord(b.taxNumbers) ? b.taxNumbers : {};
+  const out: Record<string, string> = {};
+  for (const [name, number] of Object.entries(r)) if (str(number)) out[name] = str(number);
+  return out;
+}
+
+/** The address's parts with empty ones left undefined, as the paper sheet expects. */
+function presentParts(a: PostalAddress) {
+  const part = (v: string | null | undefined) => v || undefined;
+  return {
+    street: part(a.street),
+    street2: part(a.street2),
+    city: part(a.city),
+    province: part(a.province),
+    postalCode: part(a.postalCode),
+    country: part(a.country),
   };
 }
 
@@ -111,12 +173,31 @@ export function documentClient(doc: Raw, client?: unknown): PaperClientInfo | un
   return {
     organization: organization || contactName,
     contactName: contactName || undefined,
-    street: str(doc.street ?? c.pStreet) || undefined,
-    street2: str(doc.street2 ?? c.pStreet2) || undefined,
-    city: str(doc.city ?? c.pCity) || undefined,
-    province: str(doc.province ?? c.pProvince) || undefined,
-    postalCode: str(doc.code ?? c.pCode) || undefined,
-    country: str(doc.country ?? c.pCountry) || undefined,
+    // The portal payload names the postal code `postalCode` (the database column is `code`).
+    ...presentParts(
+      documentAddress(
+        {
+          street: str(doc.street),
+          street2: str(doc.street2),
+          city: str(doc.city),
+          province: str(doc.province),
+          postalCode: str(doc.postalCode ?? doc.postal_code),
+          code: str(doc.code),
+          country: str(doc.country),
+        },
+        {
+          pStreet: str(c.pStreet),
+          pStreet2: str(c.pStreet2),
+          pCity: str(c.pCity),
+          pProvince: str(c.pProvince),
+          pCode: str(c.pCode),
+          pCountry: str(c.pCountry),
+        },
+      ),
+    ),
+    // The client's tax ID, printed under the address (FreshBooks).
+    vatNumber: str(doc.vatNumber ?? doc.vat_number) || undefined,
+    vatName: str(doc.vatName ?? doc.vat_name) || undefined,
   };
 }
 
@@ -201,12 +282,17 @@ export function isProposalDocument(doc: Raw): boolean {
 /** Server error codes a client may see, as translation keys (src/shared/document-i18n.ts). */
 const CLIENT_ERROR_KEYS: Record<string, DocumentStringKey> = {
   payment_in_progress: "paymentInProgress",
+  payment_recorded: "paymentJustRecorded",
+  already_paid: "invoicePaidInFull",
   not_payable: "notPayableOnline",
   invalid_amount: "invalidPayAmount",
   invalid_tip: "enterValidTip",
   mixed_currency: "portalOneCurrency",
   payment_unavailable: "payError",
+  // Below Stripe's smallest charge: a larger amount works, trying later never will (#828).
+  amount_too_small: "amountTooSmallOnline",
   rate_limited: "tooManyAttempts",
+  no_saved_method: "payError",
 };
 
 /**
@@ -216,6 +302,14 @@ const CLIENT_ERROR_KEYS: Record<string, DocumentStringKey> = {
 export function clientPayError(t: Translate, res: { status: number; data: object }): string {
   if (res.status === 429) return t("tooManyAttempts");
   const code = (res.data as { code?: unknown }).code;
+  // The Stripe account can't charge the invoice's currency (#461).
+  const currency = (res.data as { currency?: unknown }).currency;
+  if (code === "currency_unsupported" && typeof currency === "string")
+    return t("cardCurrencyUnavailable", { currency });
+  // A tip above the most a client can add says what that is (#701).
+  const max = (res.data as { max?: unknown }).max;
+  if (code === "tip_too_large" && typeof max === "string")
+    return t("enterTipUpTo", { max: Number(max).toLocaleString() });
   const key = typeof code === "string" ? CLIENT_ERROR_KEYS[code] : undefined;
   return t(key ?? "payError");
 }

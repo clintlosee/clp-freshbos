@@ -7,14 +7,19 @@
  * clears the value. With SETTINGS_ENCRYPTION_KEY set, secrets are also encrypted at rest
  * (see security/secret-box.ts).
  */
+import { DEFAULT_INVOICE_DUE_DAYS, normalizePaymentTermsDays } from "../shared/invoice-terms";
+import { moneyFractionDigits } from "../shared/money";
 import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../db/client";
 import { businessSettings, businesses } from "../db/schema";
+import { nonPrimaryBusinessId } from "./business-context";
 import { EMPTY_BUSINESS_PROFILE } from "../shared/business";
 import type { BusinessProfile } from "../shared/business";
 import { documentBrandFrom } from "../shared/document-style";
-import { timeEntryFormat } from "../shared/time-entry-times";
+import { formatBusinessDate, normalizeDateFormat } from "../shared/field-date-format";
+import { timeEntryFormat, timeWeekStart } from "../shared/time-entry-times";
 import {
+  fiscalStartFromStored,
   fiscalStartMonthFromEnd,
   parseFiscalYearEndDay,
   parseFiscalYearEndMonth,
@@ -147,6 +152,8 @@ const DEFAULT_SETTINGS: Record<string, Section> = {
     paymentFailed: true,
     /** A client accepts an estimate. */
     estimateAccepted: true,
+    /** A client signs or declines an agreement, or one needs the business's countersignature. */
+    agreementActivity: true,
     /** A recurring invoice is sent. */
     recurringInvoiceSent: true,
     /** A recurring invoice couldn't be emailed to the client. */
@@ -177,9 +184,19 @@ const DEFAULT_SETTINGS: Record<string, Section> = {
     allowBankTransfer: false,
     allowPartial: false,
     allowTips: false,
+    /** Processing fees of online payments from this date (YYYY-MM-DD) are recorded as expenses; "" is off. */
+    feeExpensesFrom: "",
   },
-  "time-tracking": { format: "decimal", roundTo: "none", entryFormat: "duration" },
+  "time-tracking": {
+    format: "decimal",
+    roundTo: "none",
+    entryFormat: "duration",
+    weekStart: "0",
+    defaultProjectServiceIds: [],
+  },
   "recurring-templates": { autoApplyCredits: true },
+  // Settings → Invoices → Payment terms (#735): days from issue to due for new invoices.
+  invoices: { paymentTermsDays: 30 },
   accounting: { advancedAccounting: false, financialLockDate: "" },
   apps: { connectedApps: [] },
 };
@@ -456,7 +473,7 @@ export function writeSettingsSection(db: DatabaseClient, section: string, body: 
   }
 
   db.update(businessSettings).set(typed).where(eq(businessSettings.id, row.id)).run();
-  syncBusinessRow(db);
+  syncBusinessRow(db, section === "business" && isRecord(body) ? body : null);
   return readSettings(db)[section];
 }
 
@@ -529,7 +546,7 @@ export function fiscalYearFrom(
 }
 
 /** Keeps the `businesses` row for the configured business in step with the settings. */
-function syncBusinessRow(db: DatabaseClient) {
+function syncBusinessRow(db: DatabaseClient, businessBody: Record<string, unknown> | null) {
   const all = readSettings(db) as Record<string, any>;
   const id = str(all.business?.businessSourceId);
   if (!id) return;
@@ -550,22 +567,46 @@ function syncBusinessRow(db: DatabaseClient) {
       addressPostalCode: strOrNull(all.business.postalCode) ?? bizRow.addressPostalCode,
       addressCountry: strOrNull(all.business.country) ?? bizRow.addressCountry,
       phoneNumber: strOrNull(all.business.businessPhone) ?? bizRow.phoneNumber,
-      dateFormat: strOrNull(all.business.dateFormat) ?? bizRow.dateFormat,
+      // A date format the request sets is kept as set (Automatic clears an imported one); else unchanged.
+      dateFormat:
+        businessBody && businessBody.dateFormat !== undefined
+          ? normalizeDateFormat(businessBody.dateFormat) || null
+          : (strOrNull(all.business.dateFormat) ?? bizRow.dateFormat),
       updatedAt: new Date().toISOString(),
     })
     .where(eq(businesses.sourceId, id))
     .run();
 }
 
-/** URL the client (and public portal) can load the business logo from, or "". */
-export function logoUrlFor(logoFileSourceId: string | null | undefined): string {
-  return logoFileSourceId ? "/api/public/logo" : "";
+/**
+ * URL the client (and public portal) can load the business logo from, or "". A business other than
+ * #1 names itself: an `<img>` sends no business header, and client pages ignore the staff cookie.
+ */
+export function logoUrlFor(db: object, logoFileSourceId: string | null | undefined): string {
+  if (!logoFileSourceId) return "";
+  const business = nonPrimaryBusinessId(db);
+  return business
+    ? `/api/public/logo?business=${encodeURIComponent(business)}`
+    : "/api/public/logo";
+}
+
+/**
+ * A date (YYYY-MM-DD, or a timestamp's date) in the business's date format, for messages the server
+ * writes (#761): "12/31/2020", "31/12/2020" or "2020-12-31".
+ */
+export function businessDate(db: DatabaseClient, value: string): string {
+  const profile = getBusinessProfile(db);
+  return formatBusinessDate(value, profile.locale || "en-US", profile.dateFormat);
 }
 
 export function getBusinessProfile(db: DatabaseClient): BusinessProfile {
   const all = readSettings(db) as Record<string, any>;
   const b = all.business ?? {};
   const f = all.finance ?? {};
+  // Same source as the reports (business-info.ts): the typed fiscal_year_end column.
+  const fiscalStart = fiscalStartFromStored(
+    db.select().from(businessSettings).get()?.fiscalYearEnd,
+  );
   return {
     name: str(b.name),
     email: str(b.email),
@@ -578,16 +619,36 @@ export function getBusinessProfile(db: DatabaseClient): BusinessProfile {
     country: str(b.country),
     currency: str(f.defaultCurrency || f.baseCurrencyCode) || EMPTY_BUSINESS_PROFILE.currency,
     locale: str(b.locale) || EMPTY_BUSINESS_PROFILE.locale,
+    dateFormat: normalizeDateFormat(b.dateFormat),
     timezone: str(b.timezone) || EMPTY_BUSINESS_PROFILE.timezone,
     taxNumber: str(f.taxNumber),
-    logoUrl: logoUrlFor(str(b.logoFileSourceId)),
-    // Same source as the reports (business-info.ts): the typed fiscal_year_end column.
-    fiscalYearStartMonth: fiscalStartMonthFromEnd(
-      parseFiscalYearEndMonth(db.select().from(businessSettings).get()?.fiscalYearEnd),
-    ),
+    logoUrl: logoUrlFor(db, str(b.logoFileSourceId)),
+    fiscalYearStartMonth: fiscalStart.month,
+    fiscalYearStartDay: fiscalStart.day,
     documentBrand: documentBrandFrom(all),
     timeEntryFormat: timeEntryFormat(all["time-tracking"]?.entryFormat),
+    timeWeekStart: timeWeekStart(all["time-tracking"]?.weekStart),
+    defaultProjectServiceIds: Array.isArray(all["time-tracking"]?.defaultProjectServiceIds)
+      ? all["time-tracking"].defaultProjectServiceIds.map(String)
+      : [],
+    expenseAmountsIncludeTax: expenseAmountsIncludeTax(db),
+    paymentTermsDays:
+      normalizePaymentTermsDays(all.invoices?.paymentTermsDays) ?? DEFAULT_INVOICE_DUE_DAYS,
   };
+}
+
+/**
+ * Business-wide default for expense tax entry (finance.expenseAmountsIncludeTax). Older installs kept
+ * it at the top level of raw_json. Default: true, the receipt's total with tax included (FreshBooks).
+ */
+export function expenseAmountsIncludeTax(db: DatabaseClient): boolean {
+  const finance = (readSettings(db) as Record<string, any>).finance;
+  const fromSettings =
+    finance && typeof finance === "object" ? finance.expenseAmountsIncludeTax : undefined;
+  if (fromSettings !== undefined) return fromSettings !== false;
+  const raw = db.select({ rawJson: businessSettings.rawJson }).from(businessSettings).limit(1).get()
+    ?.rawJson as Record<string, unknown> | null | undefined;
+  return !(raw && typeof raw === "object" && raw.expenseAmountsIncludeTax === false);
 }
 
 const PROFILE_TO_SETTINGS: Record<keyof BusinessProfile, [string, string] | null> = {
@@ -602,12 +663,18 @@ const PROFILE_TO_SETTINGS: Record<keyof BusinessProfile, [string, string] | null
   country: ["business", "country"],
   currency: ["finance", "defaultCurrency"],
   locale: ["business", "locale"],
+  dateFormat: ["business", "dateFormat"],
   timezone: ["business", "timezone"],
   taxNumber: ["finance", "taxNumber"],
   logoUrl: null,
   fiscalYearStartMonth: null,
+  fiscalYearStartDay: null,
   documentBrand: null,
   timeEntryFormat: null,
+  timeWeekStart: null,
+  defaultProjectServiceIds: null,
+  expenseAmountsIncludeTax: null,
+  paymentTermsDays: null,
 };
 
 export function updateBusinessProfile(
@@ -665,7 +732,11 @@ export function formatMoney(amount: number | string, currency: string, locale?: 
   const loc = locale || undefined;
   if (isValidCurrency(code)) {
     try {
-      return new Intl.NumberFormat(loc, { style: "currency", currency: code }).format(n);
+      return new Intl.NumberFormat(loc, {
+        style: "currency",
+        currency: code,
+        ...moneyFractionDigits(code),
+      }).format(n);
     } catch {
       // fall through
     }

@@ -42,6 +42,7 @@ Before the Durable Object runs a new version's migrations, it saves a restore po
 - Cloudflare keeps 30 days of history, so older restore points can't be restored.
 - They cover the database only. Files in R2 aren't touched by migrations, and aren't rolled back.
 - Point-in-time recovery isn't available in local development, so no restore points are saved there.
+- **Restore to a moment** (same page) goes back to any date and time in the last 30 days, not only to a saved point. See [Backups](deploy-cloudflare.md#backups).
 
 **Going back to an older version takes two steps, in this order:**
 
@@ -50,18 +51,24 @@ Before the Durable Object runs a new version's migrations, it saves a restore po
 
 The other way round, the newer version still running would see the older database and update it again.
 
+### Sign-in data and restore points
+
+Sign-in data lives in its own Durable Object, the directory: people, passwords, two-factor, sessions, personal access tokens and connected apps. The update that added the directory copies this data there on its first start, keeping every id, so nobody is signed out. Restore points (and restoring to a moment) cover the books only, so restoring one doesn't change anyone's password or sign out connected apps. Restoring a backup file brings back the passwords, two-factor and access tokens from the file for the people who sign in to that business only, and signs them out. Anyone who also belongs to another business keeps their sign-in as it is (password, two-factor, sessions and access tokens).
+
+Rolling back past that update works: the business database still has its sign-in tables as they were before the update. Anyone who changed their password since then uses their old password again, and anyone who signed in since then signs in again.
+
 ## If an update fails
 
 Each migration runs in its own transaction, so a migration that throws undoes itself. But when an update brings several migrations and a later one throws, the earlier ones stay applied, and the database can't start. Freshbos then runs in **recovery mode**: the app shows "couldn't start after an update", and every API request answers `503` with `"recovery": true`.
 
 1. Open `https://<your site>/recovery`. Enter your `SETUP_TOKEN` secret or, if you didn't set one, the one-time code printed in the Worker log (dashboard → your Worker → **Logs**, or `pnpm exec cf observability tail --worker <worker name>`).
-2. It shows the error and the restore point saved just before this update (the first one, even if the object restarted in recovery mode since). If this update saved none, it says so: it never offers an earlier update's restore point, which would undo more than this update. Then roll back (step 3) and restore a backup file if you need to. Click **Restore the database to before the update**. The database goes back to that moment and restarts. So that the same version doesn't run the update again, a small marker in the R2 bucket (`_freshbos/migration-hold.json`) holds it back: the site stays in recovery mode, showing that the database was restored.
+2. It shows the error and the restore point saved just before this update (the first one, even if the object restarted in recovery mode since). If this update saved none, it says so: it never offers an earlier update's restore point, which would undo more than this update. Then roll back (step 3) and restore a backup file if you need to. Click **Restore the database to before the update**. The database goes back to that moment and restarts. So that the same version doesn't run the update again, a small marker in the R2 bucket (`_freshbos/migration-hold.json`, or `b/<business id>/_freshbos/migration-hold.json` for a business other than your first) holds it back: that business stays in recovery mode, showing that the database was restored. Each business has its own marker, so restoring one doesn't hold back the others.
 3. Roll the Worker back to the version before the update (dashboard → **Deployments**). The older version starts on the restored database. A different version (the rollback, or a later fixed release) ignores the marker.
 4. Please [open an issue](https://github.com/wesbos/freshbos/issues) with the error, without any of your data.
 
 When an update's migrations have all run, its restore point is marked completed. If start-up fails later with the database up to date (no migrations pending), it isn't a failed update: `/recovery` shows the error but offers no restore point, since restoring wouldn't fix it. If it started after a deploy, roll the Worker back to the previous version (dashboard → **Deployments**) and [open an issue](https://github.com/wesbos/freshbos/issues) with the error. Earlier restore points are still in **Settings → Backups** once the site starts again.
 
-Without an R2 bucket there's no marker: the restore happens when the database next restarts, so roll the Worker back straight after. **Try the update again instead** (shown after a restore) removes the marker and restarts.
+Without an R2 bucket there's no marker: the restore happens when the database next restarts, so roll the Worker back straight after. **Try the update again instead** (shown after a restore) removes that business's marker and restarts it.
 
 ## Moving from Wrangler to the cf CLI (one time)
 

@@ -8,17 +8,17 @@
  *   2. `rows`: the rows, a batch at a time, inserted into the staging tables with bound parameters
  *      (binary values never become SQL text, so no statement comes near the 100 KB limit).
  *   3. `commit`: checks every table got all of its rows, then in ONE transaction clears the live
- *      tables, copies the staged rows in and drops the staging tables. If any of it fails the
- *      transaction rolls back and the live data is untouched.
+ *      tables, copies the staged rows in, runs any migrations the backup predates and drops the
+ *      staging tables. If any of it fails the transaction rolls back and the live data is untouched.
  *
  * Until `commit`, the live data is never touched: a backup that can't be loaded (unknown table or
  * column, bad value, missing rows, an interrupted upload) leaves the target exactly as it was.
  */
 import { z } from "zod";
 import type { SqliteDatabase } from "../../db/d1-adapter";
+import { migrateDatabase } from "../../db/migrations";
 import { RESTORE_CLEARED_TABLES } from "../../scripts/lib/backup-file";
 import type { AppServices } from "../app-context";
-import { forgetAuthInstances } from "../auth/handler";
 import { clearMerchantModelCache } from "../services/banking-service";
 import { appTables, RESTORE_TABLE_PREFIX } from "./admin";
 import { defineOp, OpError } from "./types";
@@ -160,21 +160,22 @@ function validatePlan(sqlite: SqliteDatabase, plan: RestorePlan): void {
 export const restore = defineOp({
   access: "admin",
   input: RestoreInput,
-  run: ({ sqlite, services }, input) => {
+  run: async ({ sqlite, services }, input) => {
     const result = runRestore(sqlite, input);
-    if (input.step === "commit") forgetRestoredCaches(services);
+    if (input.step === "commit") await forgetRestoredCaches(services);
     return result;
   },
 });
 
 /**
  * After a restore commits: drops in-memory caches built from the replaced data, so nothing keeps
- * serving the old values (Better Auth's secret above all). Both restore paths call it: this op
- * and Settings → Backups (src/server/ops/backups.ts).
+ * serving the old values, and hands the restored members' sign-in data (passwords, two-factor,
+ * access tokens) to the directory, signing them out. Both restore paths call it: this op and
+ * Settings → Backups (src/server/ops/backups.ts).
  */
-export function forgetRestoredCaches(services: AppServices): void {
-  forgetAuthInstances(services);
+export async function forgetRestoredCaches(services: AppServices): Promise<void> {
   clearMerchantModelCache(services.db);
+  await services.identity.afterRestore();
 }
 
 /** One step of a restore (also Settings → Backups, src/server/ops/backups.ts). */
@@ -258,6 +259,7 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
   const byName = new Map(plan.map((t) => [t.name, t]));
   const inserts = order.flatMap((name) => byName.get(name) ?? []);
   let rows = 0;
+  let migrated: string[] = [];
   try {
     sqlite.transaction(() => {
       for (const name of [...order].reverse()) sqlite.prepare(`DELETE FROM ${ident(name)}`).run();
@@ -270,6 +272,11 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
           )
           .run().changes;
       }
+      // A backup from an older Freshbos rolls schema_migrations back with its data: migrate it now,
+      // in the same transaction, so no request ever reads or writes the restored rows in an old
+      // shape (a later start-up would otherwise migrate rows saved since, a second time). Migrations
+      // are safe to re-run on the current schema; if one fails, the whole restore rolls back.
+      migrated = migrateDatabase(sqlite, { transaction: false });
       dropStaging(sqlite);
     })();
   } catch (err) {
@@ -279,5 +286,5 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
       `Restore failed and was rolled back (nothing was changed): ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  return { ok: true as const, step: input.step, tables: plan.length, rows };
+  return { ok: true as const, step: input.step, tables: plan.length, rows, migrated };
 }

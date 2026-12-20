@@ -6,39 +6,64 @@
  * - verify webhook signatures (`Stripe-Signature`, HMAC-SHA256, 5 minute tolerance).
  * Payments are only recorded from verified webhooks; nothing here pretends a charge happened.
  */
-import { parseMinor } from "../shared/money";
+import { gatewayFetch } from "./gateway-fetch";
+import { fromStripeAmount, toStripeAmount, toStripeAmountExact } from "../shared/gateway-amounts";
 
-export type StripeConfig = { secretKey: string; webhookSecret: string | null };
+export type StripeConfig = {
+  secretKey: string;
+  webhookSecret: string | null;
+  /**
+   * Where the Stripe API is: https://api.stripe.com unless STRIPE_API_BASE_URL points a development
+   * server at a fake Stripe (scripts/mock-stripe.mjs, the end-to-end tests). See stripeApiBase().
+   */
+  apiBase?: string | null;
+  /**
+   * The business that makes Stripe objects with this config (its Durable Object name). Put in the
+   * metadata of every object Freshbos creates, so a business sharing the Stripe account with another
+   * never records the other's payments (#826).
+   */
+  business?: string | null;
+};
 
-/** Currencies Stripe treats as zero-decimal (amounts are not multiplied by 100). */
-const ZERO_DECIMAL = new Set([
-  "BIF",
-  "CLP",
-  "DJF",
-  "GNF",
-  "JPY",
-  "KMF",
-  "KRW",
-  "MGA",
-  "PYG",
-  "RWF",
-  "UGX",
-  "VND",
-  "VUV",
-  "XAF",
-  "XOF",
-  "XPF",
-]);
+/** Metadata key naming the business a Stripe object belongs to (#826). */
+export const BUSINESS_METADATA_KEY = "freshbos_business";
 
-/** Amount in Stripe's smallest currency unit, computed exactly (no float multiplication). */
-export function toStripeAmount(amount: number | string, currency: string): number {
-  return parseMinor(amount, ZERO_DECIMAL.has(currency.toUpperCase()) ? 0 : 2);
+/** `metadata` with the config's business added, when it has one. */
+function tagMetadata(
+  config: StripeConfig,
+  metadata: Record<string, string>,
+): Record<string, string> {
+  return config.business ? { ...metadata, [BUSINESS_METADATA_KEY]: config.business } : metadata;
 }
 
-export function fromStripeAmount(amount: number, currency: string): number {
-  const cur = currency.toUpperCase();
-  return ZERO_DECIMAL.has(cur) ? amount : amount / 100;
+/** The real Stripe API. The only base a production Worker ever talks to. */
+export const STRIPE_API_BASE = "https://api.stripe.com";
+
+/**
+ * The Stripe API origin for this Worker: STRIPE_API_BASE_URL (its origin) in development, and always
+ * https://api.stripe.com in production, whatever the variable says (runtime/env.ts also refuses to
+ * start a production Worker with another value).
+ */
+export function stripeApiBase(env: { production: boolean; stripeApiBase?: string | null }): string {
+  const override = env.stripeApiBase?.trim();
+  if (!override || env.production) return STRIPE_API_BASE;
+  try {
+    const url = new URL(override);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return STRIPE_API_BASE;
+    return url.origin;
+  } catch {
+    return STRIPE_API_BASE;
+  }
 }
+
+/** The full URL of a Stripe API path (`/v1/...`) for this config. */
+function stripeUrl(config: StripeConfig, path: string): string {
+  return `${config.apiBase || STRIPE_API_BASE}${path}`;
+}
+
+// Stripe's minor units per currency (zero-decimal, ISK/UGX ×100, three-decimal) live in
+// shared/gateway-amounts.ts, next to PayPal's.
+export { fromStripeAmount, toStripeAmount } from "../shared/gateway-amounts";
 
 /**
  * The Checkout page language for a client's document locale (shared/document-i18n.ts): Stripe's
@@ -105,7 +130,8 @@ export async function createStripeCheckoutSession(
     metadata: Record<string, string>;
     /**
      * One line per item instead of a single `productName` line (a portal payment of several
-     * invoices). `amount` must equal their sum.
+     * invoices). `amount` must equal their sum, and be one Stripe can charge; the lines are sent
+     * exactly.
      */
     lineItems?: Array<{ name: string; amount: number | string }>;
     /** Save the card on a Stripe customer for later off-session charges (the client's existing customer, if known). */
@@ -115,7 +141,7 @@ export async function createStripeCheckoutSession(
       payerType?: "personal" | "business";
     };
   },
-): Promise<{ id: string; url: string }> {
+): Promise<{ id: string; url: string; expiresAt: number | null }> {
   const params = new URLSearchParams();
   params.set("mode", "payment");
   params.set("success_url", input.successUrl);
@@ -153,16 +179,21 @@ export async function createStripeCheckoutSession(
     );
     params.set(
       `line_items[${i}][price_data][unit_amount]`,
-      String(toStripeAmount(item.amount, input.currency)),
+      // Several lines: each exactly, as only their total must be on Stripe's step (#668).
+      String(
+        input.lineItems?.length
+          ? toStripeAmountExact(item.amount, input.currency)
+          : toStripeAmount(item.amount, input.currency),
+      ),
     );
     params.set(`line_items[${i}][quantity]`, "1");
   });
-  for (const [k, v] of Object.entries(input.metadata)) {
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata))) {
     params.set(`metadata[${k}]`, v);
     params.set(`payment_intent_data[metadata][${k}]`, v);
   }
 
-  const resp = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+  const resp = await gatewayFetch("Stripe", stripeUrl(config, "/v1/checkout/sessions"), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${config.secretKey}`,
@@ -170,17 +201,28 @@ export async function createStripeCheckoutSession(
     },
     body: params.toString(),
   });
-  const json = (await resp.json().catch(() => ({}))) as {
+  const json = resp.json as {
     id?: string;
     url?: string;
-    error?: { message?: string };
+    expires_at?: number;
+    error?: { message?: string; code?: string };
   };
   if (!resp.ok || !json.url || !json.id) {
-    throw new Error(
-      json.error?.message ? `Stripe: ${json.error.message}` : `Stripe returned HTTP ${resp.status}`,
+    // Stripe's error code goes with it: amount_too_small is the client's to fix, not "try later" (#764).
+    throw Object.assign(
+      new Error(
+        json.error?.message
+          ? `Stripe: ${json.error.message}`
+          : `Stripe returned HTTP ${resp.status}`,
+      ),
+      { status: resp.status, code: json.error?.code ?? null },
     );
   }
-  return { id: json.id, url: json.url };
+  return {
+    id: json.id,
+    url: json.url,
+    expiresAt: typeof json.expires_at === "number" ? json.expires_at : null,
+  };
 }
 
 /**
@@ -212,18 +254,24 @@ async function stripeCall(
   };
   if (method === "POST") headers["Content-Type"] = "application/x-www-form-urlencoded";
   if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
-  const resp = await fetch(`https://api.stripe.com${path}`, {
+  const resp = await gatewayFetch("Stripe", stripeUrl(config, path), {
     method,
     headers,
     body: method === "POST" ? (params?.toString() ?? "") : undefined,
   });
-  const json = (await resp.json().catch(() => ({}))) as Record<string, any> & StripeErrorBody;
-  return { ok: resp.ok, status: resp.status, json };
+  return {
+    ok: resp.ok,
+    status: resp.status,
+    json: resp.json as Record<string, any> & StripeErrorBody,
+  };
 }
 
-function stripeError(status: number, json: StripeErrorBody): Error {
-  return new Error(
-    json.error?.message ? `Stripe: ${json.error.message}` : `Stripe returned HTTP ${status}`,
+function stripeError(status: number, json: StripeErrorBody): Error & { status: number } {
+  return Object.assign(
+    new Error(
+      json.error?.message ? `Stripe: ${json.error.message}` : `Stripe returned HTTP ${status}`,
+    ),
+    { status },
   );
 }
 
@@ -316,7 +364,25 @@ export type OffSessionChargeResult =
   /** Stripe accepted the charge; the webhook records the payment. */
   | { outcome: "started"; paymentIntentId: string; status: string }
   /** Declined, or the bank wants the client to confirm (SCA): nothing was charged. */
-  | { outcome: "failed"; paymentIntentId: string | null; code: string | null; message: string };
+  | {
+      outcome: "failed";
+      paymentIntentId: string | null;
+      code: string | null;
+      message: string;
+      /**
+       * Stripe answered that it is still working on this key's first request (409
+       * idempotency_key_in_use): it has the charge, so not finding it later doesn't mean it was
+       * never made (#659).
+       */
+      stripeHasIt?: boolean;
+      /**
+       * The request as sent, only when Stripe answered it (a stored 5xx, or 409 while it was still
+       * making it): asked again with the same key later, Stripe replays what it did, and can't make
+       * a new charge (#659; keys last 24 hours). Never for a request with no answer at all (a
+       * timeout or network error): Stripe may never have got it, and asking again would charge.
+       */
+      replay?: { key: string; body: string };
+    };
 
 /**
  * Charges a saved card without the client present (auto-bill). The idempotency key makes a repeated
@@ -349,7 +415,8 @@ export async function chargeSavedCard(
   params.set("off_session", "true");
   params.set("confirm", "true");
   params.set("description", input.description.slice(0, 1000));
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   let res: Awaited<ReturnType<typeof stripeCall>>;
   try {
     res = await stripeCall(config, "POST", "/v1/payment_intents", params, input.idempotencyKey);
@@ -362,6 +429,26 @@ export async function chargeSavedCard(
     };
   }
   const { ok, status, json } = res;
+  // Stripe still working on this key's first request (409 idempotency_key_in_use), a conflict, rate
+  // limiting or its own error: not an answer about the card. Like a lost answer, it may have charged,
+  // so it's asked again with the same key, never taken for a decline (#659).
+  if (!ok && (status === 409 || status === 429 || status >= 500))
+    return {
+      outcome: "failed",
+      paymentIntentId: json.error?.payment_intent?.id ?? null,
+      code: "network_error",
+      message: stripeError(status, json).message,
+      ...(status === 409 && json.error?.code === "idempotency_key_in_use"
+        ? { stripeHasIt: true }
+        : {}),
+      // Evidence Stripe acted on the request, so asking again with the key replays its answer and
+      // can't make a new charge: a 500 (Stripe stores a response once the endpoint started running)
+      // or 409 idempotency_key_in_use (it's making it). Not a 502, 503 or 504 (it may never have
+      // started), a 429 (not stored) or any other answer: those are treated as no answer (#659).
+      ...(status === 500 || (status === 409 && json.error?.code === "idempotency_key_in_use")
+        ? { replay: { key: input.idempotencyKey, body: params.toString() } }
+        : {}),
+    };
   if (ok && json.id && (json.status === "succeeded" || json.status === "processing")) {
     return { outcome: "started", paymentIntentId: String(json.id), status: String(json.status) };
   }
@@ -373,12 +460,291 @@ export async function chargeSavedCard(
       message: `Payment ${json.status}`,
     };
   }
+  // A bank account with no debit mandate in this Stripe account, such as one copied from another
+  // account without its mandate (#658): Stripe looks for the method's active mandate itself and
+  // refuses when there is none. Only the client can authorize debits again.
+  if (isBankMethodType(input.methodType) && MANDATE_MISSING.test(json.error?.message ?? "")) {
+    return {
+      outcome: "failed",
+      paymentIntentId: json.error?.payment_intent?.id ?? null,
+      code: "mandate_missing",
+      message: MANDATE_MISSING_MESSAGE,
+    };
+  }
   return {
     outcome: "failed",
     paymentIntentId: json.error?.payment_intent?.id ?? null,
     code: json.error?.decline_code ?? json.error?.code ?? null,
     message: stripeError(status, json).message,
   };
+}
+
+/** Stripe's answer for a bank debit without a mandate ("…requires a mandate, but no existing mandate was found…"). */
+const MANDATE_MISSING = /requires a mandate|no existing mandate/i;
+export const MANDATE_MISSING_MESSAGE =
+  "Stripe has no debit authorization (mandate) for this bank account, so it can't be debited. Ask the client to add the bank account again from their client account (Request card details).";
+
+/** Pauses before asking again with the same key (Stripe: wait, then retry; tests shorten them). */
+export const CHARGE_RETRY_BACKOFF_MS = [1000, 3000, 6000];
+
+/**
+ * chargeSavedCard, asked again with the same idempotency key while the answer is lost or Stripe is
+ * still working on it (network_error), pausing between tries. Still unknown after the last try: the
+ * caller keeps the invoice pending and says it's not known yet whether it was charged; the alarm
+ * reads it back later (payments/saved-charge-reconcile.ts). Never a decline.
+ */
+export async function chargeSavedCardPatiently(
+  config: StripeConfig,
+  input: Parameters<typeof chargeSavedCard>[1],
+): Promise<OffSessionChargeResult> {
+  let result = await chargeSavedCard(config, input);
+  let stripeHasIt = result.outcome === "failed" && result.stripeHasIt === true;
+  // Every try is the same request and key: one Stripe answered is evidence it has the key, so the
+  // request may be replayed later; the last try's lost answer doesn't take that away.
+  let replay = result.outcome === "failed" ? result.replay : undefined;
+  for (const pause of CHARGE_RETRY_BACKOFF_MS) {
+    if (!(result.outcome === "failed" && result.code === "network_error")) break;
+    await new Promise((r) => setTimeout(r, pause));
+    result = await chargeSavedCard(config, input);
+    if (result.outcome === "failed" && result.stripeHasIt) stripeHasIt = true;
+    if (result.outcome === "failed" && result.replay) replay = result.replay;
+  }
+  // Any try that Stripe said it was still making: Stripe has the charge.
+  if (result.outcome !== "failed") return result;
+  return {
+    ...result,
+    ...(stripeHasIt ? { stripeHasIt } : {}),
+    ...(replay ? { replay } : { replay: undefined }),
+  };
+}
+
+/**
+ * A Checkout Session in setup mode: the client saves a card (or a bank account, when the account
+ * offers one in this currency) for later off-session charges, and nothing is charged now
+ * (https://docs.stripe.com/payments/checkout/save-and-reuse). Checkout picks the payment methods the
+ * owner turned on in the Stripe dashboard for `currency`, which setup mode requires. The SetupIntent
+ * attaches the method to `customerId` and carries `metadata`, so `setup_intent.succeeded` can be
+ * matched to the client too.
+ */
+export async function createStripeSetupCheckoutSession(
+  config: StripeConfig,
+  input: {
+    currency: string;
+    customerId: string;
+    successUrl: string;
+    cancelUrl: string;
+    locale?: string | null;
+    description?: string | null;
+    /** Who a Canadian PAD mandate is with: an individual ("personal") or a business. */
+    payerType?: "personal" | "business";
+    metadata: Record<string, string>;
+    /** Makes a retry of the same request return the same session. */
+    idempotencyKey?: string;
+  },
+): Promise<{ id: string; url: string; expiresAt: number | null }> {
+  const params = new URLSearchParams();
+  params.set("mode", "setup");
+  params.set("currency", input.currency.toLowerCase());
+  params.set("customer", input.customerId);
+  params.set("success_url", input.successUrl);
+  params.set("cancel_url", input.cancelUrl);
+  if (input.locale) params.set("locale", input.locale);
+  if (input.description)
+    params.set("setup_intent_data[description]", input.description.slice(0, 500));
+  const cur = input.currency.toUpperCase();
+  if (cur === "CAD" || cur === "USD") {
+    // Canadian PAD can only be saved under a mandate that says how it's used (as in payment mode);
+    // setup mode also needs the currency the debits will be in.
+    params.set("payment_method_options[acss_debit][currency]", cur.toLowerCase());
+    params.set("payment_method_options[acss_debit][mandate_options][payment_schedule]", "sporadic");
+    params.set(
+      "payment_method_options[acss_debit][mandate_options][transaction_type]",
+      input.payerType ?? "business",
+    );
+  }
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata))) {
+    params.set(`metadata[${k}]`, v);
+    params.set(`setup_intent_data[metadata][${k}]`, v);
+  }
+  const { ok, status, json } = await stripeCall(
+    config,
+    "POST",
+    "/v1/checkout/sessions",
+    params,
+    input.idempotencyKey,
+  );
+  if (!ok || typeof json.id !== "string" || typeof json.url !== "string")
+    throw stripeError(status, json);
+  return {
+    id: json.id,
+    url: json.url,
+    expiresAt: typeof json.expires_at === "number" ? json.expires_at : null,
+  };
+}
+
+/** A SetupIntent with its payment method expanded, or null when Stripe has no such one. */
+export async function getStripeSetupIntent(
+  config: StripeConfig,
+  setupIntentId: string,
+): Promise<Record<string, any> | null> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/setup_intents/${encodeURIComponent(setupIntentId)}?expand[]=payment_method`,
+  );
+  if (status === 404) return null;
+  if (!ok) throw stripeError(status, json);
+  return json;
+}
+
+/** A setup-mode Checkout Session with its SetupIntent (and payment method) expanded, or null. */
+export async function getStripeSetupCheckoutSession(
+  config: StripeConfig,
+  sessionId: string,
+): Promise<Record<string, any> | null> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/checkout/sessions/${encodeURIComponent(sessionId)}?expand[]=setup_intent.payment_method`,
+  );
+  if (status === 404) return null;
+  if (!ok) throw stripeError(status, json);
+  return json;
+}
+
+/**
+ * The card or bank account a succeeded SetupIntent saved (with `payment_method` expanded), in the
+ * shape AutoPay stores. Null when it isn't a method AutoPay can charge, or has no customer.
+ */
+export function savedMethodFromSetupIntent(json: Record<string, any>): SavedCardDetails | null {
+  const pm = json.payment_method;
+  const customerId = typeof json.customer === "string" ? json.customer : json.customer?.id;
+  if (!customerId || !pm || typeof pm !== "object" || !pm.id) return null;
+  const type = String(pm.type ?? "");
+  if (!(SAVABLE_METHOD_TYPES as readonly string[]).includes(type)) return null;
+  const details = (pm[type] ?? {}) as Record<string, any>;
+  if (type === "card") {
+    return {
+      customerId,
+      paymentMethodId: String(pm.id),
+      methodType: "card",
+      brand: str(details.brand),
+      last4: str(details.last4),
+      expMonth: Number.isFinite(Number(details.exp_month)) ? Number(details.exp_month) : null,
+      expYear: Number.isFinite(Number(details.exp_year)) ? Number(details.exp_year) : null,
+    };
+  }
+  const mandate = typeof json.mandate === "string" ? json.mandate : json.mandate?.id;
+  return {
+    customerId,
+    paymentMethodId: String(pm.id),
+    methodType: type as SavedMethodType,
+    brand: null,
+    last4: str(details.last4),
+    expMonth: null,
+    expYear: null,
+    bankName: str(details.bank_name),
+    mandateId: str(mandate),
+  };
+}
+
+/**
+ * A savable payment method (or a legacy `card_` Card) in the shape AutoPay stores, for `customerId`.
+ * Null when AutoPay can't charge it (another type) or it has no id.
+ */
+export function savedMethodFromPaymentMethod(
+  customerId: string,
+  pm: Record<string, any> | null | undefined,
+): SavedCardDetails | null {
+  if (!pm || typeof pm !== "object" || typeof pm.id !== "string" || !pm.id) return null;
+  // A legacy Card object (card_…): PaymentIntents take its id as the payment method.
+  if (pm.object === "card") {
+    return {
+      customerId,
+      paymentMethodId: pm.id,
+      methodType: "card",
+      brand: str(pm.brand)?.toLowerCase() ?? null,
+      last4: str(pm.last4),
+      expMonth: Number.isFinite(Number(pm.exp_month)) ? Number(pm.exp_month) : null,
+      expYear: Number.isFinite(Number(pm.exp_year)) ? Number(pm.exp_year) : null,
+    };
+  }
+  const type = String(pm.type ?? "");
+  if (!(SAVABLE_METHOD_TYPES as readonly string[]).includes(type)) return null;
+  const details = (pm[type] ?? {}) as Record<string, any>;
+  if (type === "card") {
+    return {
+      customerId,
+      paymentMethodId: pm.id,
+      methodType: "card",
+      brand: str(details.brand),
+      last4: str(details.last4),
+      expMonth: Number.isFinite(Number(details.exp_month)) ? Number(details.exp_month) : null,
+      expYear: Number.isFinite(Number(details.exp_year)) ? Number(details.exp_year) : null,
+    };
+  }
+  return {
+    customerId,
+    paymentMethodId: pm.id,
+    methodType: type as SavedMethodType,
+    brand: null,
+    last4: str(details.last4),
+    expMonth: null,
+    expYear: null,
+    bankName: str(details.bank_name),
+    mandateId: null,
+  };
+}
+
+/** One page of the account's customers, newest first, with their default card or payment method. */
+export async function listStripeCustomersPage(
+  config: StripeConfig,
+  input: { limit: number; startingAfter?: string | null },
+): Promise<{ data: Record<string, any>[]; hasMore: boolean }> {
+  const q = new URLSearchParams({ limit: String(input.limit) });
+  if (input.startingAfter) q.set("starting_after", input.startingAfter);
+  q.append("expand[]", "data.invoice_settings.default_payment_method");
+  q.append("expand[]", "data.default_source");
+  const { ok, status, json } = await stripeCall(config, "GET", `/v1/customers?${q.toString()}`);
+  if (!ok) throw stripeError(status, json);
+  const data = Array.isArray(json.data) ? (json.data as Record<string, any>[]) : [];
+  return { data, hasMore: Boolean(json.has_more) };
+}
+
+/** A customer's payment methods (the newest `limit`), every type. */
+export async function listStripeCustomerPaymentMethods(
+  config: StripeConfig,
+  customerId: string,
+  limit = 20,
+): Promise<Record<string, any>[]> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/customers/${encodeURIComponent(customerId)}/payment_methods?limit=${limit}`,
+  );
+  if (!ok) throw stripeError(status, json);
+  return Array.isArray(json.data) ? (json.data as Record<string, any>[]) : [];
+}
+
+/**
+ * A payment method attached to this customer, or null when Stripe has no such one on the customer
+ * (Stripe answers 404 for a method attached to someone else).
+ */
+export async function getStripeCustomerPaymentMethod(
+  config: StripeConfig,
+  customerId: string,
+  paymentMethodId: string,
+): Promise<Record<string, any> | null> {
+  // A legacy Card (card_…) is one of the customer's sources.
+  const kind = paymentMethodId.startsWith("card_") ? "sources" : "payment_methods";
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/customers/${encodeURIComponent(customerId)}/${kind}/${encodeURIComponent(paymentMethodId)}`,
+  );
+  if (status === 404) return null;
+  if (!ok) throw stripeError(status, json);
+  return json;
 }
 
 /** Removes a saved card from its Stripe customer. A card that's already gone counts as removed. */
@@ -410,7 +776,8 @@ export async function createStripeCustomer(
   const params = new URLSearchParams();
   if (input.name) params.set("name", input.name.slice(0, 250));
   if (input.email) params.set("email", input.email.slice(0, 250));
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   const { ok, status, json } = await stripeCall(
     config,
     "POST",
@@ -445,7 +812,8 @@ export async function createCardPaymentIntent(
   if (input.customerId) params.set("customer", input.customerId);
   if (input.saveCard) params.set("setup_future_usage", "off_session");
   params.set("description", input.description.slice(0, 1000));
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   const { ok, status, json } = await stripeCall(
     config,
     "POST",
@@ -456,6 +824,41 @@ export async function createCardPaymentIntent(
   if (!ok || typeof json.id !== "string" || typeof json.client_secret !== "string")
     throw stripeError(status, json);
   return { id: json.id, clientSecret: json.client_secret, status: String(json.status ?? "") };
+}
+
+/** The Stripe account's country and default currency (GET /v1/account). */
+export async function getStripeAccountCountry(
+  config: StripeConfig,
+): Promise<{ country: string | null; defaultCurrency: string | null }> {
+  const { ok, status, json } = await stripeCall(config, "GET", "/v1/account");
+  if (!ok) throw stripeError(status, json);
+  return {
+    country: typeof json.country === "string" && json.country ? json.country : null,
+    defaultCurrency:
+      typeof json.default_currency === "string" && json.default_currency
+        ? json.default_currency
+        : null,
+  };
+}
+
+/**
+ * The currencies an account in this country can charge: the country spec's
+ * `supported_payment_currencies` (GET /v1/country_specs/{country}), lower-case as Stripe gives them.
+ */
+export async function getStripeCountryCurrencies(
+  config: StripeConfig,
+  country: string,
+): Promise<string[]> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/country_specs/${encodeURIComponent(country.toUpperCase())}`,
+  );
+  if (!ok) throw stripeError(status, json);
+  const list = json.supported_payment_currencies;
+  if (!Array.isArray(list) || list.length === 0)
+    throw new Error("Stripe didn't list the currencies for the account's country");
+  return list.filter((c): c is string => typeof c === "string" && /^[a-z]{3}$/i.test(c));
 }
 
 /** A PaymentIntent with its payment method and charge, or null when Stripe has no such one. */
@@ -473,11 +876,165 @@ export async function getStripePaymentIntentFull(
   return json;
 }
 
+/** A charge's balance transaction: what Stripe took as its fee, in Stripe's integer minor units. */
+export type StripeBalanceTransaction = {
+  id: string;
+  /** The account's settlement currency (uppercase), which can differ from the charge's currency. */
+  currency: string;
+  amount: number;
+  fee: number;
+  net: number;
+  /**
+   * Stripe's rate from the charge's currency to the settlement currency, when the money was
+   * converted (a EUR charge settled in USD): charge amount × exchange_rate = `amount`, both as
+   * Stripe's integers (101,884 JPY × 0.891506 = 90,830 CAD cents). Null otherwise.
+   * https://docs.stripe.com/api/balance_transactions/object#balance_transaction_object-exchange_rate
+   */
+  exchangeRate: number | null;
+};
+
+/** A balance transaction object from the API, or null when it isn't one (an unexpanded id, null). */
+export function parseBalanceTransaction(obj: unknown): StripeBalanceTransaction | null {
+  if (!obj || typeof obj !== "object") return null;
+  const bt = obj as Record<string, unknown>;
+  if (typeof bt.id !== "string" || typeof bt.currency !== "string") return null;
+  const amount = Number(bt.amount);
+  const fee = Number(bt.fee);
+  const net = Number(bt.net);
+  if (![amount, fee, net].every(Number.isFinite)) return null;
+  const rate =
+    bt.exchange_rate === null || bt.exchange_rate === undefined
+      ? Number.NaN
+      : Number(bt.exchange_rate);
+  const exchangeRate = Number.isFinite(rate) && rate > 0 ? rate : null;
+  return { id: bt.id, currency: bt.currency.toUpperCase(), amount, fee, net, exchangeRate };
+}
+
+/** The balance transaction of a PaymentIntent's charge, when `latest_charge.balance_transaction` is expanded. */
+export function balanceTransactionOfIntent(
+  intent: Record<string, any> | null | undefined,
+): StripeBalanceTransaction | null {
+  const charge = intent?.latest_charge;
+  return charge && typeof charge === "object"
+    ? parseBalanceTransaction(charge.balance_transaction)
+    : null;
+}
+
+/**
+ * A PaymentIntent with its charge's balance transaction expanded (Stripe's fee), or null when
+ * Stripe has no such PaymentIntent. The balance transaction is null until Stripe has made it.
+ */
+export async function getStripePaymentIntentFee(
+  config: StripeConfig,
+  paymentIntentId: string,
+): Promise<{ status: string; balanceTransaction: StripeBalanceTransaction | null } | null> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=latest_charge.balance_transaction`,
+  );
+  if (status === 404) return null;
+  if (!ok) throw stripeError(status, json);
+  return {
+    status: String(json.status ?? ""),
+    balanceTransaction: balanceTransactionOfIntent(json),
+  };
+}
+
+/** A balance transaction by id, or null when Stripe has no such one. */
+export async function getStripeBalanceTransaction(
+  config: StripeConfig,
+  id: string,
+): Promise<StripeBalanceTransaction | null> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/balance_transactions/${encodeURIComponent(id)}`,
+  );
+  if (status === 404) return null;
+  if (!ok) throw stripeError(status, json);
+  return parseBalanceTransaction(json);
+}
+
 export type StripePaymentIntentState = {
   id: string;
   /** `requires_payment_method`, `processing`, `succeeded`, `canceled`, ... */
   status: string;
 };
+
+export type ReplayAnswer =
+  /** Stripe has (or now made) a PaymentIntent for the key. */
+  | { kind: "intent"; paymentIntentId: string }
+  /** Still working on the key's first request. */
+  | { kind: "in_progress" }
+  /** The key's answer was an error with no PaymentIntent: nothing was charged. */
+  | { kind: "no_charge"; message: string }
+  /** Stripe couldn't be reached now. */
+  | { kind: "unknown" };
+
+/**
+ * Asks Stripe again with a saved-method charge's idempotency key and the same request (#659). Stripe
+ * answers with what it did the first time (its stored answer, a 500 included, for 24 hours), so a
+ * charge whose answer was lost is settled either way.
+ */
+export async function replayStripeCharge(
+  config: StripeConfig,
+  replay: { key: string; body: string },
+): Promise<ReplayAnswer> {
+  let res: Awaited<ReturnType<typeof stripeCall>>;
+  try {
+    res = await stripeCall(
+      config,
+      "POST",
+      "/v1/payment_intents",
+      new URLSearchParams(replay.body),
+      replay.key,
+    );
+  } catch {
+    return { kind: "unknown" };
+  }
+  const { ok, status, json } = res;
+  if (ok && typeof json.id === "string") return { kind: "intent", paymentIntentId: json.id };
+  const pi = json.error?.payment_intent?.id;
+  if (typeof pi === "string" && pi) return { kind: "intent", paymentIntentId: pi };
+  if (status === 409 && json.error?.code === "idempotency_key_in_use")
+    return { kind: "in_progress" };
+  // A 502, 503 or 504 is Stripe not answering now, not the key's stored answer (Stripe stores 500s).
+  if (status === 429 || status > 500) return { kind: "unknown" };
+  return { kind: "no_charge", message: stripeError(status, json).message };
+}
+
+/**
+ * The customer's PaymentIntents created in a time window (List PaymentIntents: no Search lag, and
+ * available to every Stripe account, India's included; #659). Newest first, up to 500.
+ */
+export async function listStripePaymentIntents(
+  config: StripeConfig,
+  input: { customerId: string; createdFrom: number; createdTo: number },
+): Promise<Array<Record<string, any>>> {
+  const out: Array<Record<string, any>> = [];
+  let after: string | null = null;
+  for (let page = 0; page < 5; page++) {
+    const q = new URLSearchParams({
+      customer: input.customerId,
+      "created[gte]": String(Math.floor(input.createdFrom / 1000)),
+      "created[lte]": String(Math.ceil(input.createdTo / 1000)),
+      limit: "100",
+    });
+    if (after) q.set("starting_after", after);
+    const { ok, status, json } = await stripeCall(
+      config,
+      "GET",
+      `/v1/payment_intents?${q.toString()}`,
+    );
+    if (!ok) throw stripeError(status, json);
+    const data = Array.isArray(json.data) ? (json.data as Array<Record<string, any>>) : [];
+    out.push(...data);
+    if (!json.has_more || data.length === 0) break;
+    after = String(data[data.length - 1].id);
+  }
+  return out;
+}
 
 /** A PaymentIntent's status, or null when Stripe has no such PaymentIntent. */
 export async function getStripePaymentIntent(
@@ -529,6 +1086,10 @@ export type StripeRefund = {
   reason: string | null;
   /** Unix seconds. */
   created: number | null;
+  /** The refund form's request id, when Freshbos made the refund (kept in the refund's metadata). */
+  requestId?: string | null;
+  /** The payment Freshbos made the refund for (metadata), which a shared charge's refund goes to. */
+  paymentSourceId?: string | null;
 };
 
 /** A Stripe Refund object (from the API or a webhook) in Freshbos' terms; null when it isn't one. */
@@ -546,6 +1107,12 @@ export function parseStripeRefund(obj: unknown): StripeRefund | null {
     status: String(r.status ?? "pending"),
     reason: typeof r.reason === "string" ? r.reason : null,
     created: Number.isFinite(Number(r.created)) ? Number(r.created) : null,
+    requestId:
+      typeof r.metadata?.freshbos_request_id === "string" ? r.metadata.freshbos_request_id : null,
+    paymentSourceId:
+      typeof r.metadata?.freshbos_payment_source_id === "string"
+        ? r.metadata.freshbos_payment_source_id
+        : null,
   };
 }
 
@@ -571,7 +1138,8 @@ export async function createStripeRefund(
   params.set("payment_intent", input.paymentIntentId);
   params.set("amount", String(toStripeAmount(input.amount, input.currency)));
   if (input.reason) params.set("reason", input.reason);
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   const { ok, status, json } = await stripeCall(
     config,
     "POST",
@@ -619,6 +1187,13 @@ export type StripeCheckoutSessionState = {
   paymentStatus: string | null;
   /** The PaymentIntent's status: `processing` while a bank debit clears, `requires_payment_method` after it failed. */
   paymentIntentStatus: string | null;
+  /** When an open session stops taking payment (Unix seconds). */
+  expiresAt: number | null;
+  /**
+   * The session as the webhook's `checkout.session.completed` carries it (payment_intent as an id), so
+   * a payment whose webhook never arrived can be recorded from it (src/server/payments/checkout-reconcile.ts).
+   */
+  session: Record<string, unknown>;
 };
 
 /** A Checkout Session's state, or null when Stripe has no such session. */
@@ -626,27 +1201,35 @@ export async function getStripeCheckoutSession(
   config: StripeConfig,
   id: string,
 ): Promise<StripeCheckoutSessionState | null> {
-  const resp = await fetch(
-    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(id)}?expand[]=payment_intent`,
+  const resp = await gatewayFetch(
+    "Stripe",
+    stripeUrl(config, `/v1/checkout/sessions/${encodeURIComponent(id)}?expand[]=payment_intent`),
     {
       headers: { Authorization: `Bearer ${config.secretKey}` },
     },
   );
   if (resp.status === 404) return null;
-  const json = (await resp.json().catch(() => ({}))) as {
+  const json = resp.json as {
     status?: string;
     url?: string;
     amount_total?: number;
     currency?: string;
     payment_status?: string;
-    payment_intent?: { status?: string } | string | null;
+    expires_at?: number;
+    payment_intent?: { id?: string; status?: string } | string | null;
     error?: { message?: string };
   };
   if (!resp.ok)
     throw new Error(
       json.error?.message ? `Stripe: ${json.error.message}` : `Stripe returned HTTP ${resp.status}`,
     );
+  const intentId =
+    typeof json.payment_intent === "object" && json.payment_intent
+      ? (json.payment_intent.id ?? null)
+      : (json.payment_intent ?? null);
   return {
+    expiresAt: typeof json.expires_at === "number" ? json.expires_at : null,
+    session: { ...(json as Record<string, unknown>), payment_intent: intentId },
     status: json.status ?? null,
     url: json.url ?? null,
     amountTotal: typeof json.amount_total === "number" ? json.amount_total : null,
@@ -661,15 +1244,16 @@ export async function getStripeCheckoutSession(
 
 /** Expires an open Checkout Session, so the customer can no longer pay it. */
 export async function expireStripeCheckoutSession(config: StripeConfig, id: string): Promise<void> {
-  const resp = await fetch(
-    `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(id)}/expire`,
+  const resp = await gatewayFetch(
+    "Stripe",
+    stripeUrl(config, `/v1/checkout/sessions/${encodeURIComponent(id)}/expire`),
     {
       method: "POST",
       headers: { Authorization: `Bearer ${config.secretKey}` },
     },
   );
   if (!resp.ok) {
-    const json = (await resp.json().catch(() => ({}))) as { error?: { message?: string } };
+    const json = resp.json as { error?: { message?: string } };
     throw new Error(
       json.error?.message ? `Stripe: ${json.error.message}` : `Stripe returned HTTP ${resp.status}`,
     );

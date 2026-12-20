@@ -9,11 +9,19 @@
  */
 import { recordAudit } from "../audit/record-changes";
 import { z } from "zod";
-import { createTypedResource, inTransaction } from "../repositories/resources";
+import {
+  createTypedResource,
+  inTransaction,
+  previewExpenseTotal,
+  withStoredAmounts,
+} from "../repositories/resources";
+import { fileHash, findExpenseDuplicates } from "../repositories/expense-duplicates";
+import { toMinor } from "../../shared/business";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
 import { asClientError, PathId } from "./domain-shared";
 import { ExpenseWriteSchema } from "./domain-expenses";
-import { assertClientRefsVisible, ownExpensesSql } from "./record-scope";
+import { assertReceiptAllowed } from "./domain-files";
+import { assertClientRefsVisible, ownExpensesSql, scopedExpensesSql } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -76,10 +84,38 @@ function findDraft(ctx: OpContext, sourceId: string): DraftRow {
   return row;
 }
 
+/**
+ * The expenses (or other receipts waiting) an emailed receipt looks like (#301): the same receipt
+ * file sent twice, or one already entered by hand or from the bank.
+ */
+function draftDuplicates(ctx: OpContext, row: DraftRow, fields: Record<string, unknown>) {
+  const preview = previewExpenseTotal(ctx.db, fields);
+  const hash = fileHash(ctx.sqlite, row.file_source_id);
+  if (!preview && !hash) return [];
+  return findExpenseDuplicates(
+    ctx,
+    {
+      date: preview?.date ?? null,
+      amountMinor: preview ? toMinor(preview.total, 3) : 0,
+      currency: preview?.currencyCode ?? "",
+      vendor: preview?.vendor ?? null,
+      receiptHashes: hash ? [hash] : [],
+    },
+    {
+      scope: scopedExpensesSql(ctx, "e"),
+      draftScope: ownExpensesSql(ctx, "d"),
+      excludeDraftSourceId: row.source_id,
+    },
+  ).slice(0, 3);
+}
+
 export const list = defineOp({
   access: "session",
   run: (ctx) => {
-    const data = selectDrafts(ctx).map(present);
+    const data = selectDrafts(ctx).map((row) => {
+      const draft = present(row);
+      return { ...draft, duplicates: draftDuplicates(ctx, row, draft.fields) };
+    });
     return { data, count: data.length };
   },
 });
@@ -107,15 +143,17 @@ export const save = defineOp({
         : {}),
     };
     assertClientRefsVisible(ctx, fields);
+    // The draft's own receipt came with it; one picked instead must be the member's to use.
+    assertReceiptAllowed(ctx, body);
     const actor = {
       userSourceId: draft.staff_source_id,
       name: draft.staff_name || draft.staff_source_id,
     };
     const created = (await asClientError(() =>
       inTransaction(ctx.db, () => {
-        const row = createTypedResource(ctx.db, "expenses", fields, { actor }) as
-          | Record<string, unknown>
-          | undefined;
+        const row = withStoredAmounts(() =>
+          createTypedResource(ctx.db, "expenses", fields, { actor }),
+        ) as Record<string, unknown> | undefined;
         // Settings → Accounting → Lock Date applies when the receipt is saved, not when it arrived.
         assertTransactionUnlocked(ctx.db, "expenses", row ? String(row.sourceId) : null);
         ctx.sqlite.prepare("DELETE FROM expense_drafts WHERE source_id = ?").run(sourceId);

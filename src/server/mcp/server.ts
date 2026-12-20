@@ -4,8 +4,11 @@
  * Runs inside `FreshbosDatabaseDO` via `ops["mcp.handle"]`, so auth, RBAC, read-only token
  * enforcement and the underlying Freshbos ops all execute in a single Workers RPC round trip.
  */
+import { APP_VERSION } from "../../shared/version";
+import { camelCaseKeys } from "./camel-case";
 import { ZodError } from "zod";
 import { APP_NAME } from "../../shared/app-info";
+import * as agreementOps from "../ops/agreements";
 import * as business from "../ops/business";
 import * as expenses from "../ops/domain-expenses";
 import * as reporting from "../ops/domain-reporting";
@@ -16,7 +19,8 @@ import { BLOCKED_GENERIC_RESOURCES, checkApiEndpointPermission } from "../servic
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-03-26", "2024-11-05"]);
-const SERVER_INFO = { name: APP_NAME.toLowerCase(), version: "0.0.1" };
+// The app's version, as /api/health reports it.
+const SERVER_INFO = { name: APP_NAME.toLowerCase(), version: APP_VERSION };
 
 export const REPORT_TYPES = [
   "profit-loss",
@@ -44,6 +48,19 @@ export const REPORT_TYPES = [
   "recurring-revenue",
   "bank-reconciliation",
   "audit-log",
+] as const;
+
+/** What `invoice_action` can run: the invoice actions executeResourceAction knows (payments go through create_payment). */
+export const INVOICE_ACTIONS = [
+  "mark_sent",
+  "send_by_email",
+  "share_link",
+  "apply_credit",
+  "send_reminder",
+  "duplicate",
+  "archive",
+  "restore",
+  "undelete",
 ] as const;
 
 export const ALLOWED_RESOURCES = [
@@ -182,9 +199,23 @@ function listArgs(resource: string, args: Record<string, unknown>) {
     currencyCode: typeof args.currencyCode === "string" ? args.currencyCode : undefined,
     from: typeof args.from === "string" ? args.from : undefined,
     to: typeof args.to === "string" ? args.to : undefined,
-    limit: typeof args.limit === "number" ? args.limit : undefined,
+    limit: listLimit(args),
     offset: typeof args.offset === "number" ? args.offset : undefined,
   };
+}
+
+/**
+ * Rows a list tool returns when the assistant doesn't ask for a number: large books have tens of
+ * thousands of invoices, more than an assistant can read (and than one call should return).
+ */
+const DEFAULT_LIST_LIMIT = 100;
+const MAX_LIST_LIMIT = 500;
+
+function listLimit(args: Record<string, unknown>): number {
+  const asked = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : null;
+  return asked === null
+    ? DEFAULT_LIST_LIMIT
+    : Math.min(MAX_LIST_LIMIT, Math.max(1, Math.floor(asked)));
 }
 
 const COMMON_LIST_PROPERTIES = {
@@ -194,7 +225,7 @@ const COMMON_LIST_PROPERTIES = {
     type: "integer",
     minimum: 1,
     maximum: 500,
-    description: "Maximum number of rows to return",
+    description: "Maximum number of rows to return (default 100; use offset for the next page)",
   },
   offset: { type: "integer", minimum: 0, description: "Number of rows to skip" },
 };
@@ -395,7 +426,7 @@ const TOOLS: ToolDef[] = [
         data: {
           type: "object",
           description:
-            "Invoice fields (e.g. clientSourceId, invoiceNumber, createDate, dueDate, currencyCode, notes, terms, lines: [{ name, description, qty, unitCost, taxName1, taxAmount1 }])",
+            "Invoice fields (e.g. clientSourceId, invoiceNumber, createDate, dueDate (defaults to the client's payment terms, else Settings → Invoices), currencyCode, notes, terms, lines: [{ name, description, qty, unitCost, taxName1, taxAmount1 }])",
         },
       },
       required: ["data"],
@@ -432,20 +463,17 @@ const TOOLS: ToolDef[] = [
   {
     name: "invoice_action",
     description:
-      "Run an action on an invoice (e.g. mark-sent, record-payment, archive, duplicate, send).",
+      "Run an action on an invoice: mark_sent, send_by_email, share_link, apply_credit (data: { creditNoteSourceId, amount }), duplicate, archive, restore or undelete. To record a payment, use create_payment.",
     readOnly: false,
     inputSchema: {
       type: "object",
       properties: {
         sourceId: { type: "string", description: "Invoice sourceId" },
-        action: {
-          type: "string",
-          description: "Action name (e.g. mark-sent, record-payment, archive, duplicate)",
-        },
+        action: { type: "string", enum: [...INVOICE_ACTIONS], description: "Action name" },
         data: {
           type: "object",
           description:
-            "Optional action payload (e.g. { amount, date, type, note } for record-payment)",
+            "Optional action payload (e.g. { creditNoteSourceId, amount } for apply_credit, { toEmail, subject, body } for send_by_email)",
         },
       },
       required: ["sourceId", "action"],
@@ -503,6 +531,61 @@ const TOOLS: ToolDef[] = [
         sourceId: requireString(args, "sourceId"),
       }),
   },
+  // Agreements (#361), read-only
+  {
+    name: "list_agreements",
+    description:
+      "List agreements clients e-sign (newest first) with status (draft, sent, awaiting_countersign, completed, declined, voided, expired) and how many signers have signed.",
+    readOnly: true,
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", description: "Only agreements with this status" },
+        clientSourceId: { type: "string", description: "Only this client's agreements" },
+      },
+    },
+    staticPermission: { method: "GET", pathname: "/api/agreements" },
+    permission: () => ({ method: "GET", pathname: "/api/agreements" }),
+    execute: (ctx, args) =>
+      runOp(ctx, agreementOps.list, {
+        status: typeof args.status === "string" ? args.status : undefined,
+        clientSourceId: typeof args.clientSourceId === "string" ? args.clientSourceId : undefined,
+      }),
+  },
+  {
+    name: "get_agreement",
+    description:
+      "Get an agreement by sourceId: its text, signers and their status, links, the SHA-256 of the signed text and whether it is intact, and its audit trail.",
+    readOnly: true,
+    inputSchema: {
+      type: "object",
+      properties: { sourceId: { type: "string", description: "Agreement sourceId" } },
+      required: ["sourceId"],
+    },
+    staticPermission: { method: "GET", pathname: "/api/agreements" },
+    permission: (args) => ({
+      method: "GET",
+      pathname: `/api/agreements/${String(args.sourceId ?? "")}`,
+    }),
+    execute: async (ctx, args) => {
+      const res = await runOp(ctx, agreementOps.get, { sourceId: requireString(args, "sourceId") });
+      // The drawn signature images are large and of no use to an assistant.
+      const signers = res.data.signers.map((s) => ({
+        ...s,
+        signature: s.signature ? { type: s.signature.type, text: s.signature.text } : null,
+      }));
+      return { ...res, data: { ...res.data, signers } };
+    },
+  },
+  {
+    name: "list_agreement_templates",
+    description: "List agreement templates (reusable agreement text with merge fields).",
+    readOnly: true,
+    inputSchema: { type: "object", properties: {} },
+    staticPermission: { method: "GET", pathname: "/api/agreements/templates" },
+    permission: () => ({ method: "GET", pathname: "/api/agreements/templates" }),
+    execute: (ctx) => runOp(ctx, agreementOps.templates),
+  },
   {
     name: "create_estimate",
     description: "Create a new estimate.",
@@ -556,7 +639,11 @@ const TOOLS: ToolDef[] = [
       type: "object",
       properties: {
         vendor: { type: "string", description: "Filter by vendor name (partial match)" },
-        category: { type: "string", description: "Filter by categorySourceId" },
+        category: {
+          type: "string",
+          description:
+            'Filter by category: its id (categorySourceId) or its name, e.g. "Software & Subscriptions" or part of it ("software")',
+        },
         receipt: {
           type: "string",
           enum: ["true", "false"],
@@ -564,11 +651,20 @@ const TOOLS: ToolDef[] = [
         },
         q: { type: "string", description: "Search vendor, notes, or category" },
         includeArchived: { type: "boolean", description: "Include archived expenses" },
+        limit: COMMON_LIST_PROPERTIES.limit,
+        offset: COMMON_LIST_PROPERTIES.offset,
       },
     },
     staticPermission: { method: "GET", pathname: "/api/expenses" },
     permission: () => ({ method: "GET", pathname: "/api/expenses" }),
-    execute: (ctx, args) => runOp(ctx, expenses.list, args),
+    execute: async (ctx, args) =>
+      camelCaseKeys(
+        await runOp(ctx, expenses.list, {
+          ...args,
+          limit: listLimit(args),
+          offset: typeof args.offset === "number" ? args.offset : undefined,
+        }),
+      ),
   },
   {
     name: "get_expense",
@@ -584,7 +680,8 @@ const TOOLS: ToolDef[] = [
       method: "GET",
       pathname: `/api/expenses/${String(args.sourceId ?? "")}`,
     }),
-    execute: (ctx, args) => runOp(ctx, expenses.get, { sourceId: requireString(args, "sourceId") }),
+    execute: async (ctx, args) =>
+      camelCaseKeys(await runOp(ctx, expenses.get, { sourceId: requireString(args, "sourceId") })),
   },
   {
     name: "create_expense",
@@ -641,12 +738,13 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "find_duplicate_expenses",
-    description: "Find potential duplicate expenses (matching date, amount, and currency).",
+    description:
+      "Find groups of potential duplicate expenses: the same amount and currency within a few days from the same or a similar merchant, or the same receipt file. Each group has a score (0-100) and the reasons it was flagged.",
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     staticPermission: { method: "GET", pathname: "/api/expenses/duplicates" },
     permission: () => ({ method: "GET", pathname: "/api/expenses/duplicates" }),
-    execute: (ctx) => runOp(ctx, expenses.duplicates),
+    execute: async (ctx) => camelCaseKeys(await runOp(ctx, expenses.duplicates)),
   },
 
   // Payments
@@ -888,7 +986,11 @@ const TOOLS: ToolDef[] = [
       type: "object",
       properties: {
         resource: { type: "string", enum: [...ALLOWED_RESOURCES], description: "Resource name" },
-        data: { type: "object", description: "Record fields" },
+        data: {
+          type: "object",
+          description:
+            "Record fields. For bill lines, use categorySourceId from expenseCategories to identify a category across renames.",
+        },
       },
       required: ["resource", "data"],
     },
@@ -912,7 +1014,11 @@ const TOOLS: ToolDef[] = [
       properties: {
         resource: { type: "string", enum: [...ALLOWED_RESOURCES], description: "Resource name" },
         sourceId: { type: "string", description: "Record sourceId" },
-        data: { type: "object", description: "Fields to update" },
+        data: {
+          type: "object",
+          description:
+            "Fields to update. When sending bill lines, keep each line’s categorySourceId (stored as categoryid) across renames and reordering. To clear a category, send category and categorySourceId as null.",
+        },
       },
       required: ["resource", "sourceId", "data"],
     },
@@ -959,6 +1065,9 @@ const TOOLS: ToolDef[] = [
 ];
 
 const TOOLS_BY_NAME = new Map<string, ToolDef>(TOOLS.map((t) => [t.name, t]));
+
+/** Every MCP tool name (the settings page's example prompts are checked against it). */
+export const MCP_TOOL_NAMES: readonly string[] = TOOLS.map((t) => t.name);
 
 // ---------------------------------------------------------------------------
 // MCP Resources
@@ -1189,10 +1298,27 @@ export type McpHandleResult =
   | { kind: "accepted" }
   | { kind: "json"; body: JsonRpcResponse | JsonRpcResponse[] };
 
+/**
+ * Most messages one JSON-RPC batch may carry. Batching is in the protocol version this server
+ * speaks (2025-03-26) but was removed in 2025-06-18, so clients send one message or a few; a cap
+ * keeps one request from running thousands of tool calls (#510).
+ */
+export const MCP_MAX_BATCH = 20;
+
 export async function handleMcpPayload(ctx: OpContext, payload: unknown): Promise<McpHandleResult> {
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
       return { kind: "json", body: rpcErr(null, ERR_INVALID_REQUEST, "Empty JSON-RPC batch") };
+    }
+    if (payload.length > MCP_MAX_BATCH) {
+      return {
+        kind: "json",
+        body: rpcErr(
+          null,
+          ERR_INVALID_REQUEST,
+          `A JSON-RPC batch may hold at most ${MCP_MAX_BATCH} messages; this one has ${payload.length}. Send them in smaller batches.`,
+        ),
+      };
     }
     const responses: JsonRpcResponse[] = [];
     for (const item of payload) {

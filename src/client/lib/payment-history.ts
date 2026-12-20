@@ -4,6 +4,8 @@
  * what's left after refunds; the server keeps what was charged in `original_amount` and the refunds in
  * `stripe_refunds` (src/server/payments/refunds.ts).
  */
+import { todayISO } from "../../shared/business";
+
 export type PaymentForHistory = {
   date?: string | null;
   amount?: string | number | null;
@@ -16,6 +18,8 @@ export type PaymentHistoryEntry = {
   kind: "payment" | "refund";
   /** YYYY-MM-DD */
   date: string;
+  /** When it was recorded (ISO), for ordering History; only when it was recorded on `date`. */
+  at?: string;
   amount: number;
   /** Payment: its method ("Credit Card"). Refund: its reason, when one was given. */
   detail: string | null;
@@ -38,13 +42,35 @@ export function refundReasonLabel(reason: unknown): string | null {
   return REASONS[reason] ?? reason.trim();
 }
 
-export function paymentHistoryEntries(p: PaymentForHistory): PaymentHistoryEntry[] {
+/**
+ * `{ at }` when `at` is a time on `date` in the business's time zone (a backdated payment keeps its
+ * own date's place). `date` is the business's day, so a payment recorded at 10:30 pm in Toronto
+ * (03:30 the next day in UTC) is still on it.
+ */
+function timeOn(at: unknown, date: string, timeZone: string): { at?: string } {
+  if (typeof at !== "string" || !date) return {};
+  const ms = Date.parse(at);
+  if (!Number.isFinite(ms)) return at.startsWith(date) ? { at } : {};
+  return todayISO(timeZone, new Date(ms)) === date ? { at } : {};
+}
+
+export function paymentHistoryEntries(
+  p: PaymentForHistory,
+  timeZone = "UTC",
+): PaymentHistoryEntry[] {
   const raw = p.rawJson ?? {};
   const refunded = num(raw.refunded_amount);
   const original = num(raw.original_amount);
   const charged = refunded > 0 && original > 0 ? original : num(p.amount);
+  const date = String(p.date ?? "");
   const entries: PaymentHistoryEntry[] = [
-    { kind: "payment", date: String(p.date ?? ""), amount: charged, detail: p.type ?? null },
+    {
+      kind: "payment",
+      date,
+      ...timeOn(raw.recorded_at, date, timeZone),
+      amount: charged,
+      detail: p.type ?? null,
+    },
   ];
   const refunds = Array.isArray(raw.stripe_refunds) ? raw.stripe_refunds : [];
   for (const r of refunds) {
@@ -52,9 +78,11 @@ export function paymentHistoryEntries(p: PaymentForHistory): PaymentHistoryEntry
     const refund = r as Record<string, unknown>;
     // Only refunds that went through: a pending or failed one hasn't returned any money.
     if (refund.status !== "succeeded") continue;
+    const refundDate = String(refund.date ?? p.date ?? "");
     entries.push({
       kind: "refund",
-      date: String(refund.date ?? p.date ?? ""),
+      date: refundDate,
+      ...timeOn(refund.at, refundDate, timeZone),
       amount: num(refund.amount),
       detail: refundReasonLabel(refund.reason),
     });

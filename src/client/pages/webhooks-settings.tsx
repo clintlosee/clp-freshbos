@@ -7,6 +7,7 @@
  *
  * API: /api/integrations/webhooks (src/server/ops/webhooks.ts). Guide: docs/webhooks.md.
  */
+import { useEstimateWording } from "../lib/estimate-wording";
 import { Fragment, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
@@ -14,7 +15,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, Copy, Plus, RotateCcw, Send, Trash2 } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { ROLE_DEFINITIONS } from "../../shared/roles";
-import { WEBHOOK_ACTIONS, WEBHOOK_RESOURCES } from "../../shared/webhook-events";
+import {
+  WEBHOOK_ACTIONS,
+  WEBHOOK_RESOURCES,
+  WEBHOOK_STEP_EVENTS,
+} from "../../shared/webhook-events";
 import { apiGet, apiSend, errorMessage } from "../lib/api";
 import { WEBHOOKS_GUIDE_URL } from "../lib/docs-links";
 import { Loading } from "../components/ui";
@@ -74,10 +79,10 @@ const STATUS_LABEL: Record<DeliveryStatus, string> = {
 };
 
 const STATUS_COLOR: Record<DeliveryStatus, string> = {
-  pending: "#8a6100",
-  sending: "#8a6100",
-  succeeded: "#1f7a1f",
-  failed: "#b91c1c",
+  pending: "var(--amber)",
+  sending: "var(--amber)",
+  succeeded: "var(--success)",
+  failed: "var(--danger)",
 };
 
 function formatWhen(iso: string | null): string {
@@ -105,8 +110,8 @@ function SecretBox({ secret, onDone }: { secret: string; onDone: () => void }) {
             flex: 1,
             minWidth: 0,
             padding: "8px 10px",
-            background: "var(--surface-subtle, #f6f8fa)",
-            border: "1px solid var(--border, #d8dee4)",
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
             borderRadius: 6,
             fontSize: 13,
             wordBreak: "break-all",
@@ -150,6 +155,7 @@ function WebhookForm({
   onSubmit: (values: { url: string; description: string; events: string[] }) => Promise<void>;
   onCancel?: () => void;
 }) {
+  const w = useEstimateWording();
   const [url, setUrl] = useState(initial?.url ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [events, setEvents] = useState<Set<string>>(new Set(initial?.events ?? []));
@@ -165,7 +171,10 @@ function WebhookForm({
       }
       return next;
     });
-  const allNames = WEBHOOK_RESOURCES.flatMap((r) => WEBHOOK_ACTIONS.map((a) => `${r.noun}.${a}`));
+  const allNames = [
+    ...WEBHOOK_RESOURCES.flatMap((r) => WEBHOOK_ACTIONS.map((a) => `${r.noun}.${a}`)),
+    ...WEBHOOK_STEP_EVENTS.map((e) => e.name),
+  ];
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -237,7 +246,7 @@ function WebhookForm({
               {WEBHOOK_RESOURCES.map((r) => (
                 <tr key={r.noun}>
                   <td>
-                    {r.label} <code style={{ fontSize: 11.5 }}>{r.noun}</code>
+                    {w(r.label)} <code style={{ fontSize: 11.5 }}>{r.noun}</code>
                   </td>
                   {WEBHOOK_ACTIONS.map((a) => {
                     const name = `${r.noun}.${a}`;
@@ -257,6 +266,20 @@ function WebhookForm({
             </tbody>
           </table>
         </div>
+        <span style={{ fontWeight: 600, fontSize: 13.5, marginTop: 6 }}>Agreements</span>
+        {WEBHOOK_STEP_EVENTS.map((e) => (
+          <label
+            key={e.name}
+            style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13.5 }}
+          >
+            <input
+              type="checkbox"
+              checked={events.has(e.name)}
+              onChange={(ev) => toggle([e.name], ev.target.checked)}
+            />
+            {w(e.label)} <code style={{ fontSize: 11.5 }}>{e.name}</code>
+          </label>
+        ))}
       </fieldset>
       {error ? (
         <div className="notice warn" role="alert">
@@ -406,7 +429,9 @@ function DeliveryLog({ webhook }: { webhook: Webhook }) {
                             {d.durationMs !== null ? ` · ${d.durationMs} ms` : ""}
                           </div>
                           {d.error ? (
-                            <div style={{ color: "#b91c1c", fontSize: 12.5 }}>{d.error}</div>
+                            <div style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
+                              {d.error}
+                            </div>
                           ) : null}
                           {d.responseBody ? (
                             <pre style={{ margin: 0, fontSize: 12, whiteSpace: "pre-wrap" }}>
@@ -420,7 +445,7 @@ function DeliveryLog({ webhook }: { webhook: Webhook }) {
                               fontSize: 12,
                               maxHeight: 320,
                               overflow: "auto",
-                              background: "var(--surface-subtle, #f6f8fa)",
+                              background: "var(--surface-subtle)",
                               borderRadius: 6,
                             }}
                           >
@@ -463,7 +488,7 @@ function WebhookCard({ webhook, onSecret }: { webhook: Webhook; onSecret: (s: st
   return (
     <div
       style={{
-        border: "1px solid var(--border, #d8dee4)",
+        border: "1px solid var(--border)",
         borderRadius: 8,
         padding: 14,
         display: "grid",
@@ -488,7 +513,7 @@ function WebhookCard({ webhook, onSecret }: { webhook: Webhook; onSecret: (s: st
             {webhook.failedLast24h ? ` · ${webhook.failedLast24h} failed today` : ""}
           </div>
           {!webhook.actingFor.active ? (
-            <div style={{ color: "#b91c1c", fontSize: 12.5 }}>
+            <div style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
               {webhook.actingFor.name} is no longer an active owner or admin, so nothing is sent.
               Save the webhook to make it act for you.
             </div>
@@ -674,7 +699,7 @@ export function WebhooksSettingsPage() {
           <WebhookCard key={h.id} webhook={h} onSecret={setSecret} />
         ))}
         {adding ? (
-          <div style={{ border: "1px solid var(--border, #d8dee4)", borderRadius: 8, padding: 14 }}>
+          <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 14 }}>
             <WebhookForm
               submitLabel="Add webhook"
               onCancel={() => setAdding(false)}

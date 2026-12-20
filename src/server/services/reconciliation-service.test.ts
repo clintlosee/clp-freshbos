@@ -13,6 +13,8 @@ import {
 } from "../repositories/reconciliation-lock";
 import {
   completeReconciliation,
+  createExpenseForTransaction,
+  createIncomeForTransaction,
   deleteReconciliation,
   findMatchCandidates,
   getReconciliation,
@@ -22,6 +24,7 @@ import {
   reconciliationMath,
   setCleared,
   startReconciliation,
+  suggestExpenseForTransaction,
   undoReconciliation,
   unmatchBankTransaction,
   updateReconciliation,
@@ -43,14 +46,14 @@ beforeEach(() => {
 
 afterEach(() => sqlite.close());
 
-function addAccount(sourceId: string, accountType = "checking") {
+function addAccount(sourceId: string, accountType = "checking", currencyCode = "USD") {
   db.insert(schema.bankConnections)
     .values({
       sourceId,
       institutionName: "Example Bank",
       accountName: "Operating",
       accountType,
-      currencyCode: "USD",
+      currencyCode,
       status: "manual",
       rawJson: {},
     })
@@ -58,7 +61,13 @@ function addAccount(sourceId: string, accountType = "checking") {
 }
 
 /** Positive amount = money out, negative = money in. */
-function addTx(sourceId: string, date: string, amount: string, account = "acct-1") {
+function addTx(
+  sourceId: string,
+  date: string,
+  amount: string,
+  account = "acct-1",
+  currencyCode = "USD",
+) {
   db.insert(schema.bankTransactions)
     .values({
       sourceId,
@@ -67,7 +76,7 @@ function addTx(sourceId: string, date: string, amount: string, account = "acct-1
       merchant: `Merchant ${sourceId}`,
       description: "",
       amount,
-      currencyCode: "USD",
+      currencyCode,
       status: "unmatched",
       rawJson: {},
     })
@@ -151,7 +160,8 @@ describe("reconciliationMath", () => {
 
   it("parses balances exactly, per currency", () => {
     expect(parseBalanceMinor("1,234.56", 2, "x")).toBe(123_456);
-    expect(parseBalanceMinor("1.005", 2, "x")).toBe(101);
+    // More decimals than the currency keeps are refused, not rounded (#717).
+    expectError(() => parseBalanceMinor("1.005", 2, "endingBalance"), 400, /2 decimal places/);
     expect(parseBalanceMinor(-20, 2, "x")).toBe(-2_000);
     expect(parseBalanceMinor("1500", 0, "x")).toBe(1_500);
     expectError(() => parseBalanceMinor("abc", 2, "endingBalance"), 400, /endingBalance/);
@@ -241,6 +251,198 @@ describe("matching bank transactions", () => {
     const debits = lines.reduce((s, l) => s + Math.round(l.debitAmount * 100), 0);
     const credits = lines.reduce((s, l) => s + Math.round(l.creditAmount * 100), 0);
     expect(debits).toBe(credits);
+  });
+});
+
+describe("adding unmatched money in as other income", () => {
+  it("creates the income and matches it in one step", () => {
+    addTx("tx-in", "2026-03-06", "-15.00");
+    const res = createIncomeForTransaction(db, "tx-in");
+    expect(res.transaction.match).toMatchObject({
+      type: "other_income",
+      sourceId: res.incomeSourceId,
+    });
+    const income = db
+      .select()
+      .from(schema.otherIncomes)
+      .where(eq(schema.otherIncomes.sourceId, res.incomeSourceId))
+      .get();
+    expect(income).toMatchObject({
+      amount: "15.00",
+      date: "2026-03-06",
+      currencyCode: "USD",
+      sourceName: "Merchant tx-in",
+      categoryName: "Other",
+    });
+    expect(getTx("tx-in")).toMatchObject({ status: "matched" });
+    expectError(() => createIncomeForTransaction(db, "tx-in"), 409, /already matched/);
+  });
+
+  it("refuses money out", () => {
+    addTx("tx-out", "2026-03-06", "15.00");
+    expectError(() => createIncomeForTransaction(db, "tx-out"), 400, /coming into/);
+    expect(db.select().from(schema.otherIncomes).all()).toEqual([]);
+  });
+});
+
+describe("the Create expense dialog", () => {
+  function addCategory(sourceId: string, category: string) {
+    db.insert(schema.expenseCategories)
+      .values({ sourceId, category, visibilityState: 0, rawJson: { category } })
+      .run();
+  }
+
+  it("suggests the category from the bank's category, with the transaction's details", () => {
+    addCategory("cat-travel", "Travel");
+    db.insert(schema.bankTransactions)
+      .values({
+        sourceId: "tx-air",
+        bankConnectionSourceId: "acct-1",
+        date: "2026-03-05",
+        merchant: "Example Air",
+        description: "EXAMPLE AIR 0042",
+        amount: "220.00",
+        currencyCode: "USD",
+        status: "unmatched",
+        rawJson: { raw: { personal_finance_category: { primary: "TRAVEL" } } },
+      })
+      .run();
+    const s = suggestExpenseForTransaction(db, "tx-air");
+    expect(s).toMatchObject({
+      vendor: "Example Air",
+      amount: "220.00",
+      date: "2026-03-05",
+      categorySourceId: "cat-travel",
+      suggested: true,
+    });
+    expect(s.source).toMatch(/^plaid:/);
+
+    addTx("tx-misc", "2026-03-05", "9.00");
+    expect(suggestExpenseForTransaction(db, "tx-misc")).toMatchObject({ suggested: false });
+  });
+
+  it("suggests Bank Fees for the wording banks use, and nothing for an unknown charge (QA round 3)", () => {
+    addCategory("cat-uncat", "Uncategorized");
+    addCategory("cat-fees", "Bank Fees");
+    for (const [id, text] of [
+      ["tx-fee-1", "ACME MONTHLY SERVICE FEE"],
+      ["tx-fee-2", "NSF FEE 0042"],
+      ["tx-fee-3", "Overdraft Fee"],
+      ["tx-fee-4", "INTERAC FEE"],
+    ]) {
+      addTx(id, "2026-03-05", "25.00");
+      db.update(schema.bankTransactions)
+        .set({ merchant: null, description: text })
+        .where(eq(schema.bankTransactions.sourceId, id))
+        .run();
+      expect([text, suggestExpenseForTransaction(db, id)]).toMatchObject([
+        text,
+        { categorySourceId: "cat-fees", suggested: true },
+      ]);
+    }
+    // No match: the Uncategorized fallback isn't reported as a suggestion.
+    addTx("tx-unknown", "2026-03-05", "9.00");
+    expect(suggestExpenseForTransaction(db, "tx-unknown")).toMatchObject({
+      source: "none",
+      suggested: false,
+    });
+  });
+
+  it("creates the expense with the chosen category, vendor, tax, client and notes", () => {
+    addCategory("cat-supplies", "Office Supplies");
+    db.insert(schema.clients)
+      .values({ sourceId: "c1", organization: "Acme Inc.", rawJson: {} } as never)
+      .run();
+    addTx("tx-out", "2026-03-05", "105.00");
+    const res = createExpenseForTransaction(db, "tx-out", {
+      categorySourceId: "cat-supplies",
+      vendor: "Example Paper Co.",
+      notes: "Printer paper",
+      taxName1: "GST",
+      taxPercent1: "5",
+      clientSourceId: "c1",
+      billable: true,
+      markupPercent: "10",
+    });
+    const exp = db
+      .select()
+      .from(schema.expenses)
+      .where(eq(schema.expenses.sourceId, res.expenseSourceId))
+      .get();
+    expect(exp).toMatchObject({
+      amount: "105.00",
+      categorySourceId: "cat-supplies",
+      vendor: "Example Paper Co.",
+      notes: "Printer paper",
+      clientSourceId: "c1",
+      billable: true,
+      transactionSourceId: "tx-out",
+    });
+    // The bank amount is what was paid: the 5% tax is included in it.
+    const taxes = db
+      .select()
+      .from(schema.expenseTaxes)
+      .where(eq(schema.expenseTaxes.expenseSourceId, res.expenseSourceId))
+      .all();
+    expect(taxes.map((t) => [t.taxName, t.taxAmount])).toEqual([["GST", "5.00"]]);
+    expect(getTx("tx-out")).toMatchObject({
+      matchedExpenseSourceId: res.expenseSourceId,
+      status: "imported",
+    });
+  });
+
+  it("refuses a category that doesn't exist, and creates nothing", () => {
+    addTx("tx-bad", "2026-03-05", "10.00");
+    expect(() => createExpenseForTransaction(db, "tx-bad", { categorySourceId: "nope" })).toThrow(
+      /category/i,
+    );
+    expect(db.select().from(schema.expenses).all()).toEqual([]);
+    expect(getTx("tx-bad")).toMatchObject({ matchedExpenseSourceId: null });
+  });
+});
+
+describe("adding an unmatched charge as a new expense", () => {
+  it("creates the expense and matches it in one step", () => {
+    addTx("tx-out", "2026-03-05", "42.50");
+    const res = createExpenseForTransaction(db, "tx-out");
+    expect(res.transaction.match).toMatchObject({ type: "expense", sourceId: res.expenseSourceId });
+    const exp = db
+      .select()
+      .from(schema.expenses)
+      .where(eq(schema.expenses.sourceId, res.expenseSourceId))
+      .get();
+    expect(exp).toMatchObject({
+      amount: "42.50",
+      date: "2026-03-05",
+      vendor: "Merchant tx-out",
+      transactionSourceId: "tx-out",
+      bankName: "Example Bank",
+    });
+    expect(getTx("tx-out")).toMatchObject({
+      matchedExpenseSourceId: res.expenseSourceId,
+      status: "imported",
+    });
+    // Doing it again would count the money twice.
+    expectError(() => createExpenseForTransaction(db, "tx-out"), 409, /already matched/);
+  });
+
+  // Was a bug: Bank Connections offered "Create expense" on rows already matched as a transfer or
+  // a tax payment.
+  it("refuses a charge already matched as a transfer, and money in", () => {
+    addTx("tx-transfer", "2026-03-05", "300.00");
+    matchBankTransaction(db, "tx-transfer", { type: "transfer" });
+    expectError(() => createExpenseForTransaction(db, "tx-transfer"), 409, /Transfer/);
+    addTx("tx-in", "2026-03-05", "-300.00");
+    expectError(() => createExpenseForTransaction(db, "tx-in"), 400, /leaving the account/);
+    expect(db.select().from(schema.expenses).all()).toEqual([]);
+  });
+
+  it("refuses a charge dated in a locked period", () => {
+    db.update(schema.businessSettings)
+      .set({ rawJson: { settings: { accounting: { financialLockDate: "2026-03-31" } } } })
+      .run();
+    addTx("tx-old", "2026-03-05", "10.00");
+    expectError(() => createExpenseForTransaction(db, "tx-old"), 409, /locked/);
   });
 });
 
@@ -445,4 +647,44 @@ describe("reconciling a statement period", () => {
     expect(ticked.account.creditAccount).toBe(true);
     expect(ticked.summary).toMatchObject({ clearedBalance: "45.00", balanced: true });
   });
+
+  // Intl reports no decimals for HUF and IQD; invoices keep 2 and 3 (src/shared/currencies.ts).
+  it.each([
+    ["HUF", ["1000.40", "1000.10"], "5000.00", "2999.50", "2000.50"],
+    ["IQD", ["1000.400", "1000.100"], "5000.000", "2999.500", "2000.500"],
+  ])(
+    "keeps the decimals invoices keep in %s, through the next statement",
+    (code, out, open, end, cleared) => {
+      const acct = `acct-${code}`;
+      addAccount(acct, "checking", code);
+      out.forEach((amount, i) => {
+        addTx(`${code}-${i}`, `2026-03-0${i + 2}`, amount, acct, code);
+        matchBankTransaction(db, `${code}-${i}`, { type: "transfer" });
+      });
+      const id = startReconciliation(
+        db,
+        {
+          bankConnectionSourceId: acct,
+          statementEndDate: "2026-03-31",
+          openingBalance: open,
+          endingBalance: end,
+        },
+        actor,
+      ).reconciliation.sourceId;
+      const ticked = setCleared(db, id, [`${code}-0`, `${code}-1`], true);
+      expect(ticked.transactions.map((t) => t.amount)).toEqual(out);
+      expect(ticked.summary).toMatchObject({ clearedWithdrawals: cleared, balanced: true });
+      completeReconciliation(db, id, actor);
+      expect(getReconciliation(db, id).summary).toMatchObject({
+        endingBalance: end,
+        balanced: true,
+      });
+      const next = startReconciliation(
+        db,
+        { bankConnectionSourceId: acct, statementEndDate: "2026-04-30", endingBalance: end },
+        actor,
+      );
+      expect(next.summary).toMatchObject({ openingBalance: end, balanced: true });
+    },
+  );
 });

@@ -25,11 +25,14 @@ export const EMAIL_TEMPLATE_IDS = [
   "statement",
   "reminder",
   "payment_receipt",
+  "payment_thank_you",
   "payment_failed",
   "credit_issued",
   "refund",
   "comment_reply",
   "portal_invite",
+  "project_invite",
+  "card_request",
 ] as const;
 export type EmailTemplateId = (typeof EMAIL_TEMPLATE_IDS)[number];
 
@@ -110,6 +113,25 @@ export const EMAIL_TEMPLATE_TYPES: EmailTemplateType[] = [
     fields: [
       ...CLIENT_FIELDS,
       { name: "invoice_number", description: "The invoice number" },
+      { name: "amount_paid", description: "The amount paid, including any tip" },
+      {
+        name: "payment_breakdown",
+        description: "The tip or card rounding included in the amount paid (empty without one)",
+      },
+      { name: "payment_date", description: "The payment date" },
+      { name: "amount_outstanding", description: "What's still owed on the invoice" },
+      { name: "link", description: "The link to view the invoice online" },
+      SIGNATURE_FIELD,
+    ],
+  },
+  {
+    id: "payment_thank_you",
+    label: "Payment thank you",
+    description:
+      "Sent with “Send a thank you” on a payment notification: thanks the client for the payment, with a link to the invoice (no PDF).",
+    fields: [
+      ...CLIENT_FIELDS,
+      { name: "invoice_number", description: "The invoice number" },
       { name: "amount_paid", description: "The amount paid" },
       { name: "payment_date", description: "The payment date" },
       { name: "amount_outstanding", description: "What's still owed on the invoice" },
@@ -162,6 +184,11 @@ export const EMAIL_TEMPLATE_TYPES: EmailTemplateType[] = [
     fields: [
       ...CLIENT_FIELDS,
       { name: "refund_amount", description: "The amount refunded" },
+      {
+        name: "refund_breakdown",
+        description:
+          "Each invoice and credit the refund came off, when there's more than one (empty otherwise)",
+      },
       { name: "refund_date", description: "The refund date" },
       {
         name: "invoice_number",
@@ -211,6 +238,46 @@ export const EMAIL_TEMPLATE_TYPES: EmailTemplateType[] = [
         name: "sign_in_link",
         description:
           "The one-time sign-in link (added at the end when you don't use it; never kept in the email log)",
+      },
+      { name: "account_link", description: "The client account sign-in page" },
+      SIGNATURE_FIELD,
+    ],
+    required: ["sign_in_link"],
+  },
+  {
+    id: "project_invite",
+    label: "Project invite",
+    description:
+      "Sent when you turn on Client Access for a project with “Email the client an invitation” ticked. The link signs the client in and opens the project.",
+    fields: [
+      ...CLIENT_FIELDS,
+      { name: "project", description: "The project name" },
+      {
+        name: "sign_in_link",
+        description:
+          "The one-time link that signs the client in and opens the project (added at the end when you don't use it; never kept in the email log)",
+      },
+      { name: "account_link", description: "The client account sign-in page" },
+      SIGNATURE_FIELD,
+    ],
+    required: ["sign_in_link"],
+  },
+  {
+    id: "card_request",
+    label: "Payment details request",
+    description:
+      "Sent with Request card details (or Ask for new card details, when a card is on file) on a client's page or a recurring template with AutoPay. The built-in text asks to update the payment details when the client already has some; your own text is sent as written, so use {{saved_method}} for that case.",
+    fields: [
+      ...CLIENT_FIELDS,
+      {
+        name: "sign_in_link",
+        description:
+          "The one-time link to add a card or bank account (added at the end when you don't use it; never kept in the email log)",
+      },
+      {
+        name: "saved_method",
+        description:
+          "The card or bank account already on file, e.g. Visa ending 4242 (empty on a first request: a line with it is left out)",
       },
       { name: "account_link", description: "The client account sign-in page" },
       SIGNATURE_FIELD,
@@ -321,7 +388,14 @@ export function resolveEmailTemplate(
  * Merge fields whose line is left out when they're empty (no link without APP_URL, no reason when
  * the bank gave none).
  */
-const LINE_FIELDS = new Set(["link", "account_link", "reason"]);
+const LINE_FIELDS = new Set([
+  "link",
+  "account_link",
+  "reason",
+  "saved_method",
+  "payment_breakdown",
+  "refund_breakdown",
+]);
 
 /**
  * Fills {{merge_fields}} (case-insensitive, spaces allowed inside the braces). A line built around

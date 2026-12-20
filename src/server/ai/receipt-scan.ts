@@ -16,12 +16,18 @@
  * reports why and the caller carries on without it: nothing here ever blocks adding an expense.
  */
 import { chat } from "@tanstack/ai";
-import type { AnyTextAdapter, ContentPart } from "@tanstack/ai";
 import { z } from "zod";
 import type { DatabaseClient } from "../../db/client";
-import { normalizeMoney, parseLocalizedAmount, sumMoney } from "../../shared/money";
+import { moneyScale, parseLocalizedAmount, storedMoney, sumMoney } from "../../shared/money";
 import { readSettings } from "../settings-store";
-import { AI_PROVIDERS, deciderConfigProblem, getAiBinding, isAiProviderId } from "./decider";
+import {
+  AI_PROVIDERS,
+  deciderConfigProblem,
+  getAiBinding,
+  isAiProviderId,
+  isWorkersAiLocalError,
+  WORKERS_AI_LOCAL_MESSAGE,
+} from "./decider";
 import type { AiProviderId, WorkersAiBinding } from "./decider";
 
 /**
@@ -188,7 +194,8 @@ const BillOutputSchema = ReceiptOutputSchema.extend({
   dueDate: z.string().nullable(),
 });
 
-function amountOf(value: unknown): string | null {
+/** An amount read off a receipt, in the receipt currency's decimals (3 for KWD, #460). */
+function amountOf(value: unknown, currency?: string | null): string | null {
   if (value === null || value === undefined || value === "") return null;
   const text = typeof value === "number" ? String(value) : str(value);
   const parsed =
@@ -198,7 +205,7 @@ function amountOf(value: unknown): string | null {
   if (parsed === null) return null;
   const n = Number(parsed);
   if (!Number.isFinite(n) || n < 0 || n >= 1e9) return null;
-  return normalizeMoney(parsed);
+  return storedMoney(parsed, currency);
 }
 
 function dateOf(value: unknown): string | null {
@@ -220,12 +227,14 @@ export function normalizeReceipt(raw: unknown): ReceiptFields {
     str(r.vendor ?? r.merchant)
       .replaceAll(/\s+/g, " ")
       .slice(0, 200) || null;
-  let total = amountOf(r.total ?? r.amount);
-  const tax = amountOf(r.tax ?? r.taxAmount);
-  const subtotal = amountOf(r.subtotal);
-  if (total === null && subtotal !== null) total = sumMoney([subtotal, tax ?? "0"]);
-  if (total !== null && Number(total) === 0) total = null;
   const currency = str(r.currency ?? r.currencyCode).toUpperCase();
+  const code = /^[A-Z]{3}$/.test(currency) ? currency : null;
+  let total = amountOf(r.total ?? r.amount, code);
+  const tax = amountOf(r.tax ?? r.taxAmount, code);
+  const subtotal = amountOf(r.subtotal, code);
+  if (total === null && subtotal !== null)
+    total = sumMoney([subtotal, tax ?? "0"], moneyScale(code));
+  if (total !== null && Number(total) === 0) total = null;
   return {
     vendor,
     date: dateOf(r.date),
@@ -233,7 +242,7 @@ export function normalizeReceipt(raw: unknown): ReceiptFields {
     // A tax larger than the total is a misread.
     tax: tax !== null && total !== null && Number(tax) >= Number(total) ? null : tax,
     taxName: str(r.taxName).slice(0, 100) || null,
-    currency: /^[A-Z]{3}$/.test(currency) ? currency : null,
+    currency: code,
   };
 }
 
@@ -347,25 +356,11 @@ async function readWithWorkersAi(
   return parseJsonReply(reply);
 }
 
-async function textAdapter(cfg: ReceiptScanConfig): Promise<AnyTextAdapter> {
-  const key = cfg.apiKey ?? "";
-  switch (cfg.provider) {
-    case "openai": {
-      const { createOpenaiChat } = await import("@tanstack/ai-openai");
-      return createOpenaiChat(cfg.model as never, key) as unknown as AnyTextAdapter;
-    }
-    case "gemini": {
-      const { createGeminiChat } = await import("@tanstack/ai-gemini");
-      return createGeminiChat(cfg.model as never, key) as unknown as AnyTextAdapter;
-    }
-    case "openrouter": {
-      const { createOpenRouterText } = await import("@tanstack/ai-openrouter");
-      return createOpenRouterText(cfg.model as never, key) as unknown as AnyTextAdapter;
-    }
-    default:
-      throw new Error(`${AI_PROVIDERS[cfg.provider].label} can't read images.`);
-  }
-}
+/**
+ * Output cap for OpenAI, Gemini and OpenRouter scans. Their limits include
+ * reasoning tokens, so 400 could run out before any JSON was written.
+ */
+export const SCAN_MAX_TOKENS = 2000;
 
 async function readWithTanstack(
   cfg: ReceiptScanConfig,
@@ -374,13 +369,63 @@ async function readWithTanstack(
 ): Promise<unknown> {
   const { instructions, output } = PROMPTS[kind];
   const source = { type: "data" as const, value: toBase64(file.bytes), mimeType: file.mediaType };
-  const attachment: ContentPart =
-    file.mediaType === "application/pdf" ? { type: "document", source } : { type: "image", source };
-  return chat({
-    adapter: await textAdapter(cfg),
-    messages: [{ role: "user", content: [{ type: "text", text: instructions }, attachment] }],
+  const attachment =
+    file.mediaType === "application/pdf"
+      ? ({ type: "document", source } as const)
+      : ({ type: "image", source } as const);
+  const common = {
+    threadId: crypto.randomUUID(),
+    messages: [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, content: instructions }, attachment],
+      },
+    ],
     outputSchema: output,
-  } as never);
+    // The default scan models think before they answer, and their token limit
+    // counts that thinking. Keep it short so the JSON fits under the cap.
+    reasoning: { level: "low" as const, summary: false },
+  };
+  const key = cfg.apiKey ?? "";
+  switch (cfg.provider) {
+    case "openai": {
+      const { createOpenaiChat } = await import("@tanstack/ai-openai");
+      return chat({
+        ...common,
+        adapter: createOpenaiChat(cfg.model as Parameters<typeof createOpenaiChat>[0], key),
+        modelOptions: { max_output_tokens: SCAN_MAX_TOKENS },
+      });
+    }
+    case "gemini": {
+      const { createGeminiChat } = await import("@tanstack/ai-gemini");
+      return chat({
+        ...common,
+        adapter: createGeminiChat(cfg.model as Parameters<typeof createGeminiChat>[0], key),
+        modelOptions: { maxOutputTokens: SCAN_MAX_TOKENS },
+      });
+    }
+    case "openrouter": {
+      const { createOpenRouterText, createOpenRouterResponsesText } =
+        await import("@tanstack/ai-openrouter");
+      // OpenRouter's chat adapter rejects inline PDFs. Responses accepts the file data.
+      if (attachment.type === "document")
+        return chat({
+          ...common,
+          adapter: createOpenRouterResponsesText(
+            cfg.model as Parameters<typeof createOpenRouterResponsesText>[0],
+            key,
+          ),
+          modelOptions: { maxOutputTokens: SCAN_MAX_TOKENS },
+        });
+      return chat({
+        ...common,
+        adapter: createOpenRouterText(cfg.model as Parameters<typeof createOpenRouterText>[0], key),
+        modelOptions: { maxCompletionTokens: SCAN_MAX_TOKENS },
+      });
+    }
+    default:
+      throw new Error(`${AI_PROVIDERS[cfg.provider].label} can't read images.`);
+  }
 }
 
 /** Reads a receipt with the configured provider. Throws on provider errors. */
@@ -420,12 +465,7 @@ export async function scanReceipt(db: DatabaseClient, file: ReceiptFile): Promis
     return { scanned: true, fields, provider: config.provider, model: config.model };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (/needs to be run remotely/i.test(message))
-      return {
-        scanned: false,
-        reason:
-          "Workers AI isn't available in local development. Restart `pnpm run dev` with FRESHBOS_REMOTE_BINDINGS=1, or choose a provider that uses an API key.",
-      };
+    if (isWorkersAiLocalError(err)) return { scanned: false, reason: WORKERS_AI_LOCAL_MESSAGE };
     return { scanned: false, reason: `The receipt couldn't be read: ${message.slice(0, 300)}` };
   }
 }
@@ -455,12 +495,7 @@ export async function scanBill(db: DatabaseClient, file: ReceiptFile): Promise<B
     return { scanned: true, fields, provider: config.provider, model: config.model };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (/needs to be run remotely/i.test(message))
-      return {
-        scanned: false,
-        reason:
-          "Workers AI isn't available in local development. Restart `pnpm run dev` with FRESHBOS_REMOTE_BINDINGS=1, or choose a provider that uses an API key.",
-      };
+    if (isWorkersAiLocalError(err)) return { scanned: false, reason: WORKERS_AI_LOCAL_MESSAGE };
     return { scanned: false, reason: `The bill couldn't be read: ${message.slice(0, 300)}` };
   }
 }

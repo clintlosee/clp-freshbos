@@ -40,6 +40,9 @@
 # Both are required; then switch Stripe on in Settings → Payments.
 # STRIPE_SECRET_KEY=
 # STRIPE_WEBHOOK_SECRET=
+# Optional: the publishable key for Charge card on invoices (pk_test_… locally). Not secret.
+# Overrides the key in Settings → Payments; use the same mode (live/test) as the secret key.
+# STRIPE_PUBLISHABLE_KEY=
 
 # Bank feeds.
 # PLAID_CLIENT_ID=
@@ -57,6 +60,12 @@
 # FreshBooks request of the in-app import (OAuth, API, file downloads) to this
 # origin instead of FreshBooks, e.g. a local mock FreshBooks API for tests.
 # FRESHBOOKS_API_BASE_URL=http://localhost:5390
+
+# Optional error tracking with your own Sentry project (docs/configuration.md,
+# "Error tracking (Sentry)"). Off when unset; nothing is sent anywhere without it.
+# SENTRY_DSN=https://<key>@o<org>.ingest.sentry.io/<project>
+# SENTRY_SAMPLE_RATE=1            # share of errors sent (0 to 1)
+# SENTRY_TRACES_SAMPLE_RATE=0     # share of requests traced (0 = no tracing)
 
 # Enables /api/admin/* for loading an imported database (pnpm run cf:export-seed). 16+ characters.
 # ADMIN_SEED_TOKEN=

@@ -4,12 +4,12 @@
  */
 import { localDateTimeISO } from "../../shared/business";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
-import { appEvents } from "../../db/schema";
-import { readAudit } from "../../shared/audit-changes";
+import { appEvents, billLines, bills } from "../../db/schema";
+import { NO_TRACKED_CHANGES, readAudit } from "../../shared/audit-changes";
 import type { RecordAudit } from "../../shared/audit-changes";
 import { runReport } from "../repositories/reports";
-import { resetRateLimit } from "../services/auth-store";
 import { createTestApp, TEST_OWNER } from "../test-utils";
+import { auditSnapshot, diffSnapshots } from "./record-changes";
 
 let app: ReturnType<typeof createTestApp>;
 
@@ -21,7 +21,6 @@ async function api(method: string, path: string, body?: unknown) {
 }
 
 beforeEach(async () => {
-  resetRateLimit("setup-ip:unknown");
   app = createTestApp();
   await api("POST", "setup", {
     business: {
@@ -94,7 +93,7 @@ describe("expenses", () => {
     const [created, unchanged, edited, deleted, restored] = history;
     expect(created!.changes).toContainEqual({ field: "amount", from: null, to: "100.00" });
     expect(unchanged!.changes).toEqual([]);
-    expect(unchanged!.summary).toBe("Saved with no changes");
+    expect(unchanged!.summary).toBe(NO_TRACKED_CHANGES);
     expect(edited!.changes).toEqual(
       expect.arrayContaining([
         { field: "amount", from: "100.00", to: "140.00" },
@@ -123,7 +122,7 @@ describe("expenses", () => {
     // The Audit Log report reads the same way.
     const rows = auditLog().filter((c) => String(c[1]).startsWith("Expense #"));
     expect(rows.map((c) => c[2])).toEqual(Array(5).fill("Jane Doe"));
-    expect(rows.map((c) => c[3])).toContain("Saved with no changes");
+    expect(rows.map((c) => c[3])).toContain(NO_TRACKED_CHANGES);
     expect(rows.some((c) => String(c[3]).includes("Amount: 100.00 → 140.00"))).toBe(true);
     expect(rows.some((c) => String(c[1]).endsWith("(Deleted)"))).toBe(true);
     expect(rows.some((c) => String(c[1]).endsWith("(Restored)"))).toBe(true);
@@ -159,15 +158,17 @@ describe("expenses", () => {
     expect(fields(1).clientSourceId).toMatchObject({ from: null, to: String(client.sourceId) });
   });
 
-  it("keeps only accounting fields, never notes or anything credential-like", async () => {
+  it("keeps accounting fields and notes, never raw JSON or credential-like fields", async () => {
     const e = await api("POST", "resources/expenses", {
       vendor: "Example Supplier",
       date: "2026-11-10",
       amount: 10,
-      notes: "api token sk_live_not_a_real_key",
+      notes: "Lunch with the team",
+      apiKey: "sk_live_not_a_real_key",
     });
     await api("PUT", `resources/expenses/${e.sourceId}`, {
-      notes: "password hunter2",
+      notes: "Lunch with a client",
+      password: "hunter2",
       amount: 12,
     });
     const stored = JSON.stringify(
@@ -177,8 +178,12 @@ describe("expenses", () => {
         .all()
         .map((ev) => (ev.payloadJson as { audit?: unknown }).audit ?? null),
     );
-    expect(stored).not.toMatch(/sk_live|hunter2|notes|rawJson|token|password|secret/i);
+    expect(stored).not.toMatch(/sk_live|hunter2|rawJson|apiKey|password|secret/i);
     expect(stored).toContain('"amount"');
+    // A note change has its before and after, like FreshBooks' activity on a record.
+    expect(stored).toContain(
+      '{"field":"notes","from":"Lunch with the team","to":"Lunch with a client"}',
+    );
   });
 });
 
@@ -211,6 +216,46 @@ describe("other financial records", () => {
       ]),
     );
     expect(history[1]!.summary).toContain("Line 1 · Amount: 100.00 → 200.00");
+  });
+
+  it("keeps an imported bill line's category ID even when the name stays the same", () => {
+    const sourceId = "imported";
+    const snapshot = (categoryid?: number) => {
+      const rawJson = { lines: [{ category: { category: "Parts", categoryid } }] };
+      app.db
+        .insert(bills)
+        .values({ sourceId, rawJson })
+        .onConflictDoUpdate({ target: bills.sourceId, set: { rawJson } })
+        .run();
+      return auditSnapshot(app.db, "bills", sourceId)!;
+    };
+    const initial = snapshot(7);
+    const moved = snapshot(8);
+    const field = "lines.1.categorySourceId";
+    expect(initial["lines.1.category"]).toBe("Parts");
+    expect(diffSnapshots(initial, moved)).toEqual([{ field, from: "7", to: "8" }]);
+    expect(diffSnapshots(moved, snapshot(8))).toEqual([]);
+    expect(diffSnapshots(moved, snapshot())).toEqual([{ field, from: "8", to: null }]);
+  });
+
+  it("retains separate bill rows when the stored bill has no embedded lines", () => {
+    app.db
+      .insert(bills)
+      .values({ sourceId: "old", rawJson: { lines: [] } })
+      .run();
+    app.db
+      .insert(billLines)
+      .values({
+        billSourceId: "old",
+        description: "Service",
+        amount: "20.00",
+        rawJson: {},
+      })
+      .run();
+    expect(auditSnapshot(app.db, "bills", "old")).toMatchObject({
+      "lines.1.description": "Service",
+      "lines.1.amount": "20.00",
+    });
   });
 
   it("a payment, bill and bill payment record their amounts and dates", async () => {

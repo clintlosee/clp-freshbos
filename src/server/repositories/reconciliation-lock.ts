@@ -6,7 +6,7 @@
  * bill payment) is locked too: its amount and date can't change and it can't be deleted. Undoing
  * the reconciliation lifts the lock.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, not } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import {
   bankReconciliationItems,
@@ -15,6 +15,8 @@ import {
   bankTransactions,
 } from "../../db/schema";
 import { parseMinor } from "../../shared/money";
+import { assertTransactionUnlocked, pairedBankMatch, validBankMatch } from "./lock-date";
+import { transactionsMatchedTo } from "./bank-match-records";
 
 export const RECONCILED_LOCK_MESSAGE =
   "This transaction is part of a completed bank reconciliation. Undo that reconciliation first.";
@@ -48,6 +50,7 @@ export function nonExpenseMatchedTransactionIds(db: DatabaseClient): Set<string>
     db
       .select({ id: bankTransactionMatches.bankTransactionSourceId })
       .from(bankTransactionMatches)
+      .where(validBankMatch(db))
       .all()
       .map((r) => r.id),
   );
@@ -60,31 +63,14 @@ const MATCH_TYPE_BY_RESOURCE: Record<string, string> = {
   otherIncomes: "other_income",
   billPayments: "bill_payment",
   taxPayments: "tax_payment",
+  /** A client credit refund, by `<credit note source id>:<refund id>`. */
+  creditRefunds: "credit_refund",
 };
 
 /** The bank transactions a record is matched to. */
 function matchedTransactionIds(db: DatabaseClient, resource: string, sourceId: string): string[] {
-  if (resource === "expenses") {
-    return db
-      .select({ id: bankTransactions.sourceId })
-      .from(bankTransactions)
-      .where(eq(bankTransactions.matchedExpenseSourceId, sourceId))
-      .all()
-      .map((r) => r.id);
-  }
-  const type = MATCH_TYPE_BY_RESOURCE[resource];
-  if (!type) return [];
-  return db
-    .select({ id: bankTransactionMatches.bankTransactionSourceId })
-    .from(bankTransactionMatches)
-    .where(
-      and(
-        eq(bankTransactionMatches.matchType, type),
-        eq(bankTransactionMatches.matchSourceId, sourceId),
-      ),
-    )
-    .all()
-    .map((r) => r.id);
+  const type = resource === "expenses" ? "expense" : MATCH_TYPE_BY_RESOURCE[resource];
+  return type ? transactionsMatchedTo(db, type, sourceId) : [];
 }
 
 /** True when the record is matched to a bank transaction in a completed reconciliation. */
@@ -147,7 +133,7 @@ export function assertRecordUpdatable(
   const vis = body.visState ?? body.vis_state ?? body.visibilityState;
   const changes =
     (amount !== undefined &&
-      parseMinor(amount as string) !== parseMinor(existing.amount as string)) ||
+      parseMinor(amount as string, 3) !== parseMinor(existing.amount as string, 3)) ||
     (date !== undefined && day(date) !== day(existing.date)) ||
     (currency !== undefined &&
       existing.currencyCode &&
@@ -161,11 +147,61 @@ export function assertBankTransactionUnlocked(db: DatabaseClient, txSourceId: st
   if (isBankTransactionReconciled(db, txSourceId)) throw lockError(RECONCILED_LOCK_MESSAGE);
 }
 
-/** Removes a deleted bank transaction's match and its tick in a reconciliation in progress. */
-export function forgetBankTransaction(db: DatabaseClient, txSourceId: string) {
+/**
+ * The other side of a live transfer pair. A transfer mark on its own, or a one-way link kept for a
+ * closed period, has no counterpart to release.
+ */
+export function transferCounterpart(db: DatabaseClient, txSourceId: string) {
+  return (
+    db
+      .select({ other: bankTransactionMatches.matchSourceId })
+      .from(bankTransactionMatches)
+      .where(
+        and(
+          eq(bankTransactionMatches.bankTransactionSourceId, txSourceId),
+          eq(bankTransactionMatches.matchType, "transfer"),
+          pairedBankMatch,
+        ),
+      )
+      .get()?.other ?? null
+  );
+}
+
+/** Call inside the transaction that removes or replaces the original match. */
+export function removeBankMatch(db: DatabaseClient, txSourceId: string) {
+  const other = transferCounterpart(db, txSourceId);
+  if (other) {
+    assertBankTransactionUnlocked(db, other);
+    assertTransactionUnlocked(db, "bankTransactions", other);
+    db.delete(bankTransactionMatches)
+      .where(eq(bankTransactionMatches.bankTransactionSourceId, other))
+      .run();
+    db.update(bankTransactions)
+      .set({ status: "unmatched" })
+      .where(eq(bankTransactions.sourceId, other))
+      .run();
+  }
   db.delete(bankTransactionMatches)
     .where(eq(bankTransactionMatches.bankTransactionSourceId, txSourceId))
     .run();
+  return other;
+}
+
+/**
+ * Drops a one-way transfer link left from before both sides were released together: it matches
+ * nothing, but would stop the line from being matched or restored.
+ */
+export function dropOneWayTransfer(db: DatabaseClient, txSourceId: string) {
+  db.delete(bankTransactionMatches)
+    .where(
+      and(eq(bankTransactionMatches.bankTransactionSourceId, txSourceId), not(validBankMatch(db))),
+    )
+    .run();
+}
+
+/** Removes a deleted bank transaction's match and its tick in a reconciliation in progress. */
+export function forgetBankTransaction(db: DatabaseClient, txSourceId: string) {
+  removeBankMatch(db, txSourceId);
   db.delete(bankReconciliationItems)
     .where(eq(bankReconciliationItems.bankTransactionSourceId, txSourceId))
     .run();

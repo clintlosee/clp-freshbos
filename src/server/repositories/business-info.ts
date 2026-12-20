@@ -1,7 +1,8 @@
+import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { businesses, businessSettings } from "../../db/schema";
 import { EMPTY_BUSINESS_PROFILE, todayISO } from "../../shared/business";
-import { fiscalStartMonthFromEnd, parseFiscalYearEndMonth } from "../../shared/fiscal-year";
+import { fiscalStartFromStored } from "../../shared/fiscal-year";
 
 /**
  * Minimal view of the active business used by reports and dashboards.
@@ -19,6 +20,8 @@ export type ReportBusinessInfo = {
   timezone: string;
   /** Month (1-12) the fiscal year starts in. Defaults to January. */
   fiscalYearStartMonth: number;
+  /** Day of that month the fiscal year starts on: 1, unless its end isn't a month end. */
+  fiscalYearStartDay: number;
   /** Default hourly rate from business settings (rawJson.defaultHourlyRate), or null when not configured. */
   defaultHourlyRate: number | null;
   /** Whether sales tax paid on expenses is recoverable (excluded from expense cost). Default true. */
@@ -52,7 +55,8 @@ export function loadReportBusinessInfo(db: DatabaseClient): ReportBusinessInfo {
     taxNumber: str(settings?.taxNumber),
     baseCurrency: currency,
     timezone,
-    fiscalYearStartMonth: fiscalStartMonthFromEnd(parseFiscalYearEndMonth(settings?.fiscalYearEnd)),
+    fiscalYearStartMonth: fiscalStartFromStored(settings?.fiscalYearEnd).month,
+    fiscalYearStartDay: fiscalStartFromStored(settings?.fiscalYearEnd).day,
     defaultHourlyRate: parseRate(raw.defaultHourlyRate ?? raw.default_hourly_rate),
     expenseTaxRecoverable:
       raw.expenseTaxRecoverable !== false && raw.expense_tax_recoverable !== false,
@@ -67,4 +71,21 @@ export function businessToday(info: Pick<ReportBusinessInfo, "timezone">): strin
 /** The business-wide default for whether sales tax paid on expenses is recoverable (default true). */
 export function loadBusinessTaxRecoverable(db: DatabaseClient): boolean {
   return loadReportBusinessInfo(db).expenseTaxRecoverable;
+}
+
+/**
+ * Settings → Time Tracking → Default hourly rate (#795): stored where it has always been read from
+ * (business settings, `defaultHourlyRate`, also set by a FreshBooks import). null clears it.
+ */
+export function writeDefaultHourlyRate(db: DatabaseClient, rate: number | null): void {
+  const settings = db.select().from(businessSettings).limit(1).all()[0];
+  if (!settings) return;
+  const raw = { ...((settings.rawJson ?? {}) as Record<string, unknown>) };
+  delete raw.default_hourly_rate;
+  if (rate !== null && rate > 0) raw.defaultHourlyRate = rate;
+  else delete raw.defaultHourlyRate;
+  db.update(businessSettings)
+    .set({ rawJson: raw })
+    .where(eq(businessSettings.id, settings.id))
+    .run();
 }

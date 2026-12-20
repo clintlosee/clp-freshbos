@@ -16,8 +16,10 @@ import type { ListColumn } from "../components/kit";
 import { Modal } from "../components/form-bits";
 import { PageHeader } from "../components/ui";
 import { useToast } from "../components/toast";
-import { apiGet, apiSend, clientNameMap, useResourceList } from "../lib/api";
-import type { ClientRow, GenericRow } from "../lib/api";
+import { apiGet, apiSend, useResourceList } from "../lib/api";
+import type { GenericRow } from "../lib/api";
+import { useClientNames } from "../lib/client-picker";
+import { ClientPicker } from "../components/client-picker";
 import { useToday } from "../lib/business";
 import { formatDate, money } from "../lib/format";
 import { CUSTOM_RATE_ID, periodFor } from "../../shared/mileage";
@@ -25,6 +27,8 @@ import type { MileageRatePeriod, MileageSettings, MileageUnit } from "../../shar
 import { currencyOptions, useBaseCurrency } from "./ops/shared";
 import { projectsForClient } from "./ops/projects";
 import { ExpensesSubTabs } from "./recurring-expenses";
+import { DecimalInput } from "../components/decimal-input";
+import { DatePicker } from "../components/date-input";
 
 export type MileageTrip = {
   source_id: string;
@@ -76,10 +80,10 @@ export function MileagePage() {
     queryFn: () => apiGet<{ data: MileageTrip[] }>("/api/expenses/mileage"),
   });
   const rates = useMileageRates();
-  const clients = useResourceList<ClientRow>("clients");
-  const clientMap = useMemo(() => clientNameMap(clients.data), [clients.data]);
   const [editing, setEditing] = useState<MileageTrip | "new" | null>(null);
   const rows = trips.data?.data ?? [];
+  // The names of the trips' clients only (#492).
+  const clientMap = useClientNames(useMemo(() => rows.map((t) => t.client_source_id), [rows]));
 
   async function remove(t: MileageTrip) {
     if (!window.confirm("Delete this trip and its expense?")) return;
@@ -170,7 +174,7 @@ export function MileagePage() {
   return (
     <>
       <PageHeader
-        title="Expenses"
+        title="Mileage"
         actions={
           <>
             <button
@@ -200,6 +204,8 @@ export function MileagePage() {
         columns={columns}
         rowKey={(t) => t.source_id}
         loading={trips.isLoading}
+        loadError={trips.data ? undefined : trips.error}
+        onRetry={() => void trips.refetch()}
         onRowClick={(t) => setEditing(t)}
         onEditRow={(t) => setEditing(t)}
         onDeleteRow={remove}
@@ -219,7 +225,6 @@ export function MileagePage() {
         <TripModal
           trip={editing === "new" ? null : editing}
           settings={rates.data.data}
-          clientMap={clientMap}
           onClose={() => setEditing(null)}
         />
       ) : null}
@@ -249,12 +254,10 @@ type TripForm = {
 function TripModal({
   trip,
   settings,
-  clientMap,
   onClose,
 }: {
   trip: MileageTrip | null;
   settings: MileageSettings;
-  clientMap: Map<string, string>;
   onClose: () => void;
 }) {
   const toast = useToast();
@@ -370,13 +373,7 @@ function TripModal({
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
           <div className="field">
             <label htmlFor="trip-date">Date</label>
-            <input
-              id="trip-date"
-              type="date"
-              className="input"
-              value={f.date}
-              onChange={(e) => set("date", e.target.value)}
-            />
+            <DatePicker id="trip-date" value={f.date} onChange={(v) => set("date", v)} />
           </div>
           <div className="field">
             <label htmlFor="trip-rate">Mileage rate</label>
@@ -396,25 +393,27 @@ function TripModal({
           </div>
           <div className="field">
             <label htmlFor="trip-distance">Distance ({unit === "km" ? "km" : "miles"})</label>
-            <input
+            <DecimalInput
               id="trip-distance"
               className="input"
-              inputMode="decimal"
+              maxIntegerDigits={7}
               value={f.distance}
-              onChange={(e) => set("distance", e.target.value)}
+              onValueChange={(_, text) => set("distance", text)}
             />
           </div>
           {f.rateId === CUSTOM_RATE_ID ? (
             <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 90px", gap: 8 }}>
               <div className="field">
                 <label htmlFor="trip-custom-rate">Rate per {f.customUnit}</label>
-                <input
+                <DecimalInput
+                  currency={f.customCurrency}
                   id="trip-custom-rate"
                   className="input"
-                  inputMode="decimal"
+                  maxDecimals={4}
+                  maxIntegerDigits={4}
                   value={f.customRate}
                   placeholder="0.65"
-                  onChange={(e) => set("customRate", e.target.value)}
+                  onValueChange={(_, text) => set("customRate", text)}
                 />
               </div>
               <div className="field">
@@ -514,23 +513,12 @@ function TripModal({
           </div>
           <div className="field">
             <label htmlFor="trip-client">Client</label>
-            <select
+            <ClientPicker
               id="trip-client"
-              className="select"
               value={f.clientSourceId}
-              onChange={(e) =>
-                setF((s) => ({ ...s, clientSourceId: e.target.value, projectSourceId: "" }))
-              }
-            >
-              <option value="">No client</option>
-              {[...clientMap]
-                .sort((a, b) => a[1].localeCompare(b[1]))
-                .map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-            </select>
+              options={[{ value: "", label: "No client" }]}
+              onChange={(id) => setF((s) => ({ ...s, clientSourceId: id, projectSourceId: "" }))}
+            />
           </div>
           <div className="field">
             <label htmlFor="trip-project">Project</label>

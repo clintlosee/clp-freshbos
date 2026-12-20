@@ -1,42 +1,92 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useEstimateWording } from "../../lib/estimate-wording";
 import { useCanRead } from "../../lib/can";
+import { useDebouncedValue } from "../../lib/use-debounced-value";
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { defaultCurrency, formatDate, money as formatMoney, unitPrice } from "../../lib/format";
-import { fetchBusinessProfile, useToday } from "../../lib/business";
+import { fetchBusinessProfile, useBusinessProfile, useToday } from "../../lib/business";
 import type { BusinessProfile } from "../../../shared/business";
 import { countryDisplayName } from "../../../shared/countries";
+import { addressLines } from "../../../shared/address";
+import { defaultInvoiceDueDate, normalizePaymentTermsDays } from "../../../shared/invoice-terms";
 import {
   DEFAULT_DOCUMENT_BRAND,
   documentFontStack,
   resolveDocumentStyle,
 } from "../../../shared/document-style";
 import type { DocumentBrand, DocumentFont } from "../../../shared/document-style";
+import { taxRegistrationNumbers } from "../../../shared/document-style";
 import { computeDocumentTotals } from "../../pages/documents/totals";
+import { compoundTaxLookup } from "../../../shared/document-math";
 import { currencyOptions } from "../../pages/documents/locale";
-import { apiGet } from "../../lib/api";
+import { appendLines } from "../../pages/documents/unbilled-lines";
+import { apiGet, useResourceList } from "../../lib/api";
 import {
   LateFeeEditor,
   ReminderRowsEditor,
   summarizeLateFee,
   summarizeReminders,
 } from "../late-payments";
-import { normalizeRemindersSettings } from "../../../shared/late-payments";
+import {
+  REMINDER_GRACE_DAYS,
+  isIsoDate,
+  lateFeeDate,
+  lateFeeOn,
+  normalizeRemindersSettings,
+} from "../../../shared/late-payments";
 import type { LateFee, LateReminder } from "../../../shared/late-payments";
 import {
   MAX_INSTALLMENTS,
   MIN_INSTALLMENTS,
-  addMonths,
+  convertedSchedule,
   evenSchedule,
   installmentAmountsMinor,
+  resizedInstallments,
   schedulePayload,
   validatePaymentSchedule,
 } from "../../../shared/payment-schedule";
 import type { PaymentSchedule } from "../../../shared/payment-schedule";
-import { documentTranslator } from "../../../shared/document-i18n";
+import {
+  discountLabel,
+  documentTranslator,
+  proposalSectionTitle,
+  usesQuotes,
+} from "../../../shared/document-i18n";
 import type { DocumentLocale, Translate } from "../../../shared/document-i18n";
+import {
+  statementLabelsFor,
+  statementRowDescription,
+  statementRowLabel,
+} from "../../../shared/client-statement";
+import type { ClientStatement } from "../../../shared/client-statement";
+import {
+  formatCurrencyMinor,
+  formatMinor,
+  moneyScale,
+  MAX_MONEY_MINOR,
+  MAX_MONEY_TEXT,
+  QTY_DECIMALS,
+  UNIT_COST_DECIMALS,
+} from "../../../shared/money";
+import { DecimalInput } from "../decimal-input";
+import { splitInvoicePayments } from "../../../shared/overpayment";
 import "../../pages/documents/documents.css";
 import { RichTextEditor, RichTextView } from "./RichText";
+import { DatePicker } from "../date-input";
+import { FreeTextCombobox } from "../inputs";
+import type { Option } from "../inputs";
+import { UnsavedChangesGuard } from "../unsaved-changes";
+import { CreateTaxModal, EditClientModal } from "./paper-editor-modals";
+import type { EditedClient, NewTax } from "./paper-editor-modals";
+
+/**
+ * The big Amount Due figure shrinks to fit its box (#269): styles.css sizes it from the box's width
+ * and the number of characters, up to its usual 36px.
+ */
+function amountFit(text: string): React.CSSProperties {
+  return { "--amount-chars": Math.max(8, text.length) } as React.CSSProperties;
+}
 
 export type PaperDocumentType = "invoice" | "estimate" | "proposal" | "credit_note" | "statement";
 
@@ -50,11 +100,15 @@ export interface PaperLineItem {
   taxPercent1?: number;
   taxName2?: string;
   taxPercent2?: number;
+  /** A saved line whose second tax was charged on the line plus the first (a compound tax). */
+  compoundedTax?: boolean;
   lineTotal?: number;
   /** Time entries this line bills (invoices from time). Kept on save; removing the line unbills them. */
   modernTimeEntries?: string[];
   /** The project a generated line bills, for the project's billed amount. */
   projectSourceId?: string;
+  /** The billable expense this line rebills. Kept on save; removing the line unbills the expense. */
+  expenseSourceId?: string;
   /** The late fee line added to an overdue invoice: not discounted, and left out of a percentage deposit. */
   lateFee?: boolean;
   /** The catalog item the line sells: sending the invoice takes it out of stock when the item tracks inventory. */
@@ -90,6 +144,8 @@ export interface PaperClientInfo {
   country?: string;
   phone?: string;
   vatNumber?: string;
+  /** The name of the client's tax ID ("VAT", "GST"); printed before the number. */
+  vatName?: string;
   /** The client's language: emails to them default to it. */
   language?: string;
   /** The client's currency: a new invoice or estimate for them starts in it (FreshBooks parity). */
@@ -97,6 +153,8 @@ export interface PaperClientInfo {
   /** The client's own late-payment reminders and late fee; null when they use Settings → Reminders. */
   lateReminders?: LateReminder[] | null;
   lateFee?: LateFee | null;
+  /** The client's own payment terms (days to pay); null when they use Settings → Invoices (#735). */
+  paymentTermsDays?: number | null;
 }
 
 export interface PaperCompanyInfo {
@@ -166,6 +224,8 @@ export interface PaperDocumentData {
   /** Invoice only: the payment schedule's installments and their progress (the sheet). */
   paymentSchedule?: PaperScheduleRow[];
   attachments?: Array<{ name: string; size?: string; url?: string }>;
+  /** Statements: the ledger computed by src/shared/client-statement.ts (shown instead of lines). */
+  statement?: ClientStatement;
 }
 
 /** One installment of an invoice's payment schedule, with its progress (amounts as decimal strings). */
@@ -219,6 +279,27 @@ export function useDocumentBrand(enabled = true): DocumentBrand {
 }
 
 /**
+ * Each tax's registration number by tax name, from the user's tax records, for the tax rows of a
+ * saved document (FreshBooks prints "GST (5% #123456789)"). Empty when Settings → Tax → Show Tax
+ * Number on Invoices is off.
+ */
+export function useDocumentTaxNumbers(): Record<string, string> {
+  const brand = useDocumentBrand();
+  const taxes = useResourceList("taxes");
+  return useMemo(
+    () =>
+      taxRegistrationNumbers(
+        (taxes.data ?? []).map((t) => ({
+          name: t.title,
+          number: (t as { number?: string | null }).number ?? t.sourceNumber,
+        })),
+        brand.showTaxNumber,
+      ),
+    [taxes.data, brand.showTaxNumber],
+  );
+}
+
+/**
  * The company shown as the sender: the explicit override when given (e.g. from a public portal
  * payload), otherwise the signed-in business profile. Never sample data.
  */
@@ -268,7 +349,14 @@ export function CompanyLogo({
 }
 
 /** Sender block (top right of the sheet). Only configured fields are shown. */
-function CompanySender({ company }: { company: PaperCompanyInfo }) {
+function CompanySender({
+  company,
+  editable = false,
+}: {
+  company: PaperCompanyInfo;
+  /** The editor: a link to edit the business details (Settings → Business, #519). */
+  editable?: boolean;
+}) {
   return (
     <div className="ui-paper-sender">
       {company.name ? <strong>{company.name}</strong> : null}
@@ -279,6 +367,11 @@ function CompanySender({ company }: { company: PaperCompanyInfo }) {
       {company.cityProvincePostal ? <div>{company.cityProvincePostal}</div> : null}
       {company.country ? <div>{company.country}</div> : null}
       {company.taxNumber ? <div>Tax # {company.taxNumber}</div> : null}
+      {editable ? (
+        <a className="ui-paper-edit-business" href="/settings/business">
+          Edit business details
+        </a>
+      ) : null}
     </div>
   );
 }
@@ -286,6 +379,30 @@ function CompanySender({ company }: { company: PaperCompanyInfo }) {
 /**
  * Status banner displayed above the paper sheet (e.g. "This invoice has been paid", "This invoice is overdue by 14 days")
  */
+/**
+ * Switching the deposit between a percent and a flat amount keeps the deposit: the amount it came to
+ * becomes the new flat amount, or the flat amount becomes a percent of the total (2 decimals). A value
+ * already typed in for the new type is kept.
+ */
+export function switchDepositMode(
+  current: {
+    mode: "percent" | "amount";
+    percent: number;
+    flat: number;
+    amount: number;
+    base: number;
+  },
+  mode: "percent" | "amount",
+): { mode: "percent" | "amount"; percent: number; flat: number } {
+  const { percent, flat } = current;
+  if (mode === current.mode) return { mode, percent, flat };
+  if (mode === "amount")
+    return { mode, percent, flat: flat > 0 ? flat : Math.max(0, current.amount) };
+  const fromFlat =
+    current.base > 0 ? Math.round((current.amount / current.base) * 10_000) / 100 : 0;
+  return { mode, percent: percent > 0 ? percent : Math.min(100, Math.max(0, fromFlat)), flat };
+}
+
 export function DocumentStatusBanner({
   status,
   message,
@@ -335,7 +452,9 @@ export function DocumentStatusBanner({
       }}
     >
       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+        {/* Decoration: the message says it all, so screen readers skip the glyph. */}
         <span
+          aria-hidden="true"
           style={{
             display: "inline-flex",
             width: 22,
@@ -364,6 +483,21 @@ export function DocumentStatusBanner({
 }
 
 const ENGLISH = documentTranslator("en");
+
+/**
+ * The words of a document shown in the app (no client locale): English, saying Quote for Estimate
+ * when the account language is English (UK) (#514).
+ */
+function useAppTranslator(enabled = true): Translate {
+  const q = useQuery({
+    queryKey: ["business-profile"],
+    queryFn: fetchBusinessProfile,
+    staleTime: 60_000,
+    enabled,
+  });
+  const quotes = usesQuotes(q.data?.locale);
+  return useMemo(() => (quotes ? documentTranslator("en", { quotes }) : ENGLISH), [quotes]);
+}
 
 function getDocLabels(
   type: PaperDocumentType = "invoice",
@@ -452,7 +586,11 @@ export function PaperDocumentSheet({
   const brand = useDocumentBrand(!data.styleOverride);
   const style = resolveDocumentStyle(data, brand);
   const accentColor = style.accentColor;
-  const t = useMemo(() => documentTranslator(documentLocale?.language), [documentLocale?.language]);
+  const appT = useAppTranslator(!documentLocale);
+  const t = useMemo(
+    () => (documentLocale ? documentTranslator(documentLocale.language, documentLocale) : appT),
+    [documentLocale, appT],
+  );
   const locale = documentLocale?.locale;
   const labels = getDocLabels(type, currency, t);
   const fmtDate = (v: string | null | undefined) => formatDate(v, locale);
@@ -464,8 +602,9 @@ export function PaperDocumentSheet({
       computeDocumentTotals(data.lines ?? [], {
         discountPercent: data.discountPercent,
         discountAmount: data.discountAmount,
+        currency,
       }),
-    [data.lines, data.discountPercent, data.discountAmount],
+    [data.lines, data.discountPercent, data.discountAmount, currency],
   );
 
   const computedLines = useMemo(() => {
@@ -487,6 +626,8 @@ export function PaperDocumentSheet({
   const total = data.total !== undefined ? Number(data.total) : computed.total;
 
   const amountPaid = Number(data.amountPaid ?? 0);
+  // Paid above the total is the client's credit: show the total as paid, and the rest as overpaid.
+  const paidSplit = splitInvoicePayments(amountPaid, total, currency);
 
   const amountDue = useMemo(() => {
     if (data.amountDue !== undefined) return Number(data.amountDue);
@@ -524,22 +665,21 @@ export function PaperDocumentSheet({
                   {client.organization || client.contactName || t("client")}
                 </div>
                 {client.organization && client.contactName ? <div>{client.contactName}</div> : null}
-                {client.street ? <div>{client.street}</div> : null}
-                {client.street2 ? <div>{client.street2}</div> : null}
-                {client.city || client.province || client.postalCode ? (
+                {addressLines(client, documentLocale?.locale).map((line, i) => (
+                  <div key={i}>{line}</div>
+                ))}
+                {client.vatNumber ? (
                   <div>
-                    {[client.city, client.province].filter(Boolean).join(", ")}{" "}
-                    {client.postalCode ?? ""}
+                    {client.vatName || "VAT"}: {client.vatNumber}
                   </div>
                 ) : null}
-                {client.country ? <div>{countryDisplayName(client.country)}</div> : null}
                 {client.phone ? <div>{client.phone}</div> : null}
                 {client.email ? (
                   <div style={{ color: "#64748b", fontSize: 12.5 }}>{client.email}</div>
                 ) : null}
               </div>
             ) : (
-              <div className="ui-paper-value" style={{ color: "#94a3b8" }}>
+              <div className="ui-paper-value" style={{ color: "var(--text-faint)" }}>
                 {t("noClient")}
               </div>
             )}
@@ -577,7 +717,12 @@ export function PaperDocumentSheet({
 
           <div className="ui-paper-amount-due-box">
             <div className="ui-paper-label">{labels.amountHeaderLabel}</div>
-            <div className="ui-paper-amount-due-value">{fmtMoney(amountDue, currency)}</div>
+            <div
+              className="ui-paper-amount-due-value"
+              style={amountFit(fmtMoney(amountDue, currency))}
+            >
+              {fmtMoney(amountDue, currency)}
+            </div>
           </div>
         </div>
 
@@ -600,7 +745,7 @@ export function PaperDocumentSheet({
                     marginBottom: 8,
                   }}
                 >
-                  {sec.title}
+                  {proposalSectionTitle(sec, t)}
                 </div>
                 <RichTextView
                   html={sec.content}
@@ -615,138 +760,152 @@ export function PaperDocumentSheet({
         {/* Accent divider */}
         <hr className="ui-paper-divider" />
 
-        {/* Line Items Table: Description | Rate | Qty | Line Total */}
-        <table className="ui-paper-lines-table">
-          <thead>
-            <tr>
-              <th style={{ width: "56%" }}>{t("description")}</th>
-              <th style={{ width: "16%" }}>{t("rate")}</th>
-              <th style={{ width: "12%" }}>{t("qty")}</th>
-              <th style={{ width: "16%" }}>{t("lineTotal")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {computedLines.length === 0 ? (
-              <tr>
-                <td colSpan={4} style={{ color: "#94a3b8", padding: "24px 0" }}>
-                  {t("noLineItems")}
-                </td>
-              </tr>
-            ) : (
-              computedLines.map((line, index) => {
-                const taxBadges: string[] = [];
-                if (line.taxName1) {
-                  taxBadges.push(
-                    line.taxPercent1 ? `${line.taxName1} (${line.taxPercent1}%)` : line.taxName1,
-                  );
-                }
-                if (line.taxName2) {
-                  taxBadges.push(
-                    line.taxPercent2 ? `${line.taxName2} (${line.taxPercent2}%)` : line.taxName2,
-                  );
-                }
-                return (
-                  <tr key={line.id ?? index}>
-                    <td>
-                      <div className="ui-paper-line-title">{line.name || t("item")}</div>
-                      {line.description ? (
-                        <div className="ui-paper-line-desc">{line.description}</div>
-                      ) : null}
-                      {taxBadges.length > 0 ? (
-                        <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 4 }}>
-                          {t("taxes")}: {taxBadges.join(", ")}
-                        </div>
-                      ) : null}
+        {type === "statement" && data.statement ? (
+          <StatementLedger statement={data.statement} t={t} fmtDate={fmtDate} fmtMoney={fmtMoney} />
+        ) : (
+          <>
+            {/* Line Items Table: Description | Rate | Qty | Line Total */}
+            <table className="ui-paper-lines-table">
+              <thead>
+                <tr>
+                  <th style={{ width: "56%" }}>{t("description")}</th>
+                  <th style={{ width: "16%" }}>{t("rate")}</th>
+                  <th style={{ width: "12%" }}>{t("qty")}</th>
+                  <th style={{ width: "16%" }}>{t("lineTotal")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {computedLines.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} style={{ color: "var(--text-faint)", padding: "24px 0" }}>
+                      {t("noLineItems")}
                     </td>
-                    <td>{unitPrice(line.rate, currency, locale)}</td>
-                    <td>{line.qty}</td>
-                    <td style={{ fontWeight: 500 }}>{fmtMoney(line.lineTotal, currency)}</td>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
+                ) : (
+                  computedLines.map((line, index) => {
+                    const taxBadges: string[] = [];
+                    if (line.taxName1) {
+                      taxBadges.push(
+                        line.taxPercent1
+                          ? `${line.taxName1} (${line.taxPercent1}%)`
+                          : line.taxName1,
+                      );
+                    }
+                    if (line.taxName2) {
+                      taxBadges.push(
+                        line.taxPercent2
+                          ? `${line.taxName2} (${line.taxPercent2}%)`
+                          : line.taxName2,
+                      );
+                    }
+                    return (
+                      <tr key={line.id ?? index}>
+                        <td>
+                          <div className="ui-paper-line-title">{line.name || t("item")}</div>
+                          {line.description ? (
+                            <div className="ui-paper-line-desc">{line.description}</div>
+                          ) : null}
+                          {taxBadges.length > 0 ? (
+                            <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 4 }}>
+                              {t("taxes")}: {taxBadges.join(", ")}
+                            </div>
+                          ) : null}
+                        </td>
+                        <td>{unitPrice(line.rate, currency, locale)}</td>
+                        <td>{line.qty}</td>
+                        <td style={{ fontWeight: 500 }}>{fmtMoney(line.lineTotal, currency)}</td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
 
-        {/* Right-aligned Totals Block */}
-        <div className="ui-paper-totals-wrap">
-          <div className="ui-paper-totals">
-            <div className="ui-paper-totals-row">
-              <span className="ui-paper-totals-label">{t("subtotal")}</span>
-              <span className="ui-paper-totals-val">{fmtMoney(subtotal, currency)}</span>
+            {/* Right-aligned Totals Block */}
+            <div className="ui-paper-totals-wrap">
+              <div className="ui-paper-totals">
+                <div className="ui-paper-totals-row">
+                  <span className="ui-paper-totals-label">{t("subtotal")}</span>
+                  <span className="ui-paper-totals-val">{fmtMoney(subtotal, currency)}</span>
+                </div>
+
+                {discountAmount > 0 ? (
+                  <div className="ui-paper-totals-row">
+                    <span className="ui-paper-totals-label">
+                      {discountLabel(t, data.discountPercent)}
+                    </span>
+                    <span className="ui-paper-totals-val" style={{ color: "#dc2626" }}>
+                      -{fmtMoney(discountAmount, currency)}
+                    </span>
+                  </div>
+                ) : null}
+
+                {taxes.map((tax, idx) => (
+                  <div key={idx} className="ui-paper-totals-row">
+                    <span className="ui-paper-totals-label">
+                      {tax.name}
+                      {tax.percent !== undefined
+                        ? ` (${tax.percent}%${tax.registrationNumber ? ` #${tax.registrationNumber}` : ""})`
+                        : ""}
+                    </span>
+                    <span className="ui-paper-totals-val">{fmtMoney(tax.amount, currency)}</span>
+                  </div>
+                ))}
+
+                <div className="ui-paper-totals-row is-total">
+                  <span
+                    className="ui-paper-totals-label"
+                    style={{ fontWeight: 600, color: "#1e293b" }}
+                  >
+                    {t("total")}
+                  </span>
+                  <span className="ui-paper-totals-val">{fmtMoney(total, currency)}</span>
+                </div>
+
+                {type === "invoice" || type === "statement" ? (
+                  <div className="ui-paper-totals-row">
+                    <span className="ui-paper-totals-label">{t("amountPaid")}</span>
+                    <span className="ui-paper-totals-val">
+                      {fmtMoney(type === "invoice" ? paidSplit.applied : amountPaid, currency)}
+                    </span>
+                  </div>
+                ) : null}
+
+                {type === "invoice" && paidSplit.overpaid > 0 ? (
+                  <div className="ui-paper-totals-row">
+                    <span className="ui-paper-totals-label">{t("overpaid")}</span>
+                    <span className="ui-paper-totals-val" style={{ color: "#b45309" }}>
+                      {fmtMoney(paidSplit.overpaid, currency)}
+                    </span>
+                  </div>
+                ) : null}
+
+                <div className="ui-paper-totals-row is-amount-due">
+                  <span className="ui-paper-totals-label">{labels.bottomTotalLabel}</span>
+                  <span className="ui-paper-totals-val">{fmtMoney(amountDue, currency)}</span>
+                </div>
+
+                {data.depositAmount && data.depositAmount > 0 ? (
+                  <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
+                    <span className="ui-paper-totals-label">
+                      {data.depositStatus === "paid"
+                        ? t("depositPaid")
+                        : data.depositStatus === "partial"
+                          ? t("depositPartiallyPaid")
+                          : type === "invoice"
+                            ? t("depositDue")
+                            : t("depositRequested")}
+                      {data.depositPercent ? ` (${data.depositPercent}%)` : ""}
+                    </span>
+                    <span className="ui-paper-totals-val" style={{ fontWeight: 600 }}>
+                      {fmtMoney(data.depositAmount, currency)}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
             </div>
-
-            {discountAmount > 0 ? (
-              <div className="ui-paper-totals-row">
-                <span className="ui-paper-totals-label">
-                  {t("discount")}
-                  {data.discountPercent ? ` (${data.discountPercent}%)` : ""}
-                </span>
-                <span className="ui-paper-totals-val" style={{ color: "#dc2626" }}>
-                  -{fmtMoney(discountAmount, currency)}
-                </span>
-              </div>
-            ) : null}
-
-            {taxes.map((tax, idx) => (
-              <div key={idx} className="ui-paper-totals-row">
-                <span className="ui-paper-totals-label">
-                  {tax.name}
-                  {tax.percent !== undefined
-                    ? ` (${tax.percent}%${tax.registrationNumber ? ` #${tax.registrationNumber}` : ""})`
-                    : ""}
-                </span>
-                <span className="ui-paper-totals-val">{fmtMoney(tax.amount, currency)}</span>
-              </div>
-            ))}
-
-            <div className="ui-paper-totals-row is-total">
-              <span className="ui-paper-totals-label" style={{ fontWeight: 600, color: "#1e293b" }}>
-                {t("total")}
-              </span>
-              <span className="ui-paper-totals-val">{fmtMoney(total, currency)}</span>
-            </div>
-
-            {type === "invoice" || type === "statement" ? (
-              <div className="ui-paper-totals-row">
-                <span className="ui-paper-totals-label">{t("amountPaid")}</span>
-                <span className="ui-paper-totals-val">{fmtMoney(amountPaid, currency)}</span>
-              </div>
-            ) : null}
-
-            {type === "invoice" && amountPaid - total >= 0.005 ? (
-              <div className="ui-paper-totals-row">
-                <span className="ui-paper-totals-label">{t("overpaid")}</span>
-                <span className="ui-paper-totals-val" style={{ color: "#b45309" }}>
-                  {fmtMoney(Math.round((amountPaid - total) * 100) / 100, currency)}
-                </span>
-              </div>
-            ) : null}
-
-            <div className="ui-paper-totals-row is-amount-due">
-              <span className="ui-paper-totals-label">{labels.bottomTotalLabel}</span>
-              <span className="ui-paper-totals-val">{fmtMoney(amountDue, currency)}</span>
-            </div>
-
-            {data.depositAmount && data.depositAmount > 0 ? (
-              <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
-                <span className="ui-paper-totals-label">
-                  {data.depositStatus === "paid"
-                    ? t("depositPaid")
-                    : data.depositStatus === "partial"
-                      ? t("depositPartiallyPaid")
-                      : type === "invoice"
-                        ? t("depositDue")
-                        : t("depositRequested")}
-                  {data.depositPercent ? ` (${data.depositPercent}%)` : ""}
-                </span>
-                <span className="ui-paper-totals-val" style={{ fontWeight: 600 }}>
-                  {fmtMoney(data.depositAmount, currency)}
-                </span>
-              </div>
-            ) : null}
-          </div>
-        </div>
+          </>
+        )}
 
         {type === "invoice" && data.paymentSchedule?.length ? (
           <div className="ui-paper-schedule">
@@ -898,6 +1057,8 @@ export interface CatalogItemOption {
   name: string;
   description?: string;
   rate: number;
+  /** The currency the item's rate is in, when it has one (a KWD item keeps 3 decimals, #688). */
+  currencyCode?: string;
   /** The item's id, for catalog items (not services). */
   itemSourceId?: string;
   /** In stock, when the item tracks inventory. */
@@ -911,27 +1072,118 @@ export interface TaxOption {
   name: string;
   percent: number;
   number?: string;
+  /** A compound tax: charged on top of the line's other (primary) tax. */
+  compound?: boolean;
+}
+
+/** What a save or send handler returns: `false` when it didn't save (refused, failed, cancelled). */
+export type SaveOutcome = void | boolean;
+
+/**
+ * Runs a save for the unsaved-changes prompt (#523): while it runs, the document on screen counts
+ * as saved, so the save's own navigation away isn't blocked. A save that throws or returns `false`
+ * (a handler that showed "Couldn't save" and stayed) puts the previous state back, so leaving still
+ * asks (follow-up on #540).
+ */
+export async function trackSave(
+  savedKey: { current: string | null },
+  currentKey: string,
+  fn: () => SaveOutcome | Promise<SaveOutcome>,
+): Promise<SaveOutcome> {
+  const before = savedKey.current;
+  savedKey.current = currentKey;
+  let outcome: SaveOutcome;
+  try {
+    outcome = await fn();
+  } catch (err) {
+    savedKey.current = before;
+    throw err;
+  }
+  if (outcome === false) savedKey.current = before;
+  return outcome;
 }
 
 export interface PaperDocumentEditorProps {
   type?: PaperDocumentType;
   initialData?: Partial<PaperDocumentData>;
   clients?: PaperClientInfo[];
+  /**
+   * Searches clients on the server as the picker is typed in (large books, #492). Without it, the
+   * picker filters `clients`.
+   */
+  onSearchClients?: (q: string) => Promise<PaperClientInfo[]>;
   catalogItems?: CatalogItemOption[];
   availableTaxes?: TaxOption[];
   saving?: boolean;
   /** True while clients, items or taxes are still loading: Save and Send stay disabled. */
   loading?: boolean;
   onCancel: () => void;
-  onSaveDraft: (data: PaperDocumentData) => void | Promise<void>;
-  onSend: (data: PaperDocumentData) => void | Promise<void>;
+  /** Return (or resolve) `false` when nothing was saved, so leaving still asks (see trackSave). */
+  onSaveDraft: (data: PaperDocumentData) => SaveOutcome | Promise<SaveOutcome>;
+  onSend: (data: PaperDocumentData) => SaveOutcome | Promise<SaveOutcome>;
   /** Creates the client on the server and returns it with its real id. Throw to report a failure. */
   onCreateInlineClient?: (client: PaperClientInfo) => Promise<PaperClientInfo>;
   /** "edit" changes the page title from "New …" to "Edit …". */
   mode?: "new" | "edit";
   /** The document's Attachments section (pages/documents/attachments.tsx), under Notes and Terms. */
   attachmentsSlot?: ReactNode;
+  /**
+   * Invoices: "Add Unbilled Time & Expenses" next to "Add a Line" (pages/documents/unbilled-import.tsx).
+   * Gets the chosen client, the currency and the lines; `addLines` puts the picked lines on the invoice.
+   */
+  renderUnbilledImport?: (ctx: {
+    clientId: string | undefined;
+    currencyCode: string;
+    lines: PaperLineItem[];
+    addLines: (lines: PaperLineItem[]) => void;
+  }) => ReactNode;
+  /** Replaces the page title ("New Invoice"). */
+  heading?: string;
+  /**
+   * A recurring template's invoice: no number, dates, deposit, payment schedule, partial payments,
+   * reminders or late fee (each generated invoice gets its own), and no Send button.
+   */
+  recurringTemplate?: boolean;
+  /** Shown at the top of the settings panel (the recurring template's schedule and delivery). */
+  settingsSlot?: ReactNode;
+  /** The Save button's label. */
+  saveLabel?: string;
+  /** Called with the client's source id when the client changes (and with the first one). */
+  onClientChange?: (clientSourceId: string | undefined) => void;
+  /** Called with the "Online Payments" setting when it changes (and with the first value). */
+  onOnlinePaymentsChange?: (enabled: boolean) => void;
+  /**
+   * Why the lines can't change (a converted estimate, #528). The lines, Add a Line, discount and
+   * deposit are read-only and say why; notes, terms and dates stay editable.
+   */
+  linesLockedReason?: string;
+  /**
+   * Edit Client (#519): saves the chosen client's details and returns them; the document shows the
+   * new name and address. Throw to report a failure. Without it there's no Edit Client.
+   */
+  onUpdateClient?: (client: EditedClient) => Promise<PaperClientInfo>;
+  /** Create Tax from a line's tax picker (#519): creates the tax and returns it. Throw to report a failure. */
+  onCreateTax?: (tax: NewTax) => Promise<TaxOption>;
+  /**
+   * Filled with `markSaved()`: a page that saves the document later than Save or Send (Edit
+   * Invoice's Send dialog, #599) calls it once the save succeeds, so its navigation away isn't
+   * blocked. Until then the changes count as unsaved.
+   */
+  saveControl?: { current: PaperEditorSaveControl | null };
 }
+
+export type PaperEditorSaveControl = { markSaved: () => void };
+
+/** `list` with the item at `from` moved to `to`. */
+export function moveItem<T>(list: T[], from: number, to: number): T[] {
+  const next = list.slice();
+  const [item] = next.splice(from, 1);
+  next.splice(to, 0, item);
+  return next;
+}
+
+/** The tax picker's "+ Create Tax" choice (not a tax). */
+const CREATE_TAX = "__create_tax__";
 
 const ACCENT_SWATCHES = [
   "#1e293b", // Charcoal
@@ -947,6 +1199,7 @@ export function PaperDocumentEditor({
   type = "invoice",
   initialData,
   clients = [],
+  onSearchClients,
   catalogItems = [],
   availableTaxes = [],
   saving = false,
@@ -957,27 +1210,148 @@ export function PaperDocumentEditor({
   onCreateInlineClient,
   mode = "new",
   attachmentsSlot,
+  renderUnbilledImport,
+  heading,
+  recurringTemplate = false,
+  settingsSlot,
+  saveLabel,
+  onClientChange,
+  onOnlinePaymentsChange,
+  linesLockedReason,
+  onUpdateClient,
+  onCreateTax,
+  saveControl,
 }: PaperDocumentEditorProps) {
   const todayIso = useToday();
-  const defaultDueIso = useMemo(() => {
-    const [y, m, d] = todayIso.split("-").map(Number);
-    const due = new Date(Date.UTC(y, m - 1, d + 30));
-    return due.toISOString().slice(0, 10);
-  }, [todayIso]);
+  // Save and Send run once at a time: clicks while one is running (even in the same tick, before
+  // `saving` re-renders the buttons disabled) are ignored, so they can't make duplicates.
+  const submitting = useRef(false);
+  // Unsaved-changes tracking (see markStart below): the saved document and the one on screen.
+  const savedKey = useRef<string | null>(null);
+  const currentKey = useRef("");
+  const [submittingNow, setSubmittingNow] = useState(false);
+  const submitOnce = async (fn: () => SaveOutcome | Promise<SaveOutcome>) => {
+    if (submitting.current) return;
+    submitting.current = true;
+    setSubmittingNow(true);
+    try {
+      await trackSave(savedKey, currentKey.current, fn);
+    } finally {
+      submitting.current = false;
+      setSubmittingNow(false);
+    }
+  };
+  // Payment terms (#735): the business's (Settings → Invoices), or the chosen client's own.
+  const businessTermsDays = useBusinessProfile().paymentTermsDays;
+  const defaultDueIso = useMemo(
+    () => defaultInvoiceDueDate(todayIso, normalizePaymentTermsDays(businessTermsDays) ?? 30),
+    [todayIso, businessTermsDays],
+  );
 
   const [docType, setDocType] = useState<PaperDocumentType>(initialData?.type ?? type);
   // Empty means "assign the next number on save" (the server numbers new documents).
   const [documentNumber, setDocumentNumber] = useState(initialData?.documentNumber ?? "");
+  // A new invoice or estimate shows the number it will get (#717; FreshBooks prefills it), read once
+  // from the server's own numbering (#513). Left as is, the field still saves empty, so the server
+  // assigns the next number even if another document took this one in the meantime.
+  const [suggestedNumber, setSuggestedNumber] = useState("");
+  const [numberEdited, setNumberEdited] = useState(false);
+  const numberKind =
+    mode === "new" && !recurringTemplate && !initialData?.documentNumber
+      ? docType === "invoice"
+        ? "invoices"
+        : docType === "estimate" || docType === "proposal"
+          ? "estimates"
+          : null
+      : null;
+  useEffect(() => {
+    if (!numberKind) return;
+    let live = true;
+    apiGet<{ data?: { number?: string } }>(`/api/${numberKind}/next-number`)
+      .then((r) => {
+        if (live) setSuggestedNumber(String(r.data?.number ?? ""));
+      })
+      .catch(() => {
+        // No suggestion: the field stays empty and the server still numbers it on save.
+      });
+    return () => {
+      live = false;
+    };
+  }, [numberKind]);
+  const shownNumber =
+    numberEdited || !numberKind ? documentNumber : documentNumber || suggestedNumber;
   const [issueDate, setIssueDate] = useState(initialData?.issueDate ?? todayIso);
   const [dueDate, setDueDate] = useState(initialData?.dueDate ?? defaultDueIso);
   const [poNumber, setPoNumber] = useState(initialData?.poNumber ?? "");
   const [currencyCode, setCurrencyCode] = useState(initialData?.currencyCode || defaultCurrency());
+  const catalogOptions: Option[] = useMemo(
+    () =>
+      catalogItems.map((ci) => ({
+        id: ci.id,
+        value: ci.name,
+        label: ci.name,
+        sublabel: ci.description
+          ? `${ci.description} — ${unitPrice(ci.rate, ci.currencyCode || currencyCode)}`
+          : unitPrice(ci.rate, ci.currencyCode || currencyCode),
+      })),
+    [catalogItems, currencyCode],
+  );
   const language = initialData?.language;
 
   const [selectedClient, setSelectedClient] = useState<PaperClientInfo | undefined>(
     initialData?.client,
   );
+  // A new document opened for a client (?clientId=) gets that client once the clients have
+  // loaded, which can be after the first render, and starts in the client's currency unless the
+  // person already picked a currency (#242).
+  const clientSeeded = useRef(mode !== "new");
+  const currencyPicked = useRef(false);
+  const seedClient = initialData?.client;
+  useEffect(() => {
+    if (clientSeeded.current || !seedClient) return;
+    clientSeeded.current = true;
+    setSelectedClient(seedClient);
+    if (seedClient.currencyCode && !currencyPicked.current)
+      setCurrencyCode(seedClient.currencyCode);
+  }, [seedClient]);
+  const selectedClientId = selectedClient?.id;
+  // A new invoice's due date follows the payment terms (the client's, else the business's) and its
+  // issue date, until the due date is changed by hand (#735, FreshBooks' "Payment Due").
+  const dueTouched = useRef(Boolean(initialData?.dueDate));
+  const termsDays =
+    selectedClient?.paymentTermsDays ?? normalizePaymentTermsDays(businessTermsDays) ?? 30;
+  useEffect(() => {
+    if (dueTouched.current) return;
+    setDueDate(defaultInvoiceDueDate(isIsoDate(issueDate) ? issueDate : todayIso, termsDays));
+  }, [issueDate, termsDays, todayIso]);
+  const chooseDueDate = (value: string) => {
+    dueTouched.current = true;
+    setDueDate(value);
+  };
+  // "Select a client" shown next to the client picker, tied to its button (WCAG 3.3.1).
+  const [clientError, setClientError] = useState<string | null>(null);
+  const addClientRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (selectedClientId) setClientError(null);
+  }, [selectedClientId]);
+  /** Every document needs a client: say so at the picker and move focus there instead of saving. */
+  const requireClient = (fn: () => SaveOutcome | Promise<SaveOutcome>) => () => {
+    if (!selectedClientId) {
+      setClientError(`Select or add a client before saving this ${labels.title.toLowerCase()}.`);
+      addClientRef.current?.focus();
+      return;
+    }
+    void submitOnce(fn);
+  };
+  useEffect(() => {
+    onClientChange?.(selectedClientId);
+    // Only when the client changes; the callback may be a new function each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedClientId]);
   const [clientPickerOpen, setClientPickerOpen] = useState(false);
+  // Edit Client and Create Tax dialogs (#519). Create Tax remembers the line and slot it was picked on.
+  const [editingClient, setEditingClient] = useState(false);
+  const [creatingTaxFor, setCreatingTaxFor] = useState<{ idx: number; slot: 1 | 2 } | null>(null);
   const [clientSearch, setClientSearch] = useState("");
   const [creatingNewClient, setCreatingNewClient] = useState(false);
   const [newClientOrg, setNewClientOrg] = useState("");
@@ -1047,6 +1421,8 @@ export function PaperDocumentEditor({
     initialData?.depositPercent ? 0 : (initialData?.depositAmount ?? 0),
   );
   const [depositEditorOpen, setDepositEditorOpen] = useState(false);
+  // Said when a flat discount or deposit typed above the invoice's amount was lowered to it.
+  const [capNote, setCapNote] = useState<string | null>(null);
   const [allowPartialPayments, setAllowPartialPayments] = useState<boolean | null>(
     initialData?.allowPartialPayments ?? null,
   );
@@ -1057,6 +1433,11 @@ export function PaperDocumentEditor({
   const [onlinePaymentsEnabled, setOnlinePaymentsEnabled] = useState<boolean>(
     initialData?.onlinePaymentsEnabled ?? true,
   );
+  useEffect(() => {
+    onOnlinePaymentsChange?.(onlinePaymentsEnabled);
+    // Only when the setting changes; the callback may be a new function each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlinePaymentsEnabled]);
 
   const [notes, setNotes] = useState(initialData?.notes ?? "");
   const [terms, setTerms] = useState(initialData?.terms ?? "");
@@ -1121,10 +1502,20 @@ export function PaperDocumentEditor({
     setDocType(initialData?.type ?? type);
   }, [initialData?.type, type]);
 
-  const labels = getDocLabels(docType, currencyCode);
+  const appT = useAppTranslator();
+  const w = useEstimateWording();
+  const labels = getDocLabels(docType, currencyCode, appT);
   const company = useDocumentCompany(initialData?.company);
 
+  const remoteSearch = useDebouncedValue(clientSearch.trim(), 200);
+  const remoteClients = useQuery({
+    queryKey: ["resources", "clients", "paper-search", remoteSearch],
+    enabled: Boolean(onSearchClients) && clientPickerOpen,
+    queryFn: () => onSearchClients!(remoteSearch),
+    placeholderData: (previous) => previous,
+  });
   const filteredClients = useMemo(() => {
+    if (onSearchClients) return remoteClients.data ?? [];
     const q = clientSearch.trim().toLowerCase();
     if (!q) return clients.slice(0, 15);
     return clients
@@ -1133,13 +1524,14 @@ export function PaperDocumentEditor({
         return hay.includes(q);
       })
       .slice(0, 15);
-  }, [clients, clientSearch]);
+  }, [clients, clientSearch, onSearchClients, remoteClients.data]);
 
   const taxNumbers = useMemo(() => {
     const out: Record<string, string | undefined> = {};
     for (const t of availableTaxes) if (t.number) out[t.name] = t.number;
     return out;
   }, [availableTaxes]);
+  const isCompound = useMemo(() => compoundTaxLookup(availableTaxes), [availableTaxes]);
 
   // Discount is applied before tax; amounts are computed in minor units (see pages/documents/totals.ts).
   const totals = useMemo(
@@ -1147,9 +1539,11 @@ export function PaperDocumentEditor({
       computeDocumentTotals(lines, {
         discountPercent,
         discountAmount: discountFlatInput,
+        currency: currencyCode,
         taxNumbers,
+        isCompound,
       }),
-    [lines, discountPercent, discountFlatInput, taxNumbers],
+    [lines, discountPercent, discountFlatInput, currencyCode, taxNumbers, isCompound],
   );
   const subtotal = totals.subtotal;
   const discountAmount = totals.discountAmount;
@@ -1158,20 +1552,44 @@ export function PaperDocumentEditor({
 
   const total = totals.total;
   const amountPaid = Number(initialData?.amountPaid ?? 0);
-  const amountDue = Math.max(0, Math.round((total - amountPaid) * 100) / 100);
+  // Amounts round to the currency's scale: thousandths for KWD (#460), else cents.
+  const scaleFactor = 10 ** moneyScale(currencyCode);
+  const amountDue = Math.max(0, Math.round((total - amountPaid) * scaleFactor) / scaleFactor);
   const depositAmount =
     depositMode === "percent"
       ? depositPercent > 0
         ? // Of the total without late fees: a late fee never raises the deposit.
-          Math.round(totals.depositBase * depositPercent) / 100
+          Math.round((totals.depositBase * depositPercent * scaleFactor) / 100) / scaleFactor
         : 0
-      : Math.min(Math.max(0, Math.round(depositFlat * 100) / 100), total);
+      : Math.min(Math.max(0, Math.round(depositFlat * scaleFactor) / scaleFactor), total);
   const hasDeposit = depositMode === "percent" ? depositPercent > 0 : depositFlat > 0;
   // The schedule covers the total without late fees, like a percentage deposit.
-  const scheduleBaseMinor = Math.round(totals.depositBase * 100);
+  const scheduleBaseMinor = Math.round(totals.depositBase * scaleFactor);
   const scheduleError =
-    docType === "invoice" && schedule ? validatePaymentSchedule(schedule, scheduleBaseMinor) : null;
-  const scheduleAmounts = schedule ? installmentAmountsMinor(schedule, scheduleBaseMinor) : [];
+    docType === "invoice" && schedule
+      ? validatePaymentSchedule(schedule, scheduleBaseMinor, currencyCode)
+      : null;
+  const scheduleAmounts = schedule
+    ? installmentAmountsMinor(schedule, scheduleBaseMinor, currencyCode)
+    : [];
+  // What the server refuses (#269), said here before saving: an invoice due before it's issued, and
+  // a total below zero (it would be stored as 0.00) or above 999,999,999.99.
+  const dueProblem =
+    docType === "invoice" && !recurringTemplate && issueDate && dueDate && dueDate < issueDate
+      ? "The due date can't be before the date of issue"
+      : null;
+  const signedTotal =
+    Math.round((subtotal - discountAmount + taxTotal) * scaleFactor) / scaleFactor;
+  // The amount box and the bottom total show what the Total row shows, even below zero (#704).
+  const shownDue = signedTotal < 0 ? signedTotal : amountDue;
+  const totalProblem =
+    signedTotal < 0
+      ? `The total can't be less than zero (the lines come to ${formatMoney(signedTotal, currencyCode)}). To give a client money back, add a credit instead.`
+      : Math.max(Math.abs(subtotal), Math.abs(signedTotal)) * 100 > MAX_MONEY_MINOR ||
+          totals.lineTotals.some((t) => Math.abs(t) * 100 > MAX_MONEY_MINOR)
+        ? `This total is too large: amounts can be at most ${MAX_MONEY_TEXT}`
+        : null;
+  const saveProblem = scheduleError ?? dueProblem ?? totalProblem;
   const lastInstallmentDate = schedule?.installments.at(-1)?.dueDate ?? "";
   function updateInstallment(index: number, patch: Partial<{ dueDate: string; value: string }>) {
     setSchedule((prev) =>
@@ -1190,20 +1608,16 @@ export function PaperDocumentEditor({
       if (!prev) return prev;
       const even = evenSchedule(count, prev.installments[0]?.dueDate || dueDate || todayIso);
       // Keep the dates already chosen; a new installment comes a month after the one before it.
-      const installments = even.installments.map((inst, i) => ({
-        dueDate:
-          prev.installments[i]?.dueDate ??
-          (i > 0 ? addMonths(prev.installments[i - 1]?.dueDate ?? inst.dueDate, 1) : inst.dueDate),
-        value: inst.value,
-      }));
+      const installments = resizedInstallments(prev.installments, even.installments);
       if (prev.mode === "amount" && installments.length) {
         const each = Math.floor(scheduleBaseMinor / installments.length);
         installments.forEach((inst, i) => {
-          inst.value = (
-            (i === installments.length - 1
+          inst.value = formatMinor(
+            i === installments.length - 1
               ? scheduleBaseMinor - each * (installments.length - 1)
-              : each) / 100
-          ).toFixed(2);
+              : each,
+            moneyScale(currencyCode),
+          );
         });
       }
       return { mode: prev.mode, installments };
@@ -1212,20 +1626,7 @@ export function PaperDocumentEditor({
   function setScheduleMode(mode: "percent" | "amount") {
     setSchedule((prev) => {
       if (!prev || prev.mode === mode) return prev;
-      // Convert what is there, so the split stays the same.
-      const amounts = installmentAmountsMinor(prev, scheduleBaseMinor);
-      return {
-        mode,
-        installments: prev.installments.map((inst, i) => ({
-          dueDate: inst.dueDate,
-          value:
-            mode === "amount"
-              ? ((amounts[i] ?? 0) / 100).toFixed(2)
-              : scheduleBaseMinor > 0
-                ? String(Math.round(((amounts[i] ?? 0) / scheduleBaseMinor) * 10_000) / 100)
-                : inst.value,
-        })),
-      };
+      return convertedSchedule(prev, mode, scheduleBaseMinor, currencyCode);
     });
   }
 
@@ -1281,6 +1682,25 @@ export function PaperDocumentEditor({
     setLines((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
   }
 
+  function applyCatalogChoice(idx: number, line: PaperLineItem, val: string, optId?: string) {
+    const matched =
+      (optId ? catalogItems.find((c) => c.id === optId) : undefined) ??
+      catalogItems.find((c) => c.name.toLowerCase() === val.toLowerCase());
+    updateLine(
+      idx,
+      matched
+        ? {
+            name: matched.name,
+            description: matched.description ?? line.description,
+            rate: matched.rate,
+            taxName1: matched.taxName1,
+            taxPercent1: matched.taxPercent1,
+            itemSourceId: matched.itemSourceId,
+          }
+        : { name: val, itemSourceId: undefined },
+    );
+  }
+
   function addLine() {
     setLines((prev) => [
       ...prev,
@@ -1296,6 +1716,23 @@ export function PaperDocumentEditor({
 
   function removeLine(idx: number) {
     setLines((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+  }
+
+  // Reordering lines (#518): drag a line's handle, or focus it and press the Up or Down arrow.
+  // The saved order is the order on screen. Each move is announced for screen readers.
+  const [lineMoveNote, setLineMoveNote] = useState("");
+  const [dragLine, setDragLine] = useState<number | null>(null);
+  const [dropLine, setDropLine] = useState<number | null>(null);
+  const lineHandles = useRef<Array<HTMLButtonElement | null>>([]);
+  function moveLine(from: number, to: number, focus = false) {
+    if (from === to || to < 0 || to >= lines.length) return;
+    const moved = lines[from];
+    setLines(moveItem(lines, from, to));
+    setLineMoveNote(
+      `Moved ${moved.name.trim() || "the line"} to line ${to + 1} of ${lines.length}.`,
+    );
+    // Keep focus on the moved line's handle so the arrows keep moving it.
+    if (focus) requestAnimationFrame(() => lineHandles.current[to]?.focus());
   }
 
   async function handleSaveInlineClient() {
@@ -1321,6 +1758,7 @@ export function PaperDocumentEditor({
     try {
       const created = await onCreateInlineClient(draft);
       if (!created?.id) throw new Error("The client was not saved.");
+      clientSeeded.current = true;
       setSelectedClient(created);
       setCreatingNewClient(false);
       setClientPickerOpen(false);
@@ -1333,12 +1771,65 @@ export function PaperDocumentEditor({
 
   const fontStack = documentFontStack(fontFamily);
 
+  // Unsaved changes (#523): the document as it was when the person first touched the editor (after
+  // the client, currency and settings have loaded in), compared with the document now.
+  const docKey = JSON.stringify(buildPayload());
+  useEffect(() => {
+    currentKey.current = docKey;
+  }, [docKey]);
+  const markStart = () => {
+    if (savedKey.current === null) savedKey.current = currentKey.current;
+  };
+  const isDirty = () => savedKey.current !== null && savedKey.current !== currentKey.current;
+  useEffect(() => {
+    if (!saveControl) return;
+    saveControl.current = {
+      markSaved: () => {
+        savedKey.current = currentKey.current;
+      },
+    };
+    return () => {
+      saveControl.current = null;
+    };
+  }, [saveControl]);
+
   return (
-    <div className="ui-paper-editor">
+    <div className="ui-paper-editor" onPointerDownCapture={markStart} onKeyDownCapture={markStart}>
+      <UnsavedChangesGuard
+        isDirty={isDirty}
+        message={`Leave this page? Your changes to this ${recurringTemplate ? "recurring template" : labels.title.toLowerCase()} haven't been saved.`}
+      />
+      {editingClient && selectedClient && onUpdateClient ? (
+        <EditClientModal
+          client={selectedClient}
+          onClose={() => setEditingClient(false)}
+          onSave={async (edited) => {
+            const saved = await onUpdateClient(edited);
+            setSelectedClient(saved);
+            setEditingClient(false);
+          }}
+        />
+      ) : null}
+      {creatingTaxFor && onCreateTax ? (
+        <CreateTaxModal
+          onClose={() => setCreatingTaxFor(null)}
+          onSave={async (tax) => {
+            const created = await onCreateTax(tax);
+            const { idx, slot } = creatingTaxFor;
+            updateLine(
+              idx,
+              slot === 1
+                ? { taxName1: created.name, taxPercent1: created.percent }
+                : { taxName2: created.name, taxPercent2: created.percent },
+            );
+            setCreatingTaxFor(null);
+          }}
+        />
+      ) : null}
       {/* Top action header */}
       <div className="page-header" style={{ marginBottom: 20 }}>
         <h1 className="page-title" style={{ fontSize: 26 }}>
-          {mode === "edit" ? "Edit" : "New"} {labels.title}
+          {heading ?? `${mode === "edit" ? "Edit" : "New"} ${labels.title}`}
         </h1>
         <div className="page-actions">
           <button type="button" className="btn btn-secondary" onClick={onCancel}>
@@ -1347,21 +1838,23 @@ export function PaperDocumentEditor({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={saving || loading || Boolean(scheduleError)}
-            title={loading ? "Loading clients, items and taxes…" : (scheduleError ?? undefined)}
-            onClick={() => onSaveDraft(buildPayload())}
+            disabled={saving || submittingNow || loading || Boolean(saveProblem)}
+            title={loading ? "Loading clients, items and taxes…" : (saveProblem ?? undefined)}
+            onClick={requireClient(() => onSaveDraft(buildPayload()))}
           >
-            {saving ? "Saving..." : "Save"}
+            {saving || submittingNow ? "Saving…" : (saveLabel ?? "Save")}
           </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={saving || loading || Boolean(scheduleError)}
-            title={loading ? "Loading clients, items and taxes…" : (scheduleError ?? undefined)}
-            onClick={() => onSend(buildPayload())}
-          >
-            Send To...
-          </button>
+          {recurringTemplate ? null : (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={saving || submittingNow || loading || Boolean(saveProblem)}
+              title={loading ? "Loading clients, items and taxes…" : (saveProblem ?? undefined)}
+              onClick={requireClient(() => onSend(buildPayload()))}
+            >
+              Send To...
+            </button>
+          )}
         </div>
       </div>
 
@@ -1380,7 +1873,7 @@ export function PaperDocumentEditor({
           {/* Top Row: Logo & Company Address */}
           <div className="ui-paper-top">
             <CompanyLogo logoUrl={company.logoUrl} name={company.name} />
-            <CompanySender company={company} />
+            <CompanySender company={company} editable />
           </div>
 
           {/* Metadata Row: Client Picker | Dates | Document Number & PO | Amount Due */}
@@ -1394,7 +1887,7 @@ export function PaperDocumentEditor({
           >
             {/* Billed To / Prepared For Interactive Box */}
             <div style={{ position: "relative", minWidth: 0 }}>
-              <div className="ui-paper-label">{labels.billedTo}</div>
+              <div className="ui-paper-label req">{labels.billedTo}</div>
               {selectedClient ? (
                 <div
                   style={{
@@ -1402,11 +1895,9 @@ export function PaperDocumentEditor({
                     borderRadius: 6,
                     border: "1px dashed #cbd5e1",
                     background: "#f8fafc",
-                    cursor: "pointer",
                     minWidth: 0,
                     boxSizing: "border-box",
                   }}
-                  onClick={() => setClientPickerOpen((v) => !v)}
                 >
                   <div style={{ fontWeight: 700, fontSize: 13.5, color: "var(--accent)" }}>
                     {selectedClient.organization || selectedClient.contactName}
@@ -1435,15 +1926,39 @@ export function PaperDocumentEditor({
                         .join(", ")}
                     </div>
                   ) : null}
-                  <div
-                    style={{ fontSize: 11, color: "var(--accent)", marginTop: 4, fontWeight: 600 }}
-                  >
-                    Change Client
+                  {/* FreshBooks: Change Client, Edit Client and Remove Client on the chosen client. */}
+                  <div className="ui-paper-client-actions">
+                    <button
+                      type="button"
+                      aria-expanded={clientPickerOpen}
+                      onClick={() => setClientPickerOpen((v) => !v)}
+                    >
+                      Change Client
+                    </button>
+                    {onUpdateClient && selectedClient.id ? (
+                      <button type="button" onClick={() => setEditingClient(true)}>
+                        Edit Client
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clientSeeded.current = true;
+                        setSelectedClient(undefined);
+                        setClientPickerOpen(false);
+                        requestAnimationFrame(() => addClientRef.current?.focus());
+                      }}
+                    >
+                      Remove Client
+                    </button>
                   </div>
                 </div>
               ) : (
                 <button
                   type="button"
+                  ref={addClientRef}
+                  aria-invalid={clientError ? true : undefined}
+                  aria-describedby={clientError ? "paper-client-error" : undefined}
                   onClick={() => setClientPickerOpen(true)}
                   style={{
                     width: "100%",
@@ -1464,9 +1979,18 @@ export function PaperDocumentEditor({
                     boxSizing: "border-box",
                   }}
                 >
-                  + Add a Client
+                  <span aria-hidden="true">+</span> Add a Client
                 </button>
               )}
+              {clientError && !selectedClient ? (
+                <div
+                  id="paper-client-error"
+                  role="alert"
+                  style={{ color: "#b91c1c", fontSize: 12, marginTop: 4 }}
+                >
+                  {clientError}
+                </div>
+              ) : null}
 
               {/* Client Picker Popover */}
               {clientPickerOpen ? (
@@ -1510,6 +2034,7 @@ export function PaperDocumentEditor({
                             key={c.id ?? i}
                             type="button"
                             onClick={() => {
+                              clientSeeded.current = true;
                               setSelectedClient(c);
                               if (c.currencyCode) setCurrencyCode(c.currencyCode);
                               setClientPickerOpen(false);
@@ -1632,53 +2157,57 @@ export function PaperDocumentEditor({
               ) : null}
             </div>
 
-            {/* Dates */}
-            <div style={{ minWidth: 0 }}>
+            {/* Dates (a template's invoices are dated when they're issued) */}
+            <div style={{ minWidth: 0, display: recurringTemplate ? "none" : undefined }}>
               <div>
                 <div className="ui-paper-label">{labels.dateLabel}</div>
-                <input
-                  type="date"
-                  className="input"
+                <DatePicker
                   style={{
                     height: 32,
-                    padding: "4px 8px",
+                    paddingLeft: 8,
                     fontSize: 13,
-                    minWidth: 0,
-                    width: "100%",
-                    maxWidth: "100%",
                     boxSizing: "border-box",
                   }}
+                  aria-label={labels.dateLabel}
                   value={issueDate}
-                  onChange={(e) => setIssueDate(e.target.value)}
+                  onChange={(v) => setIssueDate(v)}
                 />
               </div>
               <div style={{ marginTop: 14 }}>
                 <div className="ui-paper-label">{labels.dueLabel}</div>
-                <input
-                  type="date"
-                  className="input"
+                <DatePicker
                   style={{
                     height: 32,
-                    padding: "4px 8px",
+                    paddingLeft: 8,
                     fontSize: 13,
-                    minWidth: 0,
-                    width: "100%",
-                    maxWidth: "100%",
                     boxSizing: "border-box",
                   }}
+                  aria-label={labels.dueLabel}
                   value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
+                  aria-invalid={dueProblem ? true : undefined}
+                  aria-describedby={dueProblem ? "paper-due-date-error" : undefined}
+                  onChange={(v) => chooseDueDate(v)}
                 />
+                {dueProblem ? (
+                  <div
+                    id="paper-due-date-error"
+                    role="alert"
+                    style={{ color: "#b91c1c", fontSize: 12, marginTop: 4 }}
+                  >
+                    {dueProblem}
+                  </div>
+                ) : null}
               </div>
             </div>
 
-            {/* Document Number & PO Number */}
+            {/* Document Number & PO Number (a template's invoices are numbered when issued) */}
             <div style={{ minWidth: 0 }}>
-              <div>
+              <div style={{ display: recurringTemplate ? "none" : undefined }}>
                 <div className="ui-paper-label">{labels.numberLabel}</div>
                 <input
                   type="text"
                   className="input"
+                  placeholder="Assigned automatically"
                   style={{
                     height: 32,
                     padding: "4px 8px",
@@ -1688,11 +2217,15 @@ export function PaperDocumentEditor({
                     maxWidth: "100%",
                     boxSizing: "border-box",
                   }}
-                  value={documentNumber}
-                  onChange={(e) => setDocumentNumber(e.target.value)}
+                  aria-label={labels.numberLabel}
+                  value={shownNumber}
+                  onChange={(e) => {
+                    setNumberEdited(true);
+                    setDocumentNumber(e.target.value);
+                  }}
                 />
               </div>
-              <div style={{ marginTop: 14 }}>
+              <div style={{ marginTop: recurringTemplate ? 0 : 14 }}>
                 <div className="ui-paper-label">PO Number</div>
                 <input
                   type="text"
@@ -1716,8 +2249,14 @@ export function PaperDocumentEditor({
             {/* Big Amount Due */}
             <div className="ui-paper-amount-due-box" style={{ minWidth: 0, textAlign: "right" }}>
               <div className="ui-paper-label">{labels.amountHeaderLabel}</div>
-              <div className="ui-paper-amount-due-value">
-                {formatMoney(amountDue, currencyCode)}
+              <div
+                className="ui-paper-amount-due-value"
+                style={{
+                  ...amountFit(formatMoney(shownDue, currencyCode)),
+                  ...(shownDue < 0 ? { color: "#b91c1c" } : {}),
+                }}
+              >
+                {formatMoney(shownDue, currencyCode)}
               </div>
             </div>
           </div>
@@ -1807,507 +2346,512 @@ export function PaperDocumentEditor({
 
           <hr className="ui-paper-divider" />
 
-          {/* Editable Line Items Grid */}
-          <datalist id="ui-catalog-items-list">
-            {catalogItems.map((ci) => (
-              <option key={ci.id} value={ci.name}>
-                {ci.description
-                  ? `${ci.description} — ${formatMoney(ci.rate, currencyCode)}`
-                  : formatMoney(ci.rate, currencyCode)}
-              </option>
-            ))}
-          </datalist>
-
-          <div style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}>
+          {/* Editable Line Items Grid: read-only, with the reason, when the lines are locked (#528). */}
+          {linesLockedReason ? (
             <div
-              className="ui-paper-line-grid ui-paper-line-head"
-              style={{
-                padding: "6px 0 10px",
-                borderBottom: "1px solid var(--border)",
-                fontSize: 12.5,
-                fontWeight: 500,
-                color: accentColor,
-                minWidth: 0,
-                width: "100%",
-                maxWidth: "100%",
-                boxSizing: "border-box",
-              }}
+              id="ui-paper-lines-locked"
+              className="notice warn"
+              role="note"
+              style={{ marginBottom: 12 }}
             >
-              <div
-                style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}
-              >
-                Description
-              </div>
-              <div
-                style={{
-                  minWidth: 0,
-                  width: "100%",
-                  maxWidth: "100%",
-                  boxSizing: "border-box",
-                  textAlign: "right",
-                }}
-              >
-                Rate
-              </div>
-              <div
-                style={{
-                  minWidth: 0,
-                  width: "100%",
-                  maxWidth: "100%",
-                  boxSizing: "border-box",
-                  textAlign: "right",
-                }}
-              >
-                Qty
-              </div>
-              <div
-                style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}
-              >
-                Tax
-              </div>
-              <div
-                style={{
-                  minWidth: 0,
-                  width: "100%",
-                  maxWidth: "100%",
-                  boxSizing: "border-box",
-                  textAlign: "right",
-                }}
-              >
-                Line Total
-              </div>
-              <div
-                style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}
-              />
+              {linesLockedReason}
             </div>
+          ) : null}
+          <fieldset
+            className="ui-paper-lines-fieldset"
+            disabled={Boolean(linesLockedReason)}
+            title={linesLockedReason}
+            aria-describedby={linesLockedReason ? "ui-paper-lines-locked" : undefined}
+            style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
+          >
+            <legend className="sr-only">Lines and totals</legend>
+            <div role="status" className="sr-only">
+              {lineMoveNote}
+            </div>
+            <span id="ui-paper-line-handle-hint" hidden>
+              Press the Up or Down arrow to move the line.
+            </span>
 
-            {lines.map((line, idx) => {
-              const lineTotal = totals.lineTotals[idx] ?? 0;
-              return (
+            <div style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}>
+              <div
+                className="ui-paper-line-grid ui-paper-line-head"
+                style={{
+                  padding: "6px 0 10px",
+                  borderBottom: "1px solid var(--border)",
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  color: accentColor,
+                  minWidth: 0,
+                  width: "100%",
+                  maxWidth: "100%",
+                  boxSizing: "border-box",
+                }}
+              >
                 <div
-                  key={line.id ?? idx}
-                  className="ui-paper-line-grid"
+                  style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}
+                >
+                  Description
+                </div>
+                <div
                   style={{
-                    padding: "12px 0",
-                    borderBottom: "1px solid var(--border)",
                     minWidth: 0,
                     width: "100%",
                     maxWidth: "100%",
                     boxSizing: "border-box",
+                    textAlign: "right",
+                    paddingRight: 8,
                   }}
                 >
-                  <div
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      maxWidth: "100%",
-                      boxSizing: "border-box",
-                    }}
-                  >
-                    <input
-                      type="text"
-                      list="ui-catalog-items-list"
-                      className="input"
-                      placeholder="Item name (e.g. Consulting services)"
-                      style={{
-                        fontWeight: 600,
-                        marginBottom: 6,
-                        minWidth: 0,
-                        width: "100%",
-                        maxWidth: "100%",
-                        boxSizing: "border-box",
-                      }}
-                      value={line.name}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        const matched = catalogItems.find(
-                          (c) => c.name.toLowerCase() === val.toLowerCase(),
-                        );
-                        if (matched) {
-                          updateLine(idx, {
-                            name: matched.name,
-                            description: matched.description ?? line.description,
-                            rate: matched.rate,
-                            taxName1: matched.taxName1,
-                            taxPercent1: matched.taxPercent1,
-                            itemSourceId: matched.itemSourceId,
-                          });
-                        } else {
-                          updateLine(idx, { name: val, itemSourceId: undefined });
-                        }
-                      }}
-                    />
-                    <input
-                      type="text"
-                      className="input"
-                      placeholder="Optional line item description..."
-                      style={{
-                        fontSize: 12.5,
-                        color: "#475569",
-                        height: 30,
-                        minWidth: 0,
-                        width: "100%",
-                        maxWidth: "100%",
-                        boxSizing: "border-box",
-                      }}
-                      value={line.description ?? ""}
-                      onChange={(e) => updateLine(idx, { description: e.target.value })}
-                    />
-                  </div>
-                  <div
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      maxWidth: "100%",
-                      boxSizing: "border-box",
-                    }}
-                  >
-                    <input
-                      type="number"
-                      step="any"
-                      aria-label="Rate"
-                      className="input"
-                      style={{
-                        textAlign: "right",
-                        padding: "0 8px",
-                        minWidth: 0,
-                        width: "100%",
-                        maxWidth: "100%",
-                        boxSizing: "border-box",
-                      }}
-                      value={line.rate}
-                      onChange={(e) => updateLine(idx, { rate: Number(e.target.value) })}
-                    />
-                  </div>
-                  <div
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      maxWidth: "100%",
-                      boxSizing: "border-box",
-                    }}
-                  >
-                    <input
-                      type="number"
-                      step="any"
-                      aria-label="Qty"
-                      className="input"
-                      style={{
-                        textAlign: "right",
-                        padding: "0 8px",
-                        minWidth: 0,
-                        width: "100%",
-                        maxWidth: "100%",
-                        boxSizing: "border-box",
-                      }}
-                      value={line.qty}
-                      onChange={(e) => updateLine(idx, { qty: Number(e.target.value) })}
-                    />
-                    {(() => {
-                      const short = stockShortfall(line);
-                      return short ? (
-                        <div
-                          role="status"
-                          className="badge amber"
-                          title={`Only ${short.available} in stock. Sending this invoice takes the stock below zero.`}
-                          style={{ marginTop: 4, fontSize: 11, whiteSpace: "nowrap" }}
-                        >
-                          Only {short.available} in stock
-                        </div>
-                      ) : null;
-                    })()}
-                  </div>
-                  <div
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      maxWidth: "100%",
-                      boxSizing: "border-box",
-                    }}
-                  >
-                    {([1, 2] as const).map((slot) => {
-                      const name = slot === 1 ? line.taxName1 : line.taxName2;
-                      const pct = slot === 1 ? line.taxPercent1 : line.taxPercent2;
-                      if (slot === 2 && !line.taxName1 && !line.taxName2) return null;
-                      return (
-                        <select
-                          key={slot}
-                          className="select"
-                          aria-label={slot === 1 ? "Tax" : "Second tax"}
-                          style={{
-                            fontSize: 12,
-                            padding: "4px 6px",
-                            minWidth: 0,
-                            width: "100%",
-                            maxWidth: "100%",
-                            boxSizing: "border-box",
-                            marginTop: slot === 2 ? 4 : 0,
-                          }}
-                          value={name ? `${name}:${pct ?? 0}` : ""}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            const idxColon = val.lastIndexOf(":");
-                            const tName = val ? val.slice(0, idxColon) : undefined;
-                            const tPct = val ? Number(val.slice(idxColon + 1)) : undefined;
-                            updateLine(
-                              idx,
-                              slot === 1
-                                ? { taxName1: tName, taxPercent1: tPct }
-                                : { taxName2: tName, taxPercent2: tPct },
-                            );
-                          }}
-                        >
-                          <option value="">
-                            {slot === 1
-                              ? availableTaxes.length
-                                ? "No Tax"
-                                : "No taxes set up"
-                              : "No 2nd Tax"}
-                          </option>
-                          {name &&
-                          !availableTaxes.some((t) => t.name === name && t.percent === pct) ? (
-                            <option value={`${name}:${pct ?? 0}`}>
-                              {name} ({pct ?? 0}%)
-                            </option>
-                          ) : null}
-                          {availableTaxes.map((t) => (
-                            <option key={t.id} value={`${t.name}:${t.percent}`}>
-                              {t.name} ({t.percent}%)
-                            </option>
-                          ))}
-                        </select>
-                      );
-                    })}
-                  </div>
-                  <div
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      maxWidth: "100%",
-                      boxSizing: "border-box",
-                      textAlign: "right",
-                      paddingTop: 8,
-                      fontWeight: 600,
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {formatMoney(lineTotal, currencyCode)}
-                  </div>
-                  <div
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      maxWidth: "100%",
-                      boxSizing: "border-box",
-                      display: "flex",
-                      justifyContent: "center",
-                      paddingTop: 6,
-                    }}
-                  >
-                    {lines.length > 1 ? (
-                      <button
-                        type="button"
-                        onClick={() => removeLine(idx)}
-                        title="Delete line"
-                        style={{
-                          border: "none",
-                          background: "transparent",
-                          color: "#94a3b8",
-                          cursor: "pointer",
-                          fontSize: 14,
-                          padding: 2,
-                        }}
-                      >
-                        ✕
-                      </button>
-                    ) : null}
-                  </div>
+                  Rate
                 </div>
-              );
-            })}
-          </div>
-
-          <div style={{ marginTop: 12 }}>
-            <button
-              type="button"
-              onClick={addLine}
-              style={{
-                width: "100%",
-                padding: "10px 14px",
-                border: "1.5px dashed #cbd5e1",
-                borderRadius: 6,
-                background: "#f8fafc",
-                color: "var(--accent)",
-                fontWeight: 600,
-                fontSize: 13.5,
-                cursor: "pointer",
-              }}
-            >
-              + Add a Line
-            </button>
-          </div>
-
-          {/* Totals & Interactive Discount / Deposit Controls */}
-          <div className="ui-paper-totals-wrap">
-            <div className="ui-paper-totals">
-              <div className="ui-paper-totals-row">
-                <span className="ui-paper-totals-label">Subtotal</span>
-                <span className="ui-paper-totals-val">{formatMoney(subtotal, currencyCode)}</span>
-              </div>
-
-              {/* Add a Discount Link / Editor */}
-              <div className="ui-paper-totals-row">
-                {discountEditorOpen || discountPercent > 0 || discountFlatInput > 0 ? (
-                  <>
-                    <span
-                      className="ui-paper-totals-label"
-                      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                    >
-                      Discount
-                      <select
-                        className="select"
-                        aria-label="Discount type"
-                        style={{ width: 54, height: 26, padding: "2px 4px", fontSize: 12 }}
-                        value={discountMode}
-                        onChange={(e) => setDiscountMode(e.target.value as "percent" | "amount")}
-                      >
-                        <option value="percent">%</option>
-                        <option value="amount">{currencyCode}</option>
-                      </select>
-                      {discountMode === "percent" ? (
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          className="input"
-                          aria-label="Discount percent"
-                          style={{ width: 64, height: 26, padding: "2px 6px", fontSize: 12 }}
-                          value={discountPercentInput}
-                          onChange={(e) => setDiscountPercent(Number(e.target.value))}
-                        />
-                      ) : (
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          className="input"
-                          aria-label="Discount amount"
-                          style={{ width: 84, height: 26, padding: "2px 6px", fontSize: 12 }}
-                          value={discountFlat}
-                          onChange={(e) => setDiscountFlat(Number(e.target.value))}
-                        />
-                      )}
-                    </span>
-                    <span className="ui-paper-totals-val" style={{ color: "#dc2626" }}>
-                      -{formatMoney(discountAmount, currencyCode)}
-                    </span>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setDiscountEditorOpen(true)}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      color: "var(--accent)",
-                      fontSize: 13,
-                      fontWeight: 600,
-                      cursor: "pointer",
-                      padding: 0,
-                    }}
-                  >
-                    Add a Discount
-                  </button>
-                )}
-              </div>
-
-              {computedTaxes.map((tax, i) => (
-                <div key={i} className="ui-paper-totals-row">
-                  <span className="ui-paper-totals-label">
-                    {tax.name} ({tax.percent}%
-                    {tax.registrationNumber ? ` #${tax.registrationNumber}` : ""})
-                  </span>
-                  <span className="ui-paper-totals-val">
-                    {formatMoney(tax.amount, currencyCode)}
-                  </span>
-                </div>
-              ))}
-
-              <div className="ui-paper-totals-row is-total">
-                <span
-                  className="ui-paper-totals-label"
-                  style={{ fontWeight: 600, color: "#1e293b" }}
+                <div
+                  style={{
+                    minWidth: 0,
+                    width: "100%",
+                    maxWidth: "100%",
+                    boxSizing: "border-box",
+                    textAlign: "right",
+                    paddingRight: 8,
+                  }}
                 >
-                  Total
-                </span>
-                <span className="ui-paper-totals-val">{formatMoney(total, currencyCode)}</span>
+                  Qty
+                </div>
+                <div
+                  style={{
+                    minWidth: 0,
+                    width: "100%",
+                    maxWidth: "100%",
+                    boxSizing: "border-box",
+                    paddingLeft: 8,
+                  }}
+                >
+                  Tax
+                </div>
+                <div
+                  style={{
+                    minWidth: 0,
+                    width: "100%",
+                    maxWidth: "100%",
+                    boxSizing: "border-box",
+                    textAlign: "right",
+                  }}
+                >
+                  Line Total
+                </div>
+                <div
+                  style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}
+                />
               </div>
 
-              <div className="ui-paper-totals-row">
-                <span className="ui-paper-totals-label">Amount Paid</span>
-                <span className="ui-paper-totals-val">{formatMoney(amountPaid, currencyCode)}</span>
-              </div>
+              {lines.map((line, idx) => {
+                const lineTotal = totals.lineTotals[idx] ?? 0;
+                return (
+                  <div
+                    key={line.id ?? idx}
+                    className={`ui-paper-line-grid${dragLine === idx ? " is-dragging" : ""}${
+                      dropLine === idx && dragLine !== null && dragLine !== idx
+                        ? " is-drop-target"
+                        : ""
+                    }`}
+                    onDragOver={(e) => {
+                      if (dragLine === null) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dropLine !== idx) setDropLine(idx);
+                    }}
+                    onDrop={(e) => {
+                      if (dragLine === null) return;
+                      e.preventDefault();
+                      moveLine(dragLine, idx);
+                      setDragLine(null);
+                      setDropLine(null);
+                    }}
+                    style={{
+                      padding: "12px 0",
+                      borderBottom: "1px solid var(--border)",
+                      minWidth: 0,
+                      width: "100%",
+                      maxWidth: "100%",
+                      boxSizing: "border-box",
+                    }}
+                  >
+                    <div
+                      style={{
+                        minWidth: 0,
+                        width: "100%",
+                        maxWidth: "100%",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      <FreeTextCombobox
+                        ariaLabel="Item name"
+                        placeholder="Item name"
+                        style={{ marginBottom: 6 }}
+                        inputStyle={{ fontWeight: 600 }}
+                        value={line.name}
+                        options={catalogOptions}
+                        selectedId={
+                          line.itemSourceId
+                            ? `item-${line.itemSourceId}`
+                            : catalogItems.find(
+                                (c) =>
+                                  !c.itemSourceId &&
+                                  c.name.toLowerCase() === line.name.trim().toLowerCase(),
+                              )?.id
+                        }
+                        onPick={(opt) => applyCatalogChoice(idx, line, opt.value, opt.id)}
+                        onChange={(val) => applyCatalogChoice(idx, line, val)}
+                      />
+                      <input
+                        type="text"
+                        className="input"
+                        placeholder="Optional line item description..."
+                        style={{
+                          fontSize: 12.5,
+                          color: "#475569",
+                          height: 30,
+                          minWidth: 0,
+                          width: "100%",
+                          maxWidth: "100%",
+                          boxSizing: "border-box",
+                        }}
+                        value={line.description ?? ""}
+                        onChange={(e) => updateLine(idx, { description: e.target.value })}
+                      />
+                    </div>
+                    <div
+                      style={{
+                        minWidth: 0,
+                        width: "100%",
+                        maxWidth: "100%",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      <span className="ui-paper-line-phone-label" aria-hidden="true">
+                        Rate
+                      </span>
+                      <DecimalInput
+                        allowNegative
+                        maxDecimals={UNIT_COST_DECIMALS}
+                        aria-label="Rate"
+                        currency={currencyCode}
+                        className="input"
+                        style={{
+                          textAlign: "right",
+                          padding: "0 8px",
+                          minWidth: 0,
+                          width: "100%",
+                          maxWidth: "100%",
+                          boxSizing: "border-box",
+                        }}
+                        value={line.rate}
+                        onValueChange={(rate) => updateLine(idx, { rate })}
+                      />
+                    </div>
+                    <div
+                      style={{
+                        minWidth: 0,
+                        width: "100%",
+                        maxWidth: "100%",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      <span className="ui-paper-line-phone-label" aria-hidden="true">
+                        Qty
+                      </span>
+                      <DecimalInput
+                        maxDecimals={QTY_DECIMALS}
+                        aria-label="Qty"
+                        className="input"
+                        style={{
+                          textAlign: "right",
+                          padding: "0 8px",
+                          minWidth: 0,
+                          width: "100%",
+                          maxWidth: "100%",
+                          boxSizing: "border-box",
+                        }}
+                        value={line.qty}
+                        onValueChange={(qty) => updateLine(idx, { qty })}
+                      />
+                      {(() => {
+                        const short = stockShortfall(line);
+                        return short ? (
+                          <div
+                            role="status"
+                            className="badge amber"
+                            title={`Only ${short.available} in stock. Sending this invoice takes the stock below zero.`}
+                            style={{ marginTop: 4, fontSize: 11, whiteSpace: "nowrap" }}
+                          >
+                            Only {short.available} in stock
+                          </div>
+                        ) : null;
+                      })()}
+                    </div>
+                    <div
+                      style={{
+                        minWidth: 0,
+                        width: "100%",
+                        maxWidth: "100%",
+                        boxSizing: "border-box",
+                      }}
+                    >
+                      {([1, 2] as const).map((slot) => {
+                        const name = slot === 1 ? line.taxName1 : line.taxName2;
+                        const pct = slot === 1 ? line.taxPercent1 : line.taxPercent2;
+                        if (slot === 2 && !line.taxName1 && !line.taxName2) return null;
+                        // The same tax can't be charged twice on one line: each list leaves out
+                        // the tax picked in the other slot.
+                        const other = (slot === 1 ? line.taxName2 : line.taxName1)
+                          ?.trim()
+                          .toLowerCase();
+                        const choices = other
+                          ? availableTaxes.filter((t) => t.name.trim().toLowerCase() !== other)
+                          : availableTaxes;
+                        // A long tax name is cut short, never its rate (#269): the select's own
+                        // text is hidden and this label shows the name (with an ellipsis) and rate.
+                        return (
+                          <div
+                            key={slot}
+                            className="ui-paper-tax-select"
+                            style={{ marginTop: slot === 2 ? 4 : 0 }}
+                          >
+                            <select
+                              className="select"
+                              aria-label={slot === 1 ? "Tax" : "Second tax"}
+                              title={name ? `${name} (${pct ?? 0}%)` : undefined}
+                              data-labelled={name ? "" : undefined}
+                              style={{
+                                fontSize: 12,
+                                padding: "4px 6px",
+                                minWidth: 0,
+                                width: "100%",
+                                maxWidth: "100%",
+                                boxSizing: "border-box",
+                              }}
+                              value={name ? `${name}:${pct ?? 0}` : ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === CREATE_TAX) {
+                                  setCreatingTaxFor({ idx, slot });
+                                  return;
+                                }
+                                const idxColon = val.lastIndexOf(":");
+                                const tName = val ? val.slice(0, idxColon) : undefined;
+                                const tPct = val ? Number(val.slice(idxColon + 1)) : undefined;
+                                updateLine(
+                                  idx,
+                                  slot === 1
+                                    ? { taxName1: tName, taxPercent1: tPct }
+                                    : { taxName2: tName, taxPercent2: tPct },
+                                );
+                              }}
+                            >
+                              <option value="">
+                                {slot === 1
+                                  ? availableTaxes.length
+                                    ? "No Tax"
+                                    : "No taxes set up"
+                                  : "No 2nd Tax"}
+                              </option>
+                              {name &&
+                              !availableTaxes.some((t) => t.name === name && t.percent === pct) ? (
+                                <option value={`${name}:${pct ?? 0}`}>
+                                  {name} ({pct ?? 0}%)
+                                </option>
+                              ) : null}
+                              {choices.map((t) => (
+                                <option key={t.id} value={`${t.name}:${t.percent}`}>
+                                  {t.name} ({t.percent}%)
+                                </option>
+                              ))}
+                              {onCreateTax ? (
+                                <option value={CREATE_TAX}>+ Create Tax</option>
+                              ) : null}
+                            </select>
+                            {name ? (
+                              <span className="ui-paper-tax-label" aria-hidden="true">
+                                <span className="ui-paper-tax-name">{name}</span>
+                                <span>({pct ?? 0}%)</span>
+                              </span>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div
+                      style={{
+                        minWidth: 0,
+                        width: "100%",
+                        maxWidth: "100%",
+                        boxSizing: "border-box",
+                        textAlign: "right",
+                        paddingTop: 8,
+                        fontWeight: 600,
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {formatMoney(lineTotal, currencyCode)}
+                    </div>
+                    <div
+                      style={{
+                        minWidth: 0,
+                        width: "100%",
+                        maxWidth: "100%",
+                        boxSizing: "border-box",
+                        display: "flex",
+                        justifyContent: "center",
+                        gap: 4,
+                        paddingTop: 6,
+                      }}
+                    >
+                      {lines.length > 1 ? (
+                        <button
+                          type="button"
+                          className="ui-paper-line-action ui-paper-line-handle"
+                          ref={(el) => {
+                            lineHandles.current[idx] = el;
+                          }}
+                          draggable={!linesLockedReason}
+                          aria-label={`Reorder line ${idx + 1}${line.name.trim() ? ` (${line.name.trim()})` : ""}`}
+                          aria-describedby="ui-paper-line-handle-hint"
+                          title="Drag to reorder, or press the Up or Down arrow"
+                          onKeyDown={(e) => {
+                            if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                              e.preventDefault();
+                              moveLine(idx, idx + (e.key === "ArrowUp" ? -1 : 1), true);
+                            }
+                          }}
+                          onDragStart={(e) => {
+                            setDragLine(idx);
+                            e.dataTransfer.effectAllowed = "move";
+                            e.dataTransfer.setData("text/plain", String(idx));
+                            const row = e.currentTarget.closest(".ui-paper-line-grid");
+                            if (row) e.dataTransfer.setDragImage(row, 16, 16);
+                          }}
+                          onDragEnd={() => {
+                            setDragLine(null);
+                            setDropLine(null);
+                          }}
+                        >
+                          <span aria-hidden="true">☰</span>
+                        </button>
+                      ) : null}
+                      {lines.length > 1 ? (
+                        <button
+                          type="button"
+                          className="ui-paper-line-action"
+                          onClick={() => removeLine(idx)}
+                          aria-label={`Delete line ${idx + 1}`}
+                          title="Delete line"
+                        >
+                          ✕
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
 
-              <div className="ui-paper-totals-row is-amount-due">
-                <span className="ui-paper-totals-label">{labels.bottomTotalLabel}</span>
-                <span className="ui-paper-totals-val">{formatMoney(amountDue, currencyCode)}</span>
-              </div>
+            <div style={{ marginTop: 12 }}>
+              <button
+                type="button"
+                onClick={addLine}
+                style={{
+                  width: "100%",
+                  padding: "10px 14px",
+                  border: "1.5px dashed #cbd5e1",
+                  borderRadius: 6,
+                  background: "#f8fafc",
+                  color: "var(--accent)",
+                  fontWeight: 600,
+                  fontSize: 13.5,
+                  cursor: "pointer",
+                }}
+              >
+                + Add a Line
+              </button>
+              {docType === "invoice" &&
+                renderUnbilledImport?.({
+                  clientId: selectedClient?.id,
+                  currencyCode,
+                  lines,
+                  addLines: (added) => setLines((prev) => appendLines(prev, added)),
+                })}
+            </div>
 
-              {/* Request a Deposit Link / Editor */}
-              {(docType === "invoice" || docType === "estimate" || docType === "proposal") &&
-              !(docType === "invoice" && schedule) ? (
-                <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
-                  {depositEditorOpen || hasDeposit ? (
+            {/* Totals & Interactive Discount / Deposit Controls */}
+            <div className="ui-paper-totals-wrap">
+              <div className="ui-paper-totals">
+                <div className="ui-paper-totals-row">
+                  <span className="ui-paper-totals-label">Subtotal</span>
+                  <span className="ui-paper-totals-val">{formatMoney(subtotal, currencyCode)}</span>
+                </div>
+
+                {/* Add a Discount Link / Editor */}
+                <div className="ui-paper-totals-row">
+                  {discountEditorOpen || discountPercent > 0 || discountFlatInput > 0 ? (
                     <>
                       <span
                         className="ui-paper-totals-label"
                         style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                       >
-                        Deposit
+                        Discount
                         <select
                           className="select"
-                          aria-label="Deposit type"
-                          style={{ width: 54, height: 26, padding: "2px 4px", fontSize: 12 }}
-                          value={depositMode}
-                          onChange={(e) => setDepositMode(e.target.value as "percent" | "amount")}
+                          aria-label="Discount type"
+                          style={{ minWidth: 54, height: 26, padding: "2px 4px", fontSize: 12 }}
+                          value={discountMode}
+                          onChange={(e) => setDiscountMode(e.target.value as "percent" | "amount")}
                         >
                           <option value="percent">%</option>
                           <option value="amount">{currencyCode}</option>
                         </select>
-                        {depositMode === "percent" ? (
-                          <input
-                            type="number"
-                            min="0"
-                            max="100"
+                        {discountMode === "percent" ? (
+                          <DecimalInput
+                            maxDecimals={4}
+                            maxIntegerDigits={3}
                             className="input"
-                            aria-label="Deposit percent"
+                            aria-label="Discount percent"
                             style={{ width: 64, height: 26, padding: "2px 6px", fontSize: 12 }}
-                            value={depositPercent}
-                            onChange={(e) => setDepositPercent(Number(e.target.value))}
+                            value={discountPercentInput}
+                            onValueChange={(v) => setDiscountPercent(Math.min(100, v))}
                           />
                         ) : (
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.01"
+                          <DecimalInput
                             className="input"
-                            aria-label="Deposit amount"
+                            aria-label="Discount amount"
+                            currency={currencyCode}
                             style={{ width: 84, height: 26, padding: "2px 6px", fontSize: 12 }}
-                            value={depositFlat}
-                            onChange={(e) => setDepositFlat(Number(e.target.value))}
+                            value={discountFlat}
+                            onValueChange={(v) => {
+                              setDiscountFlat(v);
+                              setCapNote(null);
+                            }}
+                            // More than the subtotal is saved as the subtotal: show that here.
+                            onBlur={() => {
+                              if (discountFlat > subtotal && subtotal >= 0) {
+                                setDiscountFlat(subtotal);
+                                setCapNote(
+                                  `A discount can't be more than the subtotal, so it's ${formatMoney(subtotal, currencyCode)}.`,
+                                );
+                              }
+                            }}
                           />
                         )}
                       </span>
-                      <span className="ui-paper-totals-val" style={{ fontWeight: 600 }}>
-                        {formatMoney(depositAmount, currencyCode)}
+                      {/* Minus the discount; a discount on a negative subtotal adds back (#704). */}
+                      <span className="ui-paper-totals-val" style={{ color: "#dc2626" }}>
+                        {formatMoney(discountAmount === 0 ? 0 : -discountAmount, currencyCode)}
                       </span>
                     </>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => setDepositEditorOpen(true)}
+                      onClick={() => setDiscountEditorOpen(true)}
                       style={{
                         border: "none",
                         background: "transparent",
@@ -2318,34 +2862,217 @@ export function PaperDocumentEditor({
                         padding: 0,
                       }}
                     >
-                      Request a Deposit
+                      Add a Discount
                     </button>
                   )}
                 </div>
-              ) : null}
 
-              {/* Add a Payment Schedule (invoices; not together with a deposit) */}
-              {docType === "invoice" && !schedule && !hasDeposit ? (
-                <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
-                  <button
-                    type="button"
-                    onClick={() => setSchedule(evenSchedule(2, dueDate || todayIso))}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      color: "var(--accent)",
-                      fontSize: 13,
-                      fontWeight: 600,
-                      cursor: "pointer",
-                      padding: 0,
-                    }}
+                {computedTaxes.map((tax, i) => (
+                  <div key={i} className="ui-paper-totals-row">
+                    <span className="ui-paper-totals-label">
+                      {tax.name} ({tax.percent}%
+                      {tax.registrationNumber ? ` #${tax.registrationNumber}` : ""})
+                    </span>
+                    <span className="ui-paper-totals-val">
+                      {formatMoney(tax.amount, currencyCode)}
+                    </span>
+                  </div>
+                ))}
+
+                <div className="ui-paper-totals-row is-total">
+                  <span
+                    className="ui-paper-totals-label"
+                    style={{ fontWeight: 600, color: "#1e293b" }}
                   >
-                    Add a Payment Schedule
-                  </button>
+                    Total
+                  </span>
+                  {/* What the lines add up to, even below zero: the save is refused, not clamped. */}
+                  <span
+                    className="ui-paper-totals-val"
+                    style={signedTotal < 0 ? { color: "#b91c1c" } : undefined}
+                  >
+                    {formatMoney(signedTotal < 0 ? signedTotal : total, currencyCode)}
+                  </span>
                 </div>
-              ) : null}
+                {totalProblem ? (
+                  <div role="alert" style={{ color: "#b91c1c", fontSize: 12, margin: "4px 0 8px" }}>
+                    {totalProblem}
+                  </div>
+                ) : null}
+                {capNote ? (
+                  <div
+                    role="status"
+                    style={{ color: "#b45309", fontSize: 12, margin: "4px 0 8px" }}
+                  >
+                    {capNote}
+                  </div>
+                ) : null}
+
+                {/* Only an invoice is paid: no Amount Paid row on an estimate, proposal or recurring template (#704). */}
+                {docType !== "estimate" && docType !== "proposal" && !recurringTemplate ? (
+                  <div className="ui-paper-totals-row">
+                    <span className="ui-paper-totals-label">Amount Paid</span>
+                    <span className="ui-paper-totals-val">
+                      {formatMoney(
+                        docType === "invoice"
+                          ? splitInvoicePayments(amountPaid, total, currencyCode).applied
+                          : amountPaid,
+                        currencyCode,
+                      )}
+                    </span>
+                  </div>
+                ) : null}
+
+                <div className="ui-paper-totals-row is-amount-due">
+                  <span className="ui-paper-totals-label">{labels.bottomTotalLabel}</span>
+                  <span
+                    className="ui-paper-totals-val"
+                    style={shownDue < 0 ? { color: "#b91c1c" } : undefined}
+                  >
+                    {formatMoney(shownDue, currencyCode)}
+                  </span>
+                </div>
+
+                {/* Request a Deposit Link / Editor */}
+                {(docType === "invoice" || docType === "estimate" || docType === "proposal") &&
+                !recurringTemplate &&
+                !(docType === "invoice" && schedule) &&
+                // FreshBooks: Request a Deposit goes away once a payment is recorded on the invoice.
+                !(docType === "invoice" && amountPaid > 0 && !hasDeposit && !depositEditorOpen) ? (
+                  <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
+                    {depositEditorOpen || hasDeposit ? (
+                      <>
+                        <span
+                          className="ui-paper-totals-label"
+                          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                        >
+                          Deposit
+                          <select
+                            className="select"
+                            aria-label="Deposit type"
+                            style={{ minWidth: 54, height: 26, padding: "2px 4px", fontSize: 12 }}
+                            value={depositMode}
+                            onChange={(e) => {
+                              const next = switchDepositMode(
+                                {
+                                  mode: depositMode,
+                                  percent: depositPercent,
+                                  flat: depositFlat,
+                                  amount: depositAmount,
+                                  base: totals.depositBase,
+                                },
+                                e.target.value as "percent" | "amount",
+                              );
+                              setDepositMode(next.mode);
+                              setDepositPercent(next.percent);
+                              setDepositFlat(next.flat);
+                              // Keep the editor open even while the new value is still 0.
+                              setDepositEditorOpen(true);
+                            }}
+                          >
+                            <option value="percent">%</option>
+                            <option value="amount">{currencyCode}</option>
+                          </select>
+                          {depositMode === "percent" ? (
+                            <DecimalInput
+                              maxDecimals={4}
+                              maxIntegerDigits={3}
+                              className="input"
+                              aria-label="Deposit percent"
+                              style={{ width: 64, height: 26, padding: "2px 6px", fontSize: 12 }}
+                              value={depositPercent}
+                              onValueChange={(v) => setDepositPercent(Math.min(100, v))}
+                            />
+                          ) : (
+                            <DecimalInput
+                              className="input"
+                              aria-label="Deposit amount"
+                              currency={currencyCode}
+                              style={{ width: 84, height: 26, padding: "2px 6px", fontSize: 12 }}
+                              value={depositFlat}
+                              onValueChange={(v) => {
+                                setDepositFlat(v);
+                                setCapNote(null);
+                              }}
+                              // More than the total is saved as the total: show that here.
+                              onBlur={() => {
+                                if (depositFlat > total && total >= 0) {
+                                  setDepositFlat(total);
+                                  setCapNote(
+                                    `A deposit can't be more than the total, so it's ${formatMoney(total, currencyCode)}.`,
+                                  );
+                                }
+                              }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            aria-label="Remove deposit"
+                            title="Remove deposit"
+                            onClick={() => {
+                              setDepositPercent(0);
+                              setDepositFlat(0);
+                              setDepositEditorOpen(false);
+                            }}
+                            style={{
+                              border: "none",
+                              background: "transparent",
+                              color: "var(--text-faint)",
+                              cursor: "pointer",
+                              fontSize: 14,
+                              padding: 2,
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </span>
+                        <span className="ui-paper-totals-val" style={{ fontWeight: 600 }}>
+                          {formatMoney(depositAmount, currencyCode)}
+                        </span>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setDepositEditorOpen(true)}
+                        style={{
+                          border: "none",
+                          background: "transparent",
+                          color: "var(--accent)",
+                          fontSize: 13,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                          padding: 0,
+                        }}
+                      >
+                        Request a Deposit
+                      </button>
+                    )}
+                  </div>
+                ) : null}
+
+                {/* Add a Payment Schedule (invoices; not together with a deposit) */}
+                {docType === "invoice" && !recurringTemplate && !schedule && !hasDeposit ? (
+                  <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
+                    <button
+                      type="button"
+                      onClick={() => setSchedule(evenSchedule(2, dueDate || todayIso))}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--accent)",
+                        fontSize: 13,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        padding: 0,
+                      }}
+                    >
+                      Add a Payment Schedule
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             </div>
-          </div>
+          </fieldset>
 
           {docType === "invoice" && schedule ? (
             <div
@@ -2384,7 +3111,7 @@ export function PaperDocumentEditor({
                 <select
                   className="select"
                   aria-label="Installment type"
-                  style={{ width: 64, height: 28, fontSize: 12 }}
+                  style={{ minWidth: 64, height: 28, fontSize: 12 }}
                   value={schedule.mode}
                   onChange={(e) => setScheduleMode(e.target.value as "percent" | "amount")}
                 >
@@ -2415,29 +3142,26 @@ export function PaperDocumentEditor({
                     <tr key={i}>
                       <td style={{ padding: "4px 0" }}>{i + 1}</td>
                       <td>
-                        <input
-                          type="date"
-                          className="input"
+                        <DatePicker
                           aria-label={`Installment ${i + 1} due date`}
                           style={{ height: 28, fontSize: 12 }}
                           value={inst.dueDate}
-                          onChange={(e) => updateInstallment(i, { dueDate: e.target.value })}
+                          onChange={(v) => updateInstallment(i, { dueDate: v })}
                         />
                       </td>
                       <td>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
+                        <DecimalInput
+                          maxIntegerDigits={schedule.mode === "percent" ? 3 : 9}
                           className="input"
                           aria-label={`Installment ${i + 1} ${schedule.mode === "percent" ? "percent" : "amount"}`}
+                          currency={schedule.mode === "percent" ? undefined : currencyCode}
                           style={{ width: 96, height: 28, fontSize: 12 }}
                           value={inst.value}
-                          onChange={(e) => updateInstallment(i, { value: e.target.value })}
+                          onValueChange={(_, value) => updateInstallment(i, { value })}
                         />
                       </td>
                       <td style={{ textAlign: "right" }}>
-                        {formatMoney((scheduleAmounts[i] ?? 0) / 100, currencyCode)}
+                        {formatMoney((scheduleAmounts[i] ?? 0) / scaleFactor, currencyCode)}
                       </td>
                     </tr>
                   ))}
@@ -2456,7 +3180,7 @@ export function PaperDocumentEditor({
                     {" "}
                     <button
                       type="button"
-                      onClick={() => setDueDate(lastInstallmentDate)}
+                      onClick={() => chooseDueDate(lastInstallmentDate)}
                       style={{
                         border: "none",
                         background: "transparent",
@@ -2482,7 +3206,13 @@ export function PaperDocumentEditor({
               <textarea
                 className="textarea"
                 style={{ minHeight: 58, fontSize: 13 }}
-                placeholder="Enter notes or bank transfer details visible to client..."
+                placeholder={
+                  docType === "estimate" || docType === "proposal"
+                    ? "Enter notes or project details visible to client..."
+                    : docType === "credit_note"
+                      ? "Enter notes visible to client..."
+                      : "Enter notes or bank transfer details visible to client..."
+                }
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
               />
@@ -2492,7 +3222,15 @@ export function PaperDocumentEditor({
               <textarea
                 className="textarea"
                 style={{ minHeight: 58, fontSize: 13 }}
-                placeholder="Enter payment terms or late fee policy..."
+                placeholder={
+                  docType === "proposal"
+                    ? "Enter proposal terms, deposit or validity period..."
+                    : docType === "estimate"
+                      ? w("Enter estimate terms, deposit or validity period...")
+                      : docType === "credit_note"
+                        ? "Enter credit terms or conditions..."
+                        : "Enter payment terms or late fee policy..."
+                }
                 value={terms}
                 onChange={(e) => setTerms(e.target.value)}
               />
@@ -2532,7 +3270,12 @@ export function PaperDocumentEditor({
 
         {/* Right Column: "Settings for this Invoice/Estimate" Panel */}
         <aside className="ui-settings-panel">
-          <div className="ui-settings-panel-header">Settings for this {labels.title}</div>
+          <div className="ui-settings-panel-header">
+            {recurringTemplate
+              ? "Recurring Template Settings"
+              : `Settings for this ${labels.title}`}
+          </div>
+          {settingsSlot}
 
           {/* Customize Style (Accent Color, Font) */}
           <div>
@@ -2601,6 +3344,7 @@ export function PaperDocumentEditor({
                     </div>
                     <select
                       className="select"
+                      aria-label="Font"
                       style={{ height: 32, fontSize: 12.5 }}
                       value={fontFamily}
                       onChange={(e) => setFontFamily(e.target.value as DocumentFont)}
@@ -2618,22 +3362,34 @@ export function PaperDocumentEditor({
 
           {/* Document Type Switcher (Estimate vs Proposal) */}
           {docType === "estimate" || docType === "proposal" ? (
-            <div
-              className="ui-settings-item"
-              onClick={() => setDocType((prev) => (prev === "proposal" ? "estimate" : "proposal"))}
-            >
+            <div className="ui-settings-item" style={{ cursor: "default" }}>
               <div>
-                <div className="ui-settings-item-title">Document Format</div>
-                <div className="ui-settings-item-sub">Switch between Estimate & Rich Proposal</div>
+                <label
+                  htmlFor="paper-doc-format"
+                  className="ui-settings-item-title"
+                  style={{ display: "block", cursor: "pointer" }}
+                >
+                  Document Format
+                </label>
+                <div className="ui-settings-item-sub">
+                  {w("Switch between Estimate & Rich Proposal")}
+                </div>
               </div>
-              <span className="ui-settings-badge" style={{ textTransform: "uppercase" }}>
-                {docType}
-              </span>
+              <select
+                id="paper-doc-format"
+                className="select"
+                style={{ height: 30, fontSize: 12, width: 132, flexShrink: 0 }}
+                value={docType}
+                onChange={(e) => setDocType(e.target.value as "estimate" | "proposal")}
+              >
+                <option value="estimate">{w("Estimate")}</option>
+                <option value="proposal">Rich Proposal</option>
+              </select>
             </div>
           ) : null}
 
           {/* Online payments: this invoice's partial-payment choice (FreshBooks: per-invoice payment options) */}
-          {docType === "invoice" ? (
+          {docType === "invoice" && !recurringTemplate ? (
             <div className="ui-settings-item" style={{ cursor: "default" }}>
               <div>
                 <div className="ui-settings-item-title">Partial Payments</div>
@@ -2642,7 +3398,7 @@ export function PaperDocumentEditor({
               <select
                 className="select"
                 aria-label="Partial payments"
-                style={{ height: 30, fontSize: 12, width: 104, flexShrink: 0 }}
+                style={{ height: 30, fontSize: 12, minWidth: 104, flexShrink: 0 }}
                 value={
                   allowPartialPayments === null ? "default" : allowPartialPayments ? "on" : "off"
                 }
@@ -2714,7 +3470,10 @@ export function PaperDocumentEditor({
                     aria-label="Currency"
                     style={{ height: 32, fontSize: 12.5, width: "100%", maxWidth: "100%" }}
                     value={currencyCode}
-                    onChange={(e) => setCurrencyCode(e.target.value)}
+                    onChange={(e) => {
+                      currencyPicked.current = true;
+                      setCurrencyCode(e.target.value);
+                    }}
                   >
                     {currencyOptions([currencyCode]).map((c) => (
                       <option key={c.value} value={c.value}>
@@ -2728,7 +3487,7 @@ export function PaperDocumentEditor({
           </div>
 
           {/* Late-payment reminders and late fee for this invoice (src/server/reminders) */}
-          {docType === "invoice" ? (
+          {docType === "invoice" && !recurringTemplate ? (
             <>
               <div>
                 <div
@@ -2752,6 +3511,7 @@ export function PaperDocumentEditor({
                 {openSettingAccordion === "reminders" ? (
                   <div style={{ padding: "12px 18px 16px", background: "#f8fafc" }}>
                     <ReminderRowsEditor
+                      showMessages
                       value={effectiveReminders}
                       onChange={(v) => {
                         setLateReminders(v);
@@ -2790,6 +3550,28 @@ export function PaperDocumentEditor({
                         setLateEdited((e) => ({ ...e, fee: true }));
                       }}
                     />
+                    {/* Shown after a change, and on opening when a fee was missed (its date is
+                        past the grace period and the invoice has no late fee line). */}
+                    {(lateEdited.fee ||
+                      (!lines.some((l) => l.lateFee) &&
+                        isIsoDate(dueDate) &&
+                        lateFeeOn(effectiveLateFee) &&
+                        lateFeeDate(dueDate, effectiveLateFee!) <
+                          new Date(
+                            Date.parse(`${todayIso}T00:00:00Z`) - REMINDER_GRACE_DAYS * 86_400_000,
+                          )
+                            .toISOString()
+                            .slice(0, 10))) &&
+                    lateFeeOn(effectiveLateFee) &&
+                    isIsoDate(dueDate) &&
+                    lateFeeDate(dueDate, effectiveLateFee!) < todayIso ? (
+                      // FreshBooks only lets a late fee be changed while its date is still ahead.
+                      <div role="alert" style={{ fontSize: 11.5, color: "#b45309", marginTop: 8 }}>
+                        This late fee's date, {formatDate(lateFeeDate(dueDate, effectiveLateFee!))},
+                        has already passed. A fee more than {REMINDER_GRACE_DAYS} days late isn't
+                        added: set more days after the due date to charge it on a later day.
+                      </div>
+                    ) : null}
                     <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 8 }}>
                       Also saved as this client's late fee for their future invoices.
                     </div>
@@ -2801,5 +3583,107 @@ export function PaperDocumentEditor({
         </aside>
       </div>
     </div>
+  );
+}
+
+/** A client statement's ledger and totals: the same rows and figures as its PDF. */
+function StatementLedger({
+  statement: st,
+  t,
+  fmtDate,
+  fmtMoney,
+}: {
+  statement: ClientStatement;
+  t: Translate;
+  fmtDate: (v: string | null | undefined) => string;
+  fmtMoney: (v: number | string | null | undefined, c?: string) => string;
+}) {
+  // Minor units of the statement's currency: cents, or fils for KWD (#481).
+  const money = (minor: number) => fmtMoney(formatCurrencyMinor(minor, st.currency), st.currency);
+  const L = statementLabelsFor(t);
+  return (
+    <>
+      <table className="ui-paper-lines-table ui-paper-statement-table">
+        <thead>
+          <tr>
+            <th style={{ width: "13%" }}>{t("date")}</th>
+            <th style={{ width: "22%" }}>{t("document")}</th>
+            <th style={{ width: "26%" }}>{t("description")}</th>
+            <th style={{ width: "13%" }}>{t("amount")}</th>
+            <th style={{ width: "13%" }}>{t("paymentCredit")}</th>
+            <th style={{ width: "13%" }}>{t("balance")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {st.start ? (
+            <tr>
+              <td>{fmtDate(st.start)}</td>
+              <td colSpan={4}>
+                <div className="ui-paper-line-title">{t("openingBalance")}</div>
+              </td>
+              <td>{money(st.openingMinor)}</td>
+            </tr>
+          ) : null}
+          {st.rows.length === 0 ? (
+            <tr>
+              <td colSpan={6} style={{ color: "var(--text-faint)", padding: "24px 0" }}>
+                {t("noActivity")}
+              </td>
+            </tr>
+          ) : (
+            st.rows.map((r, i) => (
+              <tr key={i}>
+                <td>{fmtDate(r.date)}</td>
+                <td>
+                  <div className="ui-paper-line-title">{statementRowLabel(r, L)}</div>
+                </td>
+                <td>
+                  <div className="ui-paper-line-desc">{statementRowDescription(r, L)}</div>
+                </td>
+                <td>{r.chargeMinor > 0 ? money(r.chargeMinor) : "—"}</td>
+                <td>
+                  {r.creditMinor > 0
+                    ? money(r.creditMinor)
+                    : r.infoMinor > 0
+                      ? `(${money(r.infoMinor)})`
+                      : "—"}
+                </td>
+                <td style={{ fontWeight: 500 }}>{money(r.balanceMinor)}</td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+      <div className="ui-paper-totals-wrap">
+        <div className="ui-paper-totals">
+          {st.start ? (
+            <div className="ui-paper-totals-row">
+              <span className="ui-paper-totals-label">{t("openingBalance")}</span>
+              <span className="ui-paper-totals-val">{money(st.openingMinor)}</span>
+            </div>
+          ) : null}
+          <div className="ui-paper-totals-row">
+            <span className="ui-paper-totals-label">{t("totalInvoiced")}</span>
+            <span className="ui-paper-totals-val">{money(st.invoicedMinor)}</span>
+          </div>
+          <div className="ui-paper-totals-row">
+            <span className="ui-paper-totals-label">{t("totalPaymentsReceived")}</span>
+            <span className="ui-paper-totals-val">{money(st.paidMinor)}</span>
+          </div>
+          {st.creditedMinor !== 0 ? (
+            <div className="ui-paper-totals-row">
+              <span className="ui-paper-totals-label">{t("creditNote")}</span>
+              <span className="ui-paper-totals-val">{money(st.creditedMinor)}</span>
+            </div>
+          ) : null}
+          <div className="ui-paper-totals-row is-amount-due">
+            <span className="ui-paper-totals-label">
+              {t("balanceDue")} ({st.currency})
+            </span>
+            <span className="ui-paper-totals-val">{money(st.closingMinor)}</span>
+          </div>
+        </div>
+      </div>
+    </>
   );
 }

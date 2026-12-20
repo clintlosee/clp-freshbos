@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { createTypedResource } from "../repositories/resources";
+import { runReport } from "../repositories/reports";
 import {
   completeReconciliation,
   matchBankTransaction,
@@ -30,12 +31,22 @@ type StripeRefundObj = {
   status: string;
   reason: string | null;
   created: number;
+  metadata: Record<string, string>;
 };
 
 /** A stand-in for Stripe's Refunds API, with idempotency keys. */
-function fakeStripe(opts: { refundStatus?: string; loseFirstResponse?: boolean } = {}) {
+function fakeStripe(
+  opts: {
+    refundStatus?: string;
+    loseFirstResponse?: boolean;
+    keepMetadata?: boolean;
+    /** Answer refunds after a pause; a request whose key is still being answered gets a 409, as at Stripe. */
+    slow?: boolean;
+  } = {},
+) {
   const refunds: StripeRefundObj[] = [];
   const byKey = new Map<string, StripeRefundObj>();
+  const keysInProgress = new Set<string>();
   const posts: Array<{ params: URLSearchParams; idempotencyKey: string | null }> = [];
   let lost = false;
   vi.stubGlobal(
@@ -48,6 +59,16 @@ function fakeStripe(opts: { refundStatus?: string; loseFirstResponse?: boolean }
         const params = new URLSearchParams(String(init?.body ?? ""));
         const key = headers.get("Idempotency-Key");
         posts.push({ params, idempotencyKey: key });
+        if (opts.slow && key) {
+          if (keysInProgress.has(key))
+            return Response.json(
+              { error: { type: "idempotency_error", message: "Key in use" } },
+              { status: 409 },
+            );
+          keysInProgress.add(key);
+          await new Promise((r) => setTimeout(r, 30));
+          keysInProgress.delete(key);
+        }
         let refund = key ? byKey.get(key) : undefined;
         if (!refund) {
           refund = {
@@ -59,6 +80,14 @@ function fakeStripe(opts: { refundStatus?: string; loseFirstResponse?: boolean }
             status: opts.refundStatus ?? "succeeded",
             reason: params.get("reason"),
             created: 1_800_000_000,
+            metadata:
+              opts.keepMetadata === false
+                ? {}
+                : Object.fromEntries(
+                    [...params]
+                      .filter(([k]) => k.startsWith("metadata["))
+                      .map(([k, v]) => [k.slice(9, -1), v]),
+                  ),
           };
           refunds.push(refund);
           if (key) byKey.set(key, refund);
@@ -84,7 +113,7 @@ function fakeStripe(opts: { refundStatus?: string; loseFirstResponse?: boolean }
     refunds,
     posts,
     /** A refund made in the Stripe dashboard. */
-    dashboardRefund(amount: number, status = "succeeded") {
+    dashboardRefund(amount: number, status = "succeeded", created = 1_800_000_000) {
       const refund: StripeRefundObj = {
         id: `re_dash_${refunds.length + 1}`,
         object: "refund",
@@ -93,7 +122,8 @@ function fakeStripe(opts: { refundStatus?: string; loseFirstResponse?: boolean }
         payment_intent: "pi_1",
         status,
         reason: null,
-        created: 1_800_000_000,
+        created,
+        metadata: {},
       };
       refunds.push(refund);
       return refund;
@@ -142,7 +172,11 @@ async function setup() {
         amount_total: 10000,
         currency: "usd",
         payment_intent: "pi_1",
-        metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceSourceId },
+        metadata: {
+          freshbos_kind: "invoice",
+          freshbos_business: "primary",
+          invoice_source_id: invoiceSourceId,
+        },
       },
     },
   });
@@ -254,10 +288,46 @@ describe("refunding a Stripe payment", () => {
     expect(s.payment().amount).toBe("75.00");
   });
 
-  it("won't lower a payment dated in locked books, from the app or a webhook", async () => {
+  it("refunds a payment dated in locked books on an open date, leaving the locked period as it was (#712)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    // Paid in January; the books are locked through June.
+    s.t.db
+      .update(schema.payments)
+      .set({ date: "2026-01-15" })
+      .where(eq(schema.payments.sourceId, s.payment().sourceId))
+      .run();
+    writeSettingsSection(s.t.db, "accounting", { financialLockDate: "2026-06-30" });
+    const januarySales = () =>
+      Number(
+        runReport(s.t.db, "profit-loss", {
+          currency: "USD",
+          start: "2026-01-01",
+          end: "2026-01-31",
+          method: "cash",
+        })
+          .rows.find((r) => r.label === "Sales")
+          ?.cells.at(-1) ?? 0,
+      );
+    expect(januarySales()).toBe(100);
+
+    // Refunded today, an open date: allowed, from the app and from Stripe.
+    const res = await s.refund({ amount: "30.00" });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(stripe.posts).toHaveLength(1);
+    expect(s.payment().amount).toBe("70.00");
+    stripe.dashboardRefund(2500);
+    expect((await s.chargeRefunded("evt_refund_open")).status).toBe(200);
+    expect(s.payment().amount).toBe("45.00");
+    // The locked month is unchanged.
+    expect(januarySales()).toBe(100);
+  });
+
+  it("refuses a refund dated in locked books, from the app or a webhook", async () => {
     const s = await setup();
     const stripe = fakeStripe();
     const pay = s.payment();
+    // Locked through today: a refund made today would land in locked books.
     writeSettingsSection(s.t.db, "accounting", { financialLockDate: pay.date });
 
     const res = await s.refund({ amount: "30.00" });
@@ -266,7 +336,8 @@ describe("refunding a Stripe payment", () => {
     expect(stripe.posts).toHaveLength(0);
     expect(s.payment().amount).toBe("100.00");
 
-    stripe.dashboardRefund(2500);
+    // Made in the Stripe dashboard today: acknowledged, not recorded, the owner is told.
+    stripe.dashboardRefund(2500, "succeeded", Math.floor(Date.now() / 1000));
     const hook = await s.chargeRefunded("evt_refund_books_locked");
     expect(hook.status).toBe(200);
     expect(s.payment().amount).toBe("100.00");
@@ -375,6 +446,33 @@ describe("refunding a Stripe payment", () => {
     expect(s.payment().amount).toBe("100.00");
   });
 
+  // QA round 3: deleting it reopened the paid invoice for payment again (FreshBooks: refund only).
+  it("can't be deleted through the API: refund it instead", async () => {
+    const s = await setup();
+    const res = await s.t.request("DELETE", `/api/resources/payments/${s.payment().sourceId}`);
+    expect(res.status).toBe(409);
+    expect(JSON.stringify(res.json)).toContain(
+      "made online through Stripe, so it can't be deleted",
+    );
+    const hidden = await s.t.request("PUT", `/api/resources/payments/${s.payment().sourceId}`, {
+      visibilityState: 1,
+    });
+    expect(hidden.status).toBe(409);
+    expect(s.payment().visibilityState).toBe(0);
+    expect(s.invoice().paidAmount).toBe("100.00");
+  });
+
+  // QA round 3: "1.005" was refunded as 1.01; payments and credit already refused it.
+  it("refuses an amount with more than 2 decimal places, before calling Stripe", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const res = await s.refund({ amount: "1.005" });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.json)).toContain("no more than 2 decimal places");
+    expect(stripe.posts).toHaveLength(0);
+    expect(s.payment().amount).toBe("100.00");
+  });
+
   it("won't refund an overpayment whose credit was already used, before any money moves", async () => {
     const s = await setup();
     const stripe = fakeStripe();
@@ -411,7 +509,11 @@ describe("refunding a Stripe payment", () => {
           amount_total: 20000,
           currency: "usd",
           payment_intent: "pi_2",
-          metadata: { freshbos_kind: "invoice", invoice_source_id: second },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: second,
+          },
         },
       },
     });
@@ -444,14 +546,86 @@ describe("refunding a Stripe payment", () => {
 
   it("refunds once when the request is sent again after a lost response", async () => {
     const s = await setup();
-    const stripe = fakeStripe({ loseFirstResponse: true });
+    // Without the request id in Stripe's metadata, the Idempotency-Key alone stops a second refund.
+    const stripe = fakeStripe({ loseFirstResponse: true, keepMetadata: false });
     const body = { amount: "25.00", requestId: "req-lost-0001" };
-    expect((await s.refund(body)).status).toBe(502);
+    const lost = await s.refund(body);
+    expect(lost.status).toBe(502);
+    expect(lost.json).toMatchObject({ uncertain: true });
     const retry = await s.refund(body);
     expect(retry.status, JSON.stringify(retry.json)).toBe(200);
     expect(stripe.refunds).toHaveLength(1);
     expect(stripe.posts[0].idempotencyKey).toBe(stripe.posts[1].idempotencyKey);
+    expect(stripe.posts[0].idempotencyKey).toBe(
+      `freshbos-refund-${s.payment().sourceId}-req-lost-0001`,
+    );
     expect(s.payment().amount).toBe("75.00");
+  });
+
+  it("answers a double click's extra requests with the first refund, not an error", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ slow: true });
+    const body = { amount: "15.25", requestId: "req-double-01" };
+    const answers = await Promise.all([s.refund(body), s.refund(body), s.refund(body)]);
+    expect(answers.map((a) => a.status)).toEqual([200, 200, 200]);
+    expect(answers.filter((a) => a.json.replayed === true)).toHaveLength(2);
+    for (const a of answers) expect(a.json.refund).toMatchObject({ amount: "15.25" });
+    expect(stripe.refunds).toHaveLength(1);
+    expect(s.payment().amount).toBe("84.75");
+  });
+
+  it("says a refund is already in progress, not Stripe's idempotency text (#766)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ slow: true });
+    // Two tabs, no request id: the same key, the second while Stripe is still on the first.
+    const answers = await Promise.all([
+      s.refund({ amount: "15.25" }),
+      s.refund({ amount: "15.25" }),
+    ]);
+    expect(answers.map((a) => a.status).sort((a, b) => a - b)).toEqual([200, 409]);
+    const refused = answers.find((a) => a.status === 409)!;
+    expect(JSON.stringify(refused.json)).toMatch(/already in progress/);
+    expect(JSON.stringify(refused.json)).not.toMatch(/Idempotent|Key in use/);
+    expect(stripe.refunds).toHaveLength(1);
+  });
+
+  it("answers a retried full refund with the first refund, without asking Stripe again", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ loseFirstResponse: true });
+    const lost = await s.refund({ requestId: "req-full-lost-1" });
+    expect(lost.status).toBe(502);
+    expect(stripe.posts[0].params.get("metadata[freshbos_request_id]")).toBe("req-full-lost-1");
+
+    // Stripe made the refund; the retry's sync finds it by its request id (no "already refunded").
+    const retry = await s.refund({ requestId: "req-full-lost-1" });
+    expect(retry.status, JSON.stringify(retry.json)).toBe(200);
+    expect(retry.json).toMatchObject({
+      replayed: true,
+      refund: { amount: "100.00", requestId: "req-full-lost-1" },
+    });
+    expect(stripe.posts).toHaveLength(1);
+    expect(s.payment().amount).toBe("0.00");
+
+    // Again, from a reopened form with the kept id: still the first refund.
+    const again = await s.refund({ amount: "10.00", requestId: "req-full-lost-1" });
+    expect(again.status).toBe(200);
+    expect(again.json).toMatchObject({ replayed: true });
+    expect(stripe.posts).toHaveLength(1);
+  });
+
+  it("tells the form a refund Stripe declined is final", async () => {
+    const s = await setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL, init?: RequestInit) =>
+        (init?.method ?? "GET") === "POST"
+          ? Response.json({ error: { message: "Charge already refunded" } }, { status: 400 })
+          : Response.json({ object: "list", has_more: false, data: [] }),
+      ),
+    );
+    const res = await s.refund({ amount: "5.00", requestId: "req-declined-1" });
+    expect(res.status).toBe(502);
+    expect(res.json).toMatchObject({ uncertain: false, error: "Stripe: Charge already refunded" });
   });
 
   it("records refunds made in the Stripe dashboard, once", async () => {

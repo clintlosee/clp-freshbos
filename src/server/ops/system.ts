@@ -1,5 +1,9 @@
+import { and, eq } from "drizzle-orm";
+import { z } from "zod";
+import { autobillRetries } from "../../db/schema";
 import { APP_NAME, REPO_URL } from "../../shared/app-info";
 import { APP_COMMIT, APP_REPOSITORY, APP_VERSION, compareVersions } from "../../shared/version";
+import { sendTestError } from "../observability/sentry";
 import { defineOp, OpError } from "./types";
 
 /** GET /api/health. Never returns secrets, paths or counts. */
@@ -116,5 +120,56 @@ export const notFound = defineOp({
   access: "session",
   run: () => {
     throw new OpError(404, "Not found");
+  },
+});
+
+/**
+ * POST /api/system/error-tracking-test: sends a test error to the operator's Sentry project
+ * (Settings → Send test error). Owner only. 409 when SENTRY_DSN isn't set.
+ */
+export const errorTrackingTest = defineOp({
+  access: "session",
+  run: async (ctx) => {
+    if (ctx.session?.member.role !== "owner")
+      throw new OpError(403, "Only the account owner can send a test error");
+    const eventId = await sendTestError();
+    if (!eventId)
+      throw new OpError(
+        409,
+        "Error tracking isn't set up. Set SENTRY_DSN (docs/configuration.md).",
+      );
+    return { ok: true as const, eventId };
+  },
+});
+
+/**
+ * POST /api/system/run-alarm: development only (ENVIRONMENT=development, like STRIPE_API_BASE_URL),
+ * for end-to-end tests of background work that is hours away. Makes the scheduled AutoPay retries
+ * due now (only that invoice's, with `?invoiceSourceId=`) and sets the Durable Object alarm to run now.
+ * The alarm then runs as it would at the retry's time (src/server/payments/autobill-retries.ts).
+ * Owner only. A production Worker answers 404, as for any unknown path.
+ */
+export const runAlarm = defineOp({
+  access: "session",
+  input: z.object({ invoiceSourceId: z.string().trim().min(1).max(200).optional() }).strict(),
+  run: async (ctx, input) => {
+    if (ctx.env.production) throw new OpError(404, "Not found");
+    if (ctx.session?.member.role !== "owner")
+      throw new OpError(403, "Only the account owner can run background work");
+    const now = new Date().toISOString();
+    const due = ctx.db
+      .update(autobillRetries)
+      .set({ dueAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(autobillRetries.status, "scheduled"),
+          input.invoiceSourceId
+            ? eq(autobillRetries.invoiceSourceId, input.invoiceSourceId)
+            : undefined,
+        ),
+      )
+      .run();
+    await ctx.services.scheduleAlarm?.(Date.now());
+    return { ok: true as const, retriesDue: due.changes };
   },
 });

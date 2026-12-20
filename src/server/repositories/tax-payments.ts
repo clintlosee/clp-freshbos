@@ -8,9 +8,9 @@
  * the reverse (src/server/repositories/ledger.ts), so the Balance Sheet's Sales Taxes Payable falls as
  * tax is remitted.
  *
- * A payment can name the filing period it covers. Reports count it in the period it covers (the
- * period end), or on its payment date when no period is given, so the Sales Tax Summary's Net Tax
- * Owing for a quarter, minus the payments for that quarter, leaves the balance still owing.
+ * A payment can name the filing period it covers, shown for information. Reports count it on its
+ * payment date, the date it posts, so a locked period's Sales Tax Summary never changes when its tax
+ * is paid later; the later period's summary shows the payment against the balance carried in.
  *
  * Tax payments follow the lock date (Settings → Accounting) and can be matched to a bank transaction
  * in bank reconciliation; once that reconciliation is finished their amount, date and currency are
@@ -19,9 +19,15 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { bankTransactionMatches, bankTransactions, taxPayments } from "../../db/schema";
-import { currencyDecimals, formatMinor, parseScaled } from "../../shared/money";
-import { getBusinessProfile } from "../settings-store";
-import { BooksLockedError, assertTransactionUnlocked, financialLockDate } from "./lock-date";
+import { moneyDecimals, formatMinor, parseScaled } from "../../shared/money";
+import { businessDate, getBusinessProfile } from "../settings-store";
+import {
+  BooksLockedError,
+  assertTransactionUnlocked,
+  financialLockDate,
+  isDateLocked,
+} from "./lock-date";
+import { transactionsMatchedTo, unmatchFromOthers } from "./bank-match-records";
 import {
   assertRecordDeletable,
   assertRecordUpdatable,
@@ -47,6 +53,8 @@ export type TaxPayment = {
   matched: boolean;
   /** Matched to a bank transaction in a finished reconciliation (amount, date and currency locked). */
   reconciled: boolean;
+  /** Dated on or before the lock date: it can't be edited or deleted until the books are unlocked. */
+  locked: boolean;
   createdAt: string;
   updatedAt: string;
 };
@@ -94,7 +102,7 @@ function optionalText(value: unknown, max: number): string | null {
 
 /** Parses a user-entered amount ("150", "-20.50") into minor units of the currency. */
 export function parseTaxPaymentAmount(value: unknown, currencyCode: string): number {
-  const decimals = currencyDecimals(currencyCode);
+  const decimals = moneyDecimals(currencyCode);
   const text =
     typeof value === "number"
       ? String(value)
@@ -104,40 +112,42 @@ export function parseTaxPaymentAmount(value: unknown, currencyCode: string): num
   if (!text) throw fail(400, "Amount is required");
   const scaled = parseScaled(text, decimals);
   if (scaled === null) throw fail(400, "Amount must be a number");
+  // More decimals than the currency keeps are refused, not rounded away (#717).
+  const fine = parseScaled(text, 6);
+  if (fine !== null && fine % 10n ** BigInt(6 - Math.min(6, decimals)) !== 0n)
+    throw fail(
+      400,
+      decimals === 0
+        ? `${currencyCode.toUpperCase()} amounts are whole numbers: enter the amount with no decimals`
+        : `Enter the amount with no more than ${decimals} decimal places`,
+    );
   const minor = Number(scaled);
   if (!Number.isSafeInteger(minor)) throw fail(400, "Amount is too large");
   if (minor === 0) throw fail(400, "Amount can't be zero");
   return minor;
 }
 
-/** The date a tax payment counts on in reports: the end of the period it covers, else its date. */
-export function taxPaymentReportDate(p: Pick<TaxPaymentRow, "date" | "periodEnd">): string {
-  return (p.periodEnd || p.date).slice(0, 10);
+/**
+ * The date a tax payment counts on in reports: its payment date, the date it posts in the ledger.
+ * The period it covers is information. So paying Q4's tax in January, after Q4 is locked, leaves
+ * Q4's Sales Tax Summary as it was and shows in January's (against the liability it settles).
+ */
+export function taxPaymentReportDate(p: Pick<TaxPaymentRow, "date">): string {
+  return p.date.slice(0, 10);
 }
 
 /** The amount as a decimal number for the ledger and reports (exact for the currency's decimals). */
 export function taxPaymentAmount(p: Pick<TaxPaymentRow, "amountMinor" | "currencyCode">): number {
-  return Number(formatMinor(p.amountMinor, currencyDecimals(p.currencyCode)));
+  return Number(formatMinor(p.amountMinor, moneyDecimals(p.currencyCode)));
 }
 
 function describe(db: DatabaseClient, row: TaxPaymentRow): TaxPayment {
-  const matched = Boolean(
-    db
-      .select({ id: bankTransactionMatches.bankTransactionSourceId })
-      .from(bankTransactionMatches)
-      .where(
-        and(
-          eq(bankTransactionMatches.matchType, "tax_payment"),
-          eq(bankTransactionMatches.matchSourceId, row.sourceId),
-        ),
-      )
-      .get(),
-  );
+  const matched = transactionsMatchedTo(db, "tax_payment", row.sourceId).length > 0;
   return {
     sourceId: row.sourceId,
     taxName: row.taxName,
     date: row.date,
-    amount: formatMinor(row.amountMinor, currencyDecimals(row.currencyCode)),
+    amount: formatMinor(row.amountMinor, moneyDecimals(row.currencyCode)),
     amountMinor: row.amountMinor,
     currencyCode: row.currencyCode,
     periodStart: row.periodStart,
@@ -146,6 +156,7 @@ function describe(db: DatabaseClient, row: TaxPaymentRow): TaxPayment {
     notes: row.notes,
     matched,
     reconciled: matched && isRecordReconciled(db, "taxPayments", row.sourceId),
+    locked: isDateLocked(db, row.date),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -173,7 +184,7 @@ export function getTaxPayment(db: DatabaseClient, sourceId: string): TaxPayment 
 
 function assertDateUnlocked(db: DatabaseClient, date: string) {
   const lock = financialLockDate(db);
-  if (lock && date <= lock) throw new BooksLockedError(lock, "tax payment");
+  if (lock && date <= lock) throw new BooksLockedError(lock, "tax payment", businessDate(db, lock));
 }
 
 type Normalized = Omit<TaxPaymentRow, "sourceId" | "createdAt" | "createdBy" | "updatedAt">;
@@ -252,7 +263,7 @@ export function updateTaxPayment(
     assertTransactionUnlocked(db, "taxPayments", sourceId);
     const values = normalize(db, input, existing);
     assertDateUnlocked(db, values.date);
-    const decimals = currencyDecimals(existing.currencyCode);
+    const decimals = moneyDecimals(existing.currencyCode);
     assertRecordUpdatable(
       db,
       "taxPayments",
@@ -263,7 +274,7 @@ export function updateTaxPayment(
         currencyCode: existing.currencyCode,
       },
       {
-        amount: formatMinor(values.amountMinor, currencyDecimals(values.currencyCode)),
+        amount: formatMinor(values.amountMinor, moneyDecimals(values.currencyCode)),
         date: values.date,
         currencyCode: values.currencyCode,
       },
@@ -282,23 +293,15 @@ export function deleteTaxPayment(db: DatabaseClient, sourceId: string): { delete
     loadRow(db, sourceId);
     assertTransactionUnlocked(db, "taxPayments", sourceId);
     assertRecordDeletable(db, "taxPayments", sourceId);
-    const matches = db
-      .select({ id: bankTransactionMatches.bankTransactionSourceId })
-      .from(bankTransactionMatches)
-      .where(
-        and(
-          eq(bankTransactionMatches.matchType, "tax_payment"),
-          eq(bankTransactionMatches.matchSourceId, sourceId),
-        ),
-      )
-      .all();
-    for (const m of matches) {
+    unmatchFromOthers(db, "tax_payment", sourceId);
+    for (const id of transactionsMatchedTo(db, "tax_payment", sourceId)) {
+      assertTransactionUnlocked(db, "bankTransactions", id);
       db.delete(bankTransactionMatches)
-        .where(eq(bankTransactionMatches.bankTransactionSourceId, m.id))
+        .where(eq(bankTransactionMatches.bankTransactionSourceId, id))
         .run();
       db.update(bankTransactions)
         .set({ status: "unmatched" })
-        .where(eq(bankTransactions.sourceId, m.id))
+        .where(eq(bankTransactions.sourceId, id))
         .run();
     }
     db.delete(taxPayments).where(eq(taxPayments.sourceId, sourceId)).run();

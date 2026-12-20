@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Field } from "../components/form-bits";
 import { DatePicker, Select } from "../components/inputs";
 import { apiGet, apiSend } from "../lib/api";
+import { DecimalInput } from "../components/decimal-input";
 
 export type RecurringExpense = {
   sourceId: string;
@@ -91,7 +92,8 @@ export function scheduleFromTemplate(r: RecurringExpense, today: string): Schedu
     customUnit: unit,
     nextDate: r.nextDate ?? today,
     howMany: r.totalOccurrences > 0 ? "count" : r.endDate ? "until" : "infinite",
-    count: String(remaining || 1),
+    // A finished schedule has 0 left: an unchanged save must not add one more (#313).
+    count: String(r.totalOccurrences > 0 ? remaining : 1),
     endDate: r.endDate ?? "",
   };
 }
@@ -103,9 +105,41 @@ export function scheduleFrequency(s: ScheduleValues): string {
   return `${n === 1 ? "" : n}${s.customUnit}`;
 }
 
+/**
+ * A schedule from a stored frequency code ("m", "2w", "3m"...), next date and counts. "How Many?"
+ * counts what's left, like FreshBooks' "N remaining".
+ */
+export function scheduleFromCode(
+  frequency: string | null | undefined,
+  nextDate: string | null | undefined,
+  today: string,
+  occurrences = 0,
+  totalOccurrences = 0,
+): ScheduleValues {
+  const { count, unit } = parseCode(String(frequency || "m"));
+  const preset = count === 1 && PRESETS.includes(unit) ? unit : "custom";
+  const remaining = totalOccurrences > 0 ? Math.max(totalOccurrences - occurrences, 0) : 0;
+  return {
+    preset,
+    customCount: String(count),
+    customUnit: unit,
+    nextDate: nextDate || today,
+    howMany: totalOccurrences > 0 ? "count" : "infinite",
+    // A completed template has 0 left: an unchanged save must not add one more invoice (#313).
+    count: String(totalOccurrences > 0 ? remaining : 1),
+    endDate: "",
+  };
+}
+
 /** What's wrong with the schedule, or null. */
-export function scheduleProblem(s: ScheduleValues): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.nextDate)) return "Choose the next expense date.";
+export function scheduleProblem(
+  s: ScheduleValues,
+  noun: "expense" | "invoice" = "expense",
+  /** How many the template has made: one that has made some may have 0 left (it's finished). */
+  alreadyCreated = 0,
+): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s.nextDate))
+    return noun === "invoice" ? "Choose the next issue date." : "Choose the next expense date.";
   if (s.preset === "custom") {
     const n = Number(s.customCount);
     if (!Number.isInteger(n) || n < 1 || n > 366)
@@ -113,7 +147,9 @@ export function scheduleProblem(s: ScheduleValues): string | null {
   }
   if (s.howMany === "count") {
     const n = Number(s.count);
-    if (!Number.isInteger(n) || n < 1 || n > 1000) return "Create between 1 and 1000 expenses.";
+    const min = alreadyCreated > 0 ? 0 : 1;
+    if (!Number.isInteger(n) || n < min || n > 1000)
+      return `Create between ${min} and 1000 ${noun}s.`;
   }
   if (s.howMany === "until") {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(s.endDate)) return "Choose the last date.";
@@ -138,15 +174,22 @@ export function schedulePayload(s: ScheduleValues, alreadyCreated = 0) {
 export function RecurringScheduleFields({
   value,
   onChange,
+  noun = "expense",
+  allowUntil = true,
 }: {
   value: ScheduleValues;
   onChange: (v: ScheduleValues) => void;
+  /** What the schedule creates: "expense" (default) or "invoice". */
+  noun?: "expense" | "invoice";
+  /** Offer "Until a date" (recurring invoice templates stop after a number of invoices instead). */
+  allowUntil?: boolean;
 }) {
+  const Noun = noun === "invoice" ? "Invoice" : "Expense";
   const set = <K extends keyof ScheduleValues>(k: K, v: ScheduleValues[K]) =>
     onChange({ ...value, [k]: v });
   return (
     <div className="form-grid">
-      <Field label="Next Expense Date" required>
+      <Field label={noun === "invoice" ? "Next Issue Date" : "Next Expense Date"} required>
         <DatePicker value={value.nextDate} onChange={(v) => set("nextDate", v)} />
       </Field>
       <Field label="How Often">
@@ -164,15 +207,14 @@ export function RecurringScheduleFields({
       {value.preset === "custom" && (
         <Field label="Repeat Every" full>
           <div style={{ display: "flex", gap: 8 }}>
-            <input
+            <DecimalInput
               className="input"
-              type="number"
-              min={1}
-              max={366}
+              maxDecimals={0}
+              maxIntegerDigits={3}
               aria-label="Repeat every"
               style={{ width: 90 }}
               value={value.customCount}
-              onChange={(e) => set("customCount", e.target.value)}
+              onValueChange={(_, text) => set("customCount", text)}
             />
             <div style={{ flex: 1 }}>
               <Select
@@ -192,26 +234,25 @@ export function RecurringScheduleFields({
           value={value.howMany}
           options={[
             { value: "infinite", label: "Infinite" },
-            { value: "count", label: "A number of expenses" },
-            { value: "until", label: "Until a date" },
+            { value: "count", label: `A number of ${noun}s` },
+            ...(allowUntil ? [{ value: "until", label: "Until a date" }] : []),
           ]}
           onChange={(v) => set("howMany", v as ScheduleValues["howMany"])}
         />
       </Field>
       {value.howMany === "count" && (
-        <Field label="Expenses Remaining">
-          <input
+        <Field label={`${Noun}s Remaining`}>
+          <DecimalInput
             className="input"
-            type="number"
-            min={1}
-            max={1000}
+            maxDecimals={0}
+            maxIntegerDigits={4}
             value={value.count}
-            onChange={(e) => set("count", e.target.value)}
+            onValueChange={(_, text) => set("count", text)}
           />
         </Field>
       )}
       {value.howMany === "until" && (
-        <Field label="Last Expense Date">
+        <Field label={`Last ${Noun} Date`}>
           <DatePicker value={value.endDate} onChange={(v) => set("endDate", v)} />
         </Field>
       )}

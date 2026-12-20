@@ -15,13 +15,36 @@ import { clients, estimates, projects, projectServices, services } from "../../d
 import { createTypedResource, getResource, inTransaction } from "../repositories/resources";
 import { listTeamMembers } from "../services/auth-service";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
-import { billableExpenseLines } from "../../shared/project-expenses";
+import { JSON_LIST_SQL, jsonListParam } from "../../db/sql-lists";
+import {
+  billableExpenseLines,
+  expenseBilledAmount,
+  isUnbilledBillableExpense,
+  unbilledExpenseLines,
+} from "../../shared/project-expenses";
 import type { ProjectExpenseRow } from "../../shared/project-expenses";
 import { seesAllProjects } from "../../shared/roles";
-import { getBusinessProfile } from "../settings-store";
-import { formatMinor, parseMinor } from "../../shared/money";
+import { getBusinessProfile, readSettings } from "../settings-store";
+import { currencyMinor, formatCurrencyMinor } from "../../shared/money";
+import { quoteWording, usesQuotes } from "../../shared/document-i18n";
 import { asClientError, isRecord, stringOrNull } from "./domain-shared";
-import { assertVisible, scopeOf, scopeWriteBody } from "./record-scope";
+import {
+  assertVisible,
+  clientFilterOf,
+  ownExpensesSql,
+  scopeOf,
+  scopeWriteBody,
+} from "./record-scope";
+import {
+  flatProjectBalance,
+  flatProjectsWithoutTime,
+  inTimeInvoiceRange,
+  timeInvoiceRange,
+  valueUnbilledTime,
+} from "../repositories/time-rates";
+import { entryDate } from "../repositories/retainer-usage";
+import { timeInvoiceFormat } from "../../shared/time-entry-times";
+import { addMoney } from "../../shared/business";
 import { OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -96,12 +119,17 @@ type EstimateWithLines = typeof estimates.$inferSelect & {
   discountTotal?: string | null;
 };
 
-/** The estimate's amount before taxes (lines less discount): what a flat-rate project is billed. */
+/**
+ * The estimate's amount before taxes (lines less discount): what a flat-rate project is billed.
+ * `discountTotal` is stored as a negative amount (-100.00), so take its absolute value off.
+ */
 function estimateSubtotal(est: EstimateWithLines): string {
   const lines = Array.isArray(est.lines) ? est.lines : [];
   const minor =
-    lines.reduce((sum, l) => sum + parseMinor(l.amount ?? 0), 0) - parseMinor(est.discountTotal);
-  return formatMinor(Math.max(0, minor));
+    lines.reduce((sum, l) => sum + currencyMinor(l.amount ?? 0, est.currencyCode), 0) -
+    Math.abs(currencyMinor(est.discountTotal, est.currencyCode));
+  // In the estimate's currency's minor units: a KWD estimate keeps its fils (#460).
+  return formatCurrencyMinor(Math.max(0, minor), est.currencyCode);
 }
 
 /** The business's services named on the estimate's lines (case and spacing ignored). */
@@ -133,7 +161,7 @@ function estimateServices(ctx: OpContext, est: EstimateWithLines) {
 
 /** Adds services to a project (the rows the project's Services tab and time tracking read). */
 function addProjectServices(
-  ctx: OpContext,
+  ctx: Pick<OpContext, "db">,
   projectSourceId: string,
   found: Array<typeof services.$inferSelect>,
 ): void {
@@ -189,6 +217,85 @@ function addProjectServices(
 }
 
 /**
+ * The services a project uses (FreshBooks: Projects → project → Services, add or remove services;
+ * Settings → Time Tracking → default services that new projects start with). `serviceIds` in a
+ * project create or update body replaces the project's services. Each must be a service that exists
+ * and isn't deleted. Returns null when the body doesn't send `serviceIds`, else the checked ids.
+ */
+export function takeProjectServiceIds(
+  ctx: Pick<OpContext, "db">,
+  body: Record<string, unknown>,
+): Array<typeof services.$inferSelect> | null {
+  const sent = body.serviceIds ?? body.service_ids;
+  delete body.serviceIds;
+  delete body.service_ids;
+  if (sent === undefined) return null;
+  if (sent !== null && !Array.isArray(sent))
+    throw new OpError(400, "serviceIds must be a list of service ids");
+  const ids = [...new Set((sent ?? []).map((v) => String(v ?? "").trim()).filter(Boolean))];
+  if (ids.length > 500) throw new OpError(400, "A project can have up to 500 services");
+  return ids.map((id) => {
+    const svc = liveService(ctx, id);
+    if (!svc) throw new OpError(400, `Service ${id} doesn't exist or was deleted`);
+    return svc;
+  });
+}
+
+function liveService(ctx: Pick<OpContext, "db">, id: string) {
+  const svc = ctx.db.select().from(services).where(eq(services.sourceId, id)).get();
+  return svc && Number(svc.visibilityState ?? 0) !== 1 ? svc : null;
+}
+
+/** Settings → Time Tracking → Default services for new projects (existing, not deleted). */
+export function defaultProjectServices(
+  ctx: Pick<OpContext, "db">,
+): Array<typeof services.$inferSelect> {
+  const tt = (readSettings(ctx.db) as Record<string, unknown>)["time-tracking"];
+  const ids =
+    isRecord(tt) && Array.isArray(tt.defaultProjectServiceIds) ? tt.defaultProjectServiceIds : [];
+  return [...new Set(ids.map(String))]
+    .map((id) => liveService(ctx, id))
+    .filter((s): s is typeof services.$inferSelect => Boolean(s));
+}
+
+/**
+ * Makes `found` the project's services: rows for services no longer picked are removed, new ones
+ * added, and the project's services list (rawJson.services, services_json) follows.
+ */
+export function setProjectServices(
+  ctx: Pick<OpContext, "db">,
+  projectSourceId: string,
+  found: Array<typeof services.$inferSelect>,
+): void {
+  const project = ctx.db
+    .select()
+    .from(projects)
+    .where(eq(projects.sourceId, projectSourceId))
+    .get();
+  if (!project) return;
+  const keep = new Set(found.map((s) => s.sourceId));
+  const rows = ctx.db
+    .select()
+    .from(projectServices)
+    .where(eq(projectServices.projectSourceId, projectSourceId))
+    .all();
+  for (const row of rows) {
+    if (!keep.has(row.serviceSourceId))
+      ctx.db.delete(projectServices).where(eq(projectServices.id, row.id)).run();
+  }
+  const raw = isRecord(project.rawJson) ? project.rawJson : {};
+  const list = (
+    Array.isArray(raw.services) ? (raw.services as Array<Record<string, unknown>>) : []
+  ).filter((s) => keep.has(String(s.id)));
+  ctx.db
+    .update(projects)
+    .set({ servicesJson: list, rawJson: { ...raw, services: list } })
+    .where(eq(projects.sourceId, projectSourceId))
+    .run();
+  addProjectServices(ctx, projectSourceId, found);
+}
+
+/**
  * Estimates → More Actions → Convert to Project (FreshBooks: choose hourly or flat rate, then
  * Create Project; the estimate's services are assigned to the project), or Assign to Project when
  * `projectSourceId` names an existing project of the estimate's client. The estimate is linked to
@@ -200,10 +307,12 @@ export async function convertEstimateToProject(
   body: Record<string, unknown>,
 ) {
   const est = getResource(ctx.db, "estimates", estimateSourceId) as EstimateWithLines | undefined;
-  if (!est || (est.visibilityState ?? 0) === 1) throw new OpError(404, "Estimate not found");
+  // An English (UK) account says Quote for Estimate (#514, #583).
+  const w = usesQuotes(getBusinessProfile(ctx.db).locale) ? quoteWording : (text: string) => text;
+  if (!est || (est.visibilityState ?? 0) === 1) throw new OpError(404, w("Estimate not found"));
   const clientSourceId = est.clientSourceId;
   if (!clientSourceId)
-    throw new OpError(400, "Add a client to the estimate before converting it to a project");
+    throw new OpError(400, w("Add a client to the estimate before converting it to a project"));
   const number = est.estimateNumber || est.sourceId;
   const targetId = stringOrNull(body.projectSourceId);
 
@@ -216,7 +325,7 @@ export async function convertEstimateToProject(
     if (linked && !projectIsDeleted(linked))
       throw new OpError(
         409,
-        `Estimate ${number} is already part of project ${linked.title ?? ""}`.trim(),
+        `${w("Estimate")} ${number} is already part of project ${linked.title ?? ""}`.trim(),
         {
           code: "already_converted",
           projectSourceId: linked.sourceId,
@@ -237,7 +346,7 @@ export async function convertEstimateToProject(
         assertVisible(ctx, "projects", existing);
         scopeWriteBody(ctx, "projects", {}, existing);
         if (existing.clientSourceId !== clientSourceId)
-          throw new OpError(400, "Choose a project for the estimate's client");
+          throw new OpError(400, w("Choose a project for the estimate's client"));
         id = targetId;
       } else {
         const flat = ["flat_rate", "fixed_price", "flat"].includes(
@@ -248,7 +357,8 @@ export async function convertEstimateToProject(
           ?.trim()
           .slice(0, 200);
         const createBody: Record<string, unknown> = {
-          title: stringOrNull(body.title)?.slice(0, 200) || firstLine || `Estimate ${number}`,
+          title:
+            stringOrNull(body.title)?.slice(0, 200) || firstLine || `${w("Estimate")} ${number}`,
           description: est.description ?? "",
           clientSourceId,
           projectType: flat ? "fixed_price" : "hourly_rate",
@@ -346,11 +456,300 @@ export function projectInvoiceBody(
       `SELECT e.*, c.category AS category_name
        FROM expenses e
        LEFT JOIN expense_categories c ON c.source_id = e.category_source_id
-       WHERE e.project_source_id = ?
+       WHERE e.project_source_id = ?${
+         // Not an expense left with another client (a project moved between currencies, #660):
+         // that client bills it, and this invoice couldn't.
+         project?.clientSourceId
+           ? " AND (e.client_source_id IS NULL OR e.client_source_id = ?)"
+           : ""
+       }
        ORDER BY e.date, e.id`,
     )
-    .all(projectSourceId) as ProjectExpenseRow[];
+    .all(
+      ...(project?.clientSourceId ? [projectSourceId, project.clientSourceId] : [projectSourceId]),
+    ) as ProjectExpenseRow[];
   const { lines, otherCurrency } = billableExpenseLines(rows, projectSourceId, currency);
   out.extraLines = lines;
   return { body: out, expensesAdded: lines.length, expensesOtherCurrency: otherCurrency };
+}
+
+/**
+ * generate_invoice on time picked by client (Time Tracking → Generate Invoice, and the invoice
+ * editor's "Add Unbilled Time & Expenses"): with `includeExpenses`, the client's unbilled billable
+ * expenses in the invoice currency go on the same invoice, with or without a project, as FreshBooks'
+ * "Import Unbilled Time, Expenses and Projects" does
+ * (https://support.freshbooks.com/hc/en-us/articles/231963968). An expense counts as the client's
+ * when it is assigned to the client or to one of the client's projects. A member who only sees their
+ * own expenses only bills those. `dateFrom` / `dateTo` pick the expenses by their date, as they pick
+ * the time.
+ */
+export function clientInvoiceBody(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+): { body: Record<string, unknown>; expensesAdded: number; expensesOtherCurrency: number } {
+  const out: Record<string, unknown> = { ...body };
+  const mode = clientExpenseMode(out);
+  delete out.includeExpenses;
+  const clientSourceId = stringOrNull(out.clientSourceId);
+  if (mode === "none" || !clientSourceId)
+    return { body: out, expensesAdded: 0, expensesOtherCurrency: 0 };
+  const clientCurrency = ctx.db
+    .select({ currencyCode: clients.currencyCode })
+    .from(clients)
+    .where(eq(clients.sourceId, clientSourceId))
+    .get()?.currencyCode;
+  const currency =
+    stringOrNull(out.currencyCode) ||
+    clientCurrency ||
+    getBusinessProfile(ctx.db).currency ||
+    "USD";
+  out.currencyCode = currency;
+  // "projects": only the expenses assigned to the picked project(s), or to any project when no
+  // projects are named (every project picked).
+  const picked = mode === "projects" ? pickedProjectIds(out) : null;
+  if (picked && picked.length === 0)
+    return { body: out, expensesAdded: 0, expensesOtherCurrency: 0 };
+  const projectIds = picked ?? [];
+  const anyProject = mode === "projects" && !picked;
+  const own = ownExpensesSql(ctx, "e");
+  const rows = ctx.sqlite
+    .prepare(
+      `SELECT e.*, c.category AS category_name
+       FROM expenses e
+       LEFT JOIN expense_categories c ON c.source_id = e.category_source_id
+       LEFT JOIN projects p ON p.source_id = e.project_source_id
+       WHERE COALESCE(e.client_source_id, p.client_source_id) = ?${projectIds.length ? ` AND e.project_source_id IN ${JSON_LIST_SQL}` : ""}${anyProject ? " AND e.project_source_id IS NOT NULL AND e.project_source_id <> ''" : ""}${own ? ` AND ${own.clause}` : ""}
+       ORDER BY e.date, e.id`,
+    )
+    .all(
+      clientSourceId,
+      ...(projectIds.length ? [jsonListParam(projectIds)] : []),
+      ...(own?.params ?? []),
+    ) as ProjectExpenseRow[];
+  // The review's date range applies to expenses too, by the expense's date (#242).
+  const range = timeInvoiceRange(out);
+  const inRange =
+    typeof range === "string" ? rows : rows.filter((e) => inTimeInvoiceRange(e.date, range));
+  const { lines, otherCurrency } = unbilledExpenseLines(inRange, currency);
+  const given = Array.isArray(out.extraLines) ? (out.extraLines as unknown[]) : [];
+  out.extraLines = [...given, ...lines];
+  return { body: out, expensesAdded: lines.length, expensesOtherCurrency: otherCurrency };
+}
+
+/**
+ * Which of the client's unbilled expenses go on the invoice, as FreshBooks' review step offers:
+ * "all" (every unbilled billable expense of the client), "projects" (only those assigned to the
+ * picked projects) or "none". `includeExpenses: true` is "projects" when time is picked for one
+ * project, else "all".
+ */
+export type ClientExpenseMode = "all" | "projects" | "none";
+
+function clientExpenseMode(body: Record<string, unknown>): ClientExpenseMode {
+  const v = body.includeExpenses;
+  if (v === "all" || v === "projects" || v === "none") return v;
+  if (v === true) return stringOrNull(body.projectSourceId) ? "projects" : "all";
+  return "none";
+}
+
+/**
+ * The projects picked for the invoice: `projectSourceIds` (review step) or `projectSourceId`; null
+ * when neither is given (every project).
+ */
+function pickedProjectIds(body: Record<string, unknown>): string[] | null {
+  if (Array.isArray(body.projectSourceIds))
+    return [...new Set((body.projectSourceIds as unknown[]).map(String).filter(Boolean))];
+  const one = stringOrNull(body.projectSourceId);
+  return one ? [one] : null;
+}
+
+/** One project's (or, with projectSourceId null, no project's) unbilled time and expenses. */
+export type UnbilledProjectSummary = {
+  projectSourceId: string | null;
+  title: string;
+  seconds: number;
+  amount: number;
+  entries: number;
+  unratedSeconds: number;
+  expenseCount: number;
+  expenseAmount: number;
+};
+
+/** A client's unbilled billable time and expenses, valued as generate_invoice would bill them. */
+export type UnbilledClientSummary = {
+  clientSourceId: string;
+  /** The client's name, for clients the list doesn't show (archived). */
+  clientName: string;
+  /** Archived (or deleted): not in the active client list, but its time can still be billed. */
+  archived: boolean;
+  currencyCode: string;
+  seconds: number;
+  amount: number;
+  entries: number;
+  unratedSeconds: number;
+  expenseCount: number;
+  expenseAmount: number;
+  /** Unbilled billable expenses in another currency than the client's (can't go on the invoice). */
+  expensesOtherCurrency: number;
+  projects: UnbilledProjectSummary[];
+};
+
+/**
+ * Time Tracking → Generate Invoice, the client step: each client with unbilled billable time or
+ * expenses, the time valued with the same rate rule as generate_invoice (project, service or team
+ * member rate, flat-rate projects once) and the expenses with their markup in the client's currency.
+ * FreshBooks: "Select your Client, any unbilled hours will show up next to their name"
+ * (https://support.freshbooks.com/hc/en-us/articles/227602308). Only clients the member's Client
+ * Access lets them see, and only their own expenses for members who see only their own.
+ * `dateFrom` / `dateTo` narrow the time and expenses to the review's date range (a flat-rate project
+ * with no time isn't dated, so it stays), and `format` values the time as that invoice format rounds
+ * it (detailed per entry; grouped and simple per line).
+ */
+export function unbilledByClient(
+  ctx: OpContext,
+  opts: Record<string, unknown> = {},
+): UnbilledClientSummary[] {
+  const allow = clientFilterOf(ctx) ?? (() => true);
+  const base = getBusinessProfile(ctx.db).currency || "USD";
+  const range = timeInvoiceRange(opts);
+  if (typeof range === "string") throw new OpError(400, range);
+  const format = opts.format === undefined ? "detailed" : timeInvoiceFormat(opts.format);
+  if (!format) throw new OpError(400, "Invoice format must be detailed, grouped or simple");
+  const clientRows = ctx.db
+    .select({
+      sourceId: clients.sourceId,
+      currencyCode: clients.currencyCode,
+      organization: clients.organization,
+      firstName: clients.firstName,
+      lastName: clients.lastName,
+      email: clients.email,
+      visibilityState: clients.visibilityState,
+    })
+    .from(clients)
+    .all();
+  const currencyOf = new Map(clientRows.map((c) => [c.sourceId, c.currencyCode || base]));
+  const clientById = new Map(clientRows.map((c) => [c.sourceId, c]));
+  const projectRows = ctx.db
+    .select({
+      sourceId: projects.sourceId,
+      title: projects.title,
+      clientSourceId: projects.clientSourceId,
+    })
+    .from(projects)
+    .all();
+  const projectById = new Map(projectRows.map((p) => [p.sourceId, p]));
+
+  const out = new Map<string, UnbilledClientSummary>();
+  const clientEntry = (clientSourceId: string) => {
+    let c = out.get(clientSourceId);
+    if (!c) {
+      const row = clientById.get(clientSourceId);
+      c = {
+        clientSourceId,
+        clientName:
+          row?.organization ||
+          [row?.firstName, row?.lastName].filter(Boolean).join(" ") ||
+          row?.email ||
+          "",
+        archived: Number(row?.visibilityState ?? 0) !== 0,
+        currencyCode: currencyOf.get(clientSourceId) ?? base,
+        seconds: 0,
+        amount: 0,
+        entries: 0,
+        unratedSeconds: 0,
+        expenseCount: 0,
+        expenseAmount: 0,
+        expensesOtherCurrency: 0,
+        projects: [],
+      };
+      out.set(clientSourceId, c);
+    }
+    return c;
+  };
+  const projectEntry = (c: UnbilledClientSummary, projectSourceId: string | null) => {
+    let p = c.projects.find((x) => x.projectSourceId === projectSourceId);
+    if (!p) {
+      p = {
+        projectSourceId,
+        title: projectSourceId ? (projectById.get(projectSourceId)?.title ?? "") : "",
+        seconds: 0,
+        amount: 0,
+        entries: 0,
+        unratedSeconds: 0,
+        expenseCount: 0,
+        expenseAmount: 0,
+      };
+      c.projects.push(p);
+    }
+    return p;
+  };
+
+  // Time, keyed by client and project (the client is the entry's, else its project's).
+  const SEP = "\u0000";
+  const { byProject } = valueUnbilledTime(
+    ctx.db,
+    (te) => inTimeInvoiceRange(entryDate(te), range),
+    (te, rates) =>
+      `${te.clientSourceId ?? rates.project(te.projectSourceId)?.clientSourceId ?? ""}${SEP}${te.projectSourceId ?? ""}`,
+    format,
+  );
+  for (const [key, v] of byProject) {
+    const [clientSourceId, projectSourceId] = key.split(SEP);
+    if (!clientSourceId || !allow(clientSourceId)) continue;
+    const c = clientEntry(clientSourceId);
+    const p = projectEntry(c, projectSourceId || null);
+    p.seconds += v.seconds;
+    p.amount = addMoney(p.amount, v.amount);
+    p.entries += v.entries;
+    p.unratedSeconds += v.unratedSeconds;
+    c.seconds += v.seconds;
+    c.amount = addMoney(c.amount, v.amount);
+    c.entries += v.entries;
+    c.unratedSeconds += v.unratedSeconds;
+  }
+
+  // Flat-rate projects with a price and no unbilled time still bill their price once (#242).
+  for (const proj of flatProjectsWithoutTime(ctx.db)) {
+    if (!proj.clientSourceId || !allow(proj.clientSourceId)) continue;
+    const c = clientEntry(proj.clientSourceId);
+    const amount = flatProjectBalance(proj, c.currencyCode);
+    const p = projectEntry(c, proj.sourceId);
+    p.amount = addMoney(p.amount, amount);
+    c.amount = addMoney(c.amount, amount);
+  }
+
+  // Expenses assigned to the client or to one of the client's projects, as clientInvoiceBody bills.
+  const own = ownExpensesSql(ctx, "e");
+  const rows = ctx.sqlite
+    .prepare(
+      `SELECT e.*, COALESCE(e.client_source_id, p.client_source_id) AS bill_client_id
+       FROM expenses e
+       LEFT JOIN projects p ON p.source_id = e.project_source_id
+       WHERE COALESCE(e.client_source_id, p.client_source_id) IS NOT NULL
+         AND e.billable = 1${own ? ` AND ${own.clause}` : ""}
+       ORDER BY e.date, e.id`,
+    )
+    .all(...(own?.params ?? [])) as Array<ProjectExpenseRow & { bill_client_id: string }>;
+  for (const e of rows) {
+    if (!isUnbilledBillableExpense(e) || !allow(e.bill_client_id)) continue;
+    if (!inTimeInvoiceRange(e.date, range)) continue;
+    const c = clientEntry(e.bill_client_id);
+    if (String(e.currency_code ?? c.currencyCode).toUpperCase() !== c.currencyCode.toUpperCase()) {
+      c.expensesOtherCurrency += 1;
+      continue;
+    }
+    const amount = expenseBilledAmount(e, c.currencyCode);
+    const p = projectEntry(c, e.project_source_id ? String(e.project_source_id) : null);
+    p.expenseCount += 1;
+    p.expenseAmount = addMoney(p.expenseAmount, amount);
+    c.expenseCount += 1;
+    c.expenseAmount = addMoney(c.expenseAmount, amount);
+  }
+
+  for (const c of out.values())
+    c.projects.sort(
+      (a, b) =>
+        Number(a.projectSourceId === null) - Number(b.projectSourceId === null) ||
+        a.title.localeCompare(b.title),
+    );
+  return [...out.values()].filter((c) => c.entries > 0 || c.expenseCount > 0 || c.amount > 0);
 }

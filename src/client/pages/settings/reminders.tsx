@@ -18,8 +18,12 @@ import type { RemindersSettings as Settings } from "../../../shared/late-payment
 
 const heading = (title: string, desc?: string) => (
   <>
-    <h3 style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: "0 0 4px" }}>{title}</h3>
-    {desc ? <p style={{ fontSize: 13, color: "#556b82", margin: "0 0 14px" }}>{desc}</p> : null}
+    <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text)", margin: "0 0 4px" }}>
+      {title}
+    </h3>
+    {desc ? (
+      <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 14px" }}>{desc}</p>
+    ) : null}
   </>
 );
 
@@ -60,12 +64,13 @@ export function RemindersSettings() {
           "Up to three emails to clients about unpaid invoices, each a number of days before or after the due date. Drafts and paid invoices never get one. These are the defaults for new invoices; set them for one client on the client, or for one invoice in the invoice editor.",
         )}
         <ReminderRowsEditor
+          showMessages
           value={form.reminders}
           onChange={(reminders) => setForm({ ...form, reminders })}
         />
       </div>
 
-      <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+      <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
       <div>
         {heading(
@@ -101,7 +106,7 @@ export function RemindersSettings() {
         </button>
       </div>
 
-      <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+      <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
       <div>
         {heading(

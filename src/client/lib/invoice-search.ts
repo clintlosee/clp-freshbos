@@ -5,21 +5,28 @@
  *   /invoices?bucket=overdue&currency=EUR
  *   /invoices?aging=31-60&currency=EUR
  *   /invoices?status=draft&client=<clientSourceId>&from=2026-01-01&to=2026-03-31
+ *   /invoices?q=acme&sort=amount&dir=asc&page=3&per=15&cur=EUR&view=archived
+ *
+ * The table's search, sort, page and page size (q, sort, dir, page, per) are ListTable's
+ * (src/client/components/kit/list-url-state.ts), so Back from an invoice brings the list back.
  */
+import { AGING_RANGES } from "../../shared/receivables";
+import type { AgingKey } from "../../shared/receivables";
+import { validateListUrlState } from "../components/kit/list-url-state";
+import type { ListUrlState } from "../components/kit/list-url-state";
+
+// The aging ranges live with the receivables rule (src/shared/receivables.ts).
+export { AGING_RANGES, agingRangeFor } from "../../shared/receivables";
+export type { AgingKey } from "../../shared/receivables";
 
 export const INVOICE_BUCKETS = ["overdue", "outstanding", "draft"] as const;
 export type InvoiceBucket = (typeof INVOICE_BUCKETS)[number];
 
-/** Days-overdue ranges shared by the dashboard's aging widget and the invoices filter. */
-export const AGING_RANGES = [
-  { key: "1-30", label: "1-30 Days", min: 1, max: 30 },
-  { key: "31-60", label: "31-60 Days", min: 31, max: 60 },
-  { key: "61-90", label: "61-90 Days", min: 61, max: 90 },
-  { key: "91+", label: "91+ Days", min: 91, max: Number.POSITIVE_INFINITY },
-] as const;
-export type AgingKey = (typeof AGING_RANGES)[number]["key"];
-
-export type InvoiceListSearch = {
+export type InvoiceListSearch = Omit<ListUrlState, "view"> & {
+  /** The archived or deleted invoices instead of the active ones. */
+  view?: "archived" | "deleted";
+  /** Advanced Search → Currency: only invoices in this currency (not the cards' `currency`). */
+  cur?: string;
   /** KPI bucket. Scoped to `currency` (the KPI currency). */
   bucket?: InvoiceBucket;
   /** Outstanding invoices that are this many days past due. Scoped to `currency`. */
@@ -34,6 +41,8 @@ export type InvoiceListSearch = {
   from?: string;
   /** Created on or before (YYYY-MM-DD). */
   to?: string;
+  /** Recurring template source id: the invoices it made ("View invoices from this template"). */
+  template?: string;
 };
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -48,7 +57,9 @@ function str(value: unknown, max = 100): string | undefined {
 
 /** Keeps only well-formed params; anything else is dropped rather than rejected. */
 export function validateInvoiceListSearch(search: Record<string, unknown>): InvoiceListSearch {
-  const out: InvoiceListSearch = {};
+  const out: InvoiceListSearch = { ...validateListUrlState(search) };
+  const cur = str(search.cur);
+  if (cur && CURRENCY.test(cur)) out.cur = cur.toUpperCase();
   const bucket = str(search.bucket);
   if (bucket && (INVOICE_BUCKETS as readonly string[]).includes(bucket))
     out.bucket = bucket as InvoiceBucket;
@@ -64,11 +75,29 @@ export function validateInvoiceListSearch(search: Record<string, unknown>): Invo
   if (from && ISO_DATE.test(from)) out.from = from;
   const to = str(search.to);
   if (to && ISO_DATE.test(to)) out.to = to;
+  const template = str(search.template);
+  if (template) out.template = template;
   return out;
 }
 
-/** The aging range a number of days overdue falls in, or null when it is not overdue. */
-export function agingRangeFor(daysOverdue: number): AgingKey | null {
-  if (!(daysOverdue > 0)) return null;
-  return AGING_RANGES.find((r) => daysOverdue >= r.min && daysOverdue <= r.max)?.key ?? null;
+/** The invoices a recurring template made (`template` search param), or every row without one. */
+export function invoicesFromTemplate<T extends { recurringProfileSourceId?: string | null }>(
+  rows: T[],
+  template: string | undefined,
+): T[] {
+  return template ? rows.filter((r) => r.recurringProfileSourceId === template) : rows;
+}
+
+/**
+ * How the list names the template it's filtered to: its number and client ("0000003 · Acme Inc."),
+ * else its description, else the id while it loads.
+ */
+export function templateFilterLabel(
+  template: string,
+  tpl: { profileNumber?: string | null; description?: string | null } | null | undefined,
+  clientName?: string | null,
+): string {
+  const number = tpl?.profileNumber || template;
+  const detail = clientName || tpl?.description || "";
+  return detail ? `${number} · ${detail}` : number;
 }

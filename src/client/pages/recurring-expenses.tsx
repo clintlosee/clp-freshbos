@@ -94,7 +94,7 @@ export function RecurringExpensesPage() {
       render: (r) => (
         <div style={{ minWidth: 0 }}>
           <div className="ui-cell-primary">{r.vendor || "—"}</div>
-          <div className="ui-cell-sub">{r.categoryName || "Uncategorized"}</div>
+          <div className="ui-cell-sub">{r.categoryName || "Uncategorized Expenses"}</div>
           {r.staffName ? <div className="ui-cell-sub">{r.staffName}</div> : null}
         </div>
       ),
@@ -148,7 +148,7 @@ export function RecurringExpensesPage() {
             </div>
             <StatusBadge status={STATUS_LABELS[r.status] ?? r.status} />
             {r.lastError ? (
-              <div className="ui-cell-sub" style={{ color: "#b91c1c", maxWidth: 220 }}>
+              <div className="ui-cell-sub" style={{ color: "var(--danger-text)", maxWidth: 220 }}>
                 {r.lastError}
               </div>
             ) : null}
@@ -188,7 +188,7 @@ export function RecurringExpensesPage() {
           <button
             type="button"
             className="btn primary"
-            onClick={() => navigate({ to: "/expenses/new", search: { recurring: "1" } as never })}
+            onClick={() => navigate({ to: "/expenses/new", search: { recurring: true } })}
           >
             <Plus size={15} /> New Recurring Expense
           </button>
@@ -207,9 +207,11 @@ export function RecurringExpensesPage() {
         columns={columns}
         rowKey={(r) => r.sourceId}
         loading={list.isLoading}
+        loadError={list.data ? undefined : list.error}
+        onRetry={() => void list.refetch()}
         onRowClick={edit}
         onEditRow={edit}
-        onQuickAdd={() => navigate({ to: "/expenses/new", search: { recurring: "1" } as never })}
+        onQuickAdd={() => navigate({ to: "/expenses/new", search: { recurring: true } })}
         quickAddTitle="New Recurring Expense"
         searchPlaceholder="Search recurring expenses"
         filterPredicate={(r, q) =>

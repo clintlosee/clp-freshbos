@@ -10,6 +10,7 @@ import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { autobillRetries, clients, invoices } from "../../db/schema";
 import { retryAutoBillNow, RetryError } from "../payments/autobill-retries";
+import { savedChargesPendingAt } from "../payments/saved-charge-reconcile";
 import {
   autoBillStateOf,
   cardLabel,
@@ -18,7 +19,9 @@ import {
   getSavedCard,
   savedCardDto,
 } from "../payments/saved-cards";
+import { hasVerifyingSetup } from "../payments/card-setup";
 import { detachStripePaymentMethod } from "../stripe";
+import { lastCardRequestAt } from "./card-setup";
 import { sessionOf } from "./domain-shared";
 import { getStripeCheckoutConfig, getStripeConfig, getStripeStatus } from "./public-shared";
 import { assertVisible } from "./record-scope";
@@ -40,12 +43,21 @@ export const get = defineOp({
   run: (ctx, { sourceId }) => {
     requireClient(ctx, sourceId);
     const card = getSavedCard(ctx.db, sourceId);
+    const client = ctx.db.select().from(clients).where(eq(clients.sourceId, sourceId)).get();
     return {
       ok: true as const,
       data: card ? savedCardDto(card) : null,
       autoBill: {
         enabled: clientUsesAutoBill(ctx.db, sourceId),
         stripeReady: getStripeStatus(ctx).ready,
+      },
+      cardRequest: {
+        /** When "Request card details" was last emailed to the client. */
+        requestedAt: lastCardRequestAt(ctx, sourceId),
+        /** The client has an email address to send it to. */
+        hasEmail: Boolean(client?.email?.trim()),
+        /** A bank account the client added is waiting for Stripe to verify it. */
+        verifying: hasVerifyingSetup(ctx.db, sourceId),
       },
     };
   },
@@ -113,6 +125,11 @@ function autoPayDto(ctx: OpContext, sourceId: string) {
     retryAt: state.status === "retrying" ? (scheduled?.dueAt ?? state.retryAt ?? null) : null,
     at: state.at,
     canRetry: state.status === "failed" || state.status === "retrying",
+    // What Retry payment charges now: the client's saved card, which may have changed since.
+    savedMethod: (() => {
+      const card = getSavedCard(ctx.db, inv.clientSourceId);
+      return card ? cardLabel(card) : null;
+    })(),
   };
 }
 
@@ -145,6 +162,9 @@ export const retryAutoPay = defineOp({
         err instanceof Error ? err.message : "The payment couldn't be retried",
       );
     }
+    // A charge whose answer was lost: the alarm asks Stripe about it (saved-charge-reconcile.ts).
+    const reconcileAt = savedChargesPendingAt(ctx.db);
+    if (reconcileAt !== null) await ctx.services.scheduleAlarm?.(reconcileAt);
     ctx.services.recordEvent("invoice.autobill_retry_requested", "domain-api", {
       userSourceId: sessionOf(ctx).userSourceId,
       invoiceSourceId: sourceId,

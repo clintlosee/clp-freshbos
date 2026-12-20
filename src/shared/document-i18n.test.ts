@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  proposalSectionTitle,
   DOCUMENT_LANGUAGES,
   DOCUMENT_LANGUAGE_NAMES,
   DOCUMENT_STRINGS,
+  defaultClientEmail,
   defaultDocumentEmail,
   documentEmailAmount,
   documentTranslator,
@@ -76,6 +78,15 @@ describe("document translations", () => {
     expect(documentTranslator("ja")("invoice")).toBe("Invoice");
     expect(documentTranslator(null)("invoice")).toBe("Invoice");
   });
+
+  it('elides French "de" before a name that starts with a vowel', () => {
+    const fr = documentTranslator("fr");
+    expect(fr("yourDocumentsFrom", { business: "Acme Studio" })).toBe(
+      "Vos documents d'Acme Studio",
+    );
+    expect(fr("yourDocumentsFrom", { business: "Globex" })).toBe("Vos documents de Globex");
+    expect(documentTranslator("es")("invoice")).not.toContain("d'");
+  });
 });
 
 describe("normalizeDocumentLanguage", () => {
@@ -119,6 +130,8 @@ describe("resolveDocumentLocale", () => {
     expect(resolveDocumentLocale({ clientLanguage: "en", businessLocale: "en-GB" })).toEqual({
       language: "en",
       locale: "en-GB",
+      // An English (UK) account says Quote for Estimate (#514).
+      quotes: true,
     });
   });
 
@@ -156,6 +169,19 @@ describe("defaultDocumentEmail", () => {
     expect(fr.message).toBe(
       "Bonjour Jane,\n\nVeuillez trouver votre facture 0042.\nMontant dû : 100,00 €\n\nMerci de votre confiance !\n\nCordialement,\nAcme Inc.",
     );
+  });
+
+  it("says the deposit due under the amount due on an invoice", () => {
+    const en = defaultDocumentEmail({
+      language: "en",
+      kind: "invoice",
+      number: "0042",
+      amount: "$1,000.00 USD",
+      deposit: "$300.00 USD",
+    });
+    expect(en.message).toContain("Amount Due: $1,000.00 USD\nDeposit Due: $300.00 USD\n");
+    const est = defaultDocumentEmail({ kind: "estimate", amount: "$1.00", deposit: "$1.00" });
+    expect(est.message).not.toContain("Deposit");
   });
 
   it("writes the built-in email in Greek and Russian", () => {
@@ -218,5 +244,49 @@ describe("documentEmailAmount", () => {
       fallback: "$1,000.00 USD",
     });
     expect(en).toBe("$1,000.00 USD");
+  });
+});
+
+describe("proposalSectionTitle", () => {
+  it("translates a section's default English title, and keeps a title the owner typed", () => {
+    const fr = documentTranslator("fr");
+    expect(proposalSectionTitle({ title: "Overview", type: "overview" }, fr)).toBe("Aperçu");
+    expect(proposalSectionTitle({ title: "Scope of Work", type: "scope" }, fr)).toBe("Périmètre");
+    expect(proposalSectionTitle({ title: "Timeline", type: "timeline" }, fr)).toBe("Calendrier");
+    expect(proposalSectionTitle({ title: "Notre approche", type: "overview" }, fr)).toBe(
+      "Notre approche",
+    );
+    expect(proposalSectionTitle({ title: "Overview", type: "custom" }, fr)).toBe("Overview");
+    expect(proposalSectionTitle({ title: "", type: "overview" }, fr)).toBe("Détails");
+    expect(
+      proposalSectionTitle({ title: "Overview", type: "overview" }, documentTranslator("en")),
+    ).toBe("Overview");
+  });
+});
+
+describe("Receipt for one payment of several invoices (#766)", () => {
+  it("is plural to the end, in every language", () => {
+    for (const language of DOCUMENT_LANGUAGES) {
+      const many = defaultClientEmail({
+        language,
+        kind: "payment_receipt",
+        paidInFull: true,
+        manyInvoices: true,
+      });
+      const one = defaultClientEmail({ language, kind: "payment_receipt", paidInFull: true });
+      const t = DOCUMENT_STRINGS[language];
+      expect(many.body).toContain(t.receiptPaidInFullMany);
+      expect(many.body).toContain(t.receiptViewMany.replace("{link}", "{{link}}"));
+      expect(one.body).toContain(t.receiptPaidInFull);
+    }
+    const en = defaultClientEmail({
+      language: "en",
+      kind: "payment_receipt",
+      paidInFull: true,
+      manyInvoices: true,
+    });
+    expect(en.body).toContain("These invoices are now paid in full.");
+    expect(en.body).toContain("View your invoices: {{link}}");
+    expect(en.body).not.toContain("The invoice is now paid in full.");
   });
 });

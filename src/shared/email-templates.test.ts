@@ -77,6 +77,8 @@ describe("built-in client emails", () => {
       "refund",
       "comment_reply",
       "portal_invite",
+      "project_invite",
+      "card_request",
     ] as const;
     for (const kind of kinds) {
       const documented = new Set(
@@ -87,6 +89,31 @@ describe("built-in client emails", () => {
         for (const m of `${subject}\n${body}`.matchAll(/\{\{(\w+)\}\}/g))
           expect(documented, `${kind} ${language}: {{${m[1]}}}`).toContain(m[1]);
       }
+    }
+  });
+});
+
+describe("refund of one charge for several invoices (#834)", () => {
+  it("says invoices, in every language", () => {
+    const one = defaultClientEmail({ language: "en", kind: "refund", refundOf: "invoice" });
+    const many = defaultClientEmail({
+      language: "en",
+      kind: "refund",
+      refundOf: "invoice",
+      manyInvoices: true,
+    });
+    expect(one.body).toContain("for invoice {{invoice_number}}");
+    expect(many.body).toContain("for invoices {{invoice_number}}");
+    for (const language of DOCUMENT_LANGUAGES) {
+      const a = defaultClientEmail({ language, kind: "refund", refundOf: "invoice" }).body;
+      const b = defaultClientEmail({
+        language,
+        kind: "refund",
+        refundOf: "invoice",
+        manyInvoices: true,
+      }).body;
+      expect(b, language).toContain("{{invoice_number}}");
+      expect(b, language).not.toBe(a);
     }
   });
 });

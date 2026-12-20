@@ -5,7 +5,8 @@
  *
  * Records outside a member's scope answer 404 (not 403), so IDs of other people's records leak nothing.
  */
-import { eq, inArray } from "drizzle-orm";
+import { eq } from "drizzle-orm";
+import { JSON_LIST_SQL, inJsonArray, jsonListParam } from "../../db/sql-lists";
 import { projects, users } from "../../db/schema";
 import {
   canSeeProject,
@@ -22,6 +23,12 @@ import {
   SCOPED_RESOURCES,
 } from "../services/record-scope";
 import type { ClientParentTable, RecordScope } from "../services/record-scope";
+import {
+  isAccountEmailType,
+  redactDocumentLinks,
+  sentEmailModuleAllows,
+} from "../../shared/account-emails";
+import { listTeamMembers } from "../services/auth-service";
 import { sessionOf } from "./domain-shared";
 import { OpError } from "./types";
 import type { OpContext } from "./types";
@@ -39,7 +46,7 @@ export function scopeOf(ctx: OpContext): RecordScope {
     ? ctx.db
         .select({ sourceId: projects.sourceId })
         .from(projects)
-        .where(inArray(projects.projectManagerId, ownerIds))
+        .where(inJsonArray(projects.projectManagerId, ownerIds))
         .all()
         .map((p) => p.sourceId)
     : [];
@@ -68,16 +75,21 @@ function expenseOwnedLookup(ctx: OpContext, scope: RecordScope) {
 export function relatedClientIds(ctx: OpContext, scope: RecordScope): Set<string> {
   const owners = [...scope.ownerIds];
   const projects = [...scope.assignedProjectIds, ...scope.managedProjectIds];
-  const ph = (values: unknown[]) => values.map(() => "?").join(", ") || "NULL";
+  // Each list is one JSON parameter: Durable Object SQLite allows 100 bound parameters per statement.
   const rows = ctx.sqlite
     .prepare(
-      `SELECT client_source_id AS id FROM projects WHERE source_id IN (${ph(projects)})
-       UNION SELECT client_source_id FROM time_entries WHERE identity_source_id IN (${ph(owners)})
+      `SELECT client_source_id AS id FROM projects WHERE source_id IN ${JSON_LIST_SQL}
+       UNION SELECT client_source_id FROM time_entries WHERE identity_source_id IN ${JSON_LIST_SQL}
        UNION SELECT p.client_source_id FROM time_entries t JOIN projects p ON p.source_id = t.project_source_id
-         WHERE t.identity_source_id IN (${ph(owners)})
-       UNION SELECT client_source_id FROM expenses WHERE staff_source_id IN (${ph(owners)})`,
+         WHERE t.identity_source_id IN ${JSON_LIST_SQL}
+       UNION SELECT client_source_id FROM expenses WHERE staff_source_id IN ${JSON_LIST_SQL}`,
     )
-    .all(...projects, ...owners, ...owners, ...owners) as Array<{ id: string | null }>;
+    .all(
+      jsonListParam(projects),
+      jsonListParam(owners),
+      jsonListParam(owners),
+      jsonListParam(owners),
+    ) as Array<{ id: string | null }>;
   return new Set(rows.map((r) => r.id).filter((id): id is string => Boolean(id)));
 }
 
@@ -152,8 +164,45 @@ export function clientFilterOf(
   return (clientSourceId) => clientAllowed(scope, clientSourceId);
 }
 
+/**
+ * Invite, password reset and sign-in emails (src/shared/account-emails.ts) are shown only to
+ * owners: they're about who can get into the account, whatever module the member can see.
+ * Agreement emails (#361) need the module agreements sit in (Estimates), as /api/agreements does:
+ * they carry the agreement's title, its signers and its text.
+ */
+export function canSeeSentEmail(ctx: OpContext, row: unknown): boolean {
+  if (!ctx.session || ctx.session.member.role === "owner") return true;
+  if (!isRecord(row)) return false;
+  const type = String(row.entityType ?? row.entity_type ?? "") || null;
+  if (isAccountEmailType(type)) return false;
+  // Every other email needs the module of the document it belongs to (sentEmailModuleAllows):
+  // invoice emails need Invoices, whichever page lists them (Clients → Sent Emails included).
+  return sentEmailModuleAllows(type, ctx.session.member.permissions.modules);
+}
+
+/**
+ * A sent email as this member may read it: links in its body that open a document they can't see
+ * without signing in are removed (redactDocumentLinks). Owners see it as stored.
+ */
+export function visibleSentEmail<T>(ctx: OpContext, row: T): T {
+  if (!ctx.session || ctx.session.member.role === "owner" || !isRecord(row)) return row;
+  const modules = ctx.session.member.permissions.modules;
+  const out: Record<string, unknown> = { ...row };
+  for (const k of ["body", "bodyHtml", "body_html", "message", "previewUrl", "preview_url"])
+    if (typeof out[k] === "string") out[k] = redactDocumentLinks(out[k] as string, modules);
+  if (isRecord(out.rawJson)) {
+    const raw: Record<string, unknown> = { ...out.rawJson };
+    for (const k of ["body", "message", "body_html", "bodyHtml"])
+      if (typeof raw[k] === "string") raw[k] = redactDocumentLinks(raw[k] as string, modules);
+    out.rawJson = raw;
+  }
+  return out as T;
+}
+
 /** Drops the rows of `resource` the member may not see. */
 export function filterVisible<T>(ctx: OpContext, resource: string, rows: T): T {
+  if (resource === "sentEmails" && Array.isArray(rows))
+    rows = rows.filter((row) => canSeeSentEmail(ctx, row)) as T;
   if (!SCOPED_RESOURCES.has(resource) || !Array.isArray(rows)) return rows;
   const scope = scopeOf(ctx);
   if (isUnscoped(scope)) return rows;
@@ -167,8 +216,39 @@ export function filterVisible<T>(ctx: OpContext, resource: string, rows: T): T {
   ) as T;
 }
 
+/**
+ * A delete by a member without Delete Records: allowed only for their own time entry, or their own
+ * expense that isn't on an invoice (FreshBooks: employees manage only their own time and expenses). Every
+ * other delete needs the capability. The API check lets these requests through to here
+ * (OWN_WORK_DELETE in src/shared/api-permissions.ts).
+ */
+export function assertMayDelete(ctx: OpContext, resource: string, row: unknown): void {
+  const perms = ctx.session?.member.permissions;
+  if (!perms || perms.capabilities.canDeleteRecords) return;
+  const denied = new OpError(
+    403,
+    `Role '${perms.role}' does not have permission to delete records`,
+  );
+  if (!isRecord(row)) throw denied;
+  const scope = scopeOf(ctx);
+  if (resource === "timeEntries") {
+    // Billed time is refused by the delete itself (409), for every role.
+    if (!isOwnTimeEntry(scope, row)) throw denied;
+    return;
+  }
+  if (resource === "expenses") {
+    const staff = row.staffSourceId ?? row.staff_source_id;
+    if (staff === null || staff === undefined || !scope.ownerIds.has(String(staff))) throw denied;
+    if (Number(row.status) === 2 || row.invoiceSourceId || row.invoice_source_id)
+      throw new OpError(409, "This expense is on an invoice, so it can't be deleted");
+    return;
+  }
+  throw denied;
+}
+
 /** 404 when the record exists but is outside the member's scope. */
 export function assertVisible(ctx: OpContext, resource: string, row: unknown): void {
+  if (resource === "sentEmails" && !canSeeSentEmail(ctx, row)) throw new OpError(404, "Not found");
   if (!SCOPED_RESOURCES.has(resource) || !row || typeof row !== "object") return;
   const scope = scopeOf(ctx);
   if (isUnscoped(scope)) return;
@@ -192,7 +272,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function bodyValue(body: Record<string, unknown>, ...keys: string[]): string | null | undefined {
   for (const k of keys) {
-    if (body[k] !== undefined) return body[k] === null || body[k] === "" ? null : String(body[k]);
+    // Trimmed, as the writes read ids: an id with spaces around it is checked as the record it names.
+    if (body[k] !== undefined) return body[k] === null ? null : String(body[k]).trim() || null;
   }
   return undefined;
 }
@@ -202,8 +283,8 @@ function bodyValue(body: Record<string, unknown>, ...keys: string[]): string | n
  * - members limited to their own time see only their own entries, so they can't log time for
  *   someone else: the entry is always theirs.
  * - members who see only their assigned projects can only log time on those (an entry already on a
- *   project they've since been taken off may keep it) and can't add projects; contractors can't
- *   change projects at all.
+ *   project they've since been taken off may keep it), and can't add projects or change their
+ *   settings unless they manage the project (#681).
  * - child rows of an expense (taxes, attachments) need the expense to be in scope.
  * `existing` is the record being changed (omitted for a create). Returns the body to use.
  */
@@ -215,6 +296,7 @@ export function scopeWriteBody(
 ): Record<string, unknown> {
   if (!SCOPED_RESOURCES.has(resource)) return body;
   const scope = scopeOf(ctx);
+  if (resource === "timeEntries") assertTimeEntryMember(ctx, scope, body, existing);
   if (isUnscoped(scope)) return body;
   // The repository also accepts the body wrapped as { time_entry: {...} }: check what it will use.
   const wrapped = resource === "timeEntries" && isRecord(body.time_entry);
@@ -231,13 +313,6 @@ export function scopeWriteBody(
         : undefined
       : bodyValue(out, "projectSourceId", "project_source_id", "project_id");
   const manages = Boolean(managedTarget && scope.managedProjectIds.has(managedTarget));
-  if (
-    (resource === "projects" || resource === "projectServices") &&
-    scope.projectsReadOnly &&
-    !manages
-  ) {
-    throw new OpError(403, "Your role can view its assigned projects but not change them");
-  }
   if (resource === "projects" && scope.projects === "assigned" && !existing) {
     throw new OpError(
       403,
@@ -248,6 +323,22 @@ export function scopeWriteBody(
     const projectId = bodyValue(out, "projectSourceId", "project_source_id", "project_id");
     if (projectId && !canSeeProject(scope, projectId)) throw new OpError(404, "Project not found");
   }
+  // Members who see only their assigned projects (employees, contractors) view them and track time
+  // on them; the project's rate, billing method, client, services and archiving are for owners,
+  // admins and managers, or the project's own manager (FreshBooks; #681). Comments and files have
+  // their own endpoints.
+  if (
+    (resource === "projects" || resource === "projectServices") &&
+    (scope.projectsReadOnly || scope.projects === "assigned") &&
+    !manages
+  ) {
+    throw new OpError(
+      403,
+      scope.projectsReadOnly
+        ? "Your role can view its assigned projects but not change them"
+        : "Your role can view its projects and track time on them; an owner, admin or manager changes their settings",
+    );
+  }
 
   if (READ_ONLY_CLIENT_RESOURCES.has(resource) && scope.clients === "related") {
     throw new OpError(403, "Your role can view the clients you work with but not change them");
@@ -255,9 +346,10 @@ export function scopeWriteBody(
 
   if (resource === "timeEntries") {
     if (scope.timeEntries === "own") {
+      // assertTimeEntryMember refused anyone else's id: their own entry stays theirs, and a
+      // project manager changing a team member's entry leaves it that member's.
       delete out.identity_id;
-      if (isRecord(existing) && !isOwnTimeEntry(scope, existing)) {
-        // A project manager changing a team member's entry: it stays that member's.
+      if (isRecord(existing)) {
         delete out.identitySourceId;
       } else {
         out.identitySourceId = scope.userSourceId;
@@ -282,6 +374,49 @@ export function scopeWriteBody(
     assertClientRefsVisible(ctx, out, { scope, skipClient: resource === "clients" });
 
   return out;
+}
+
+/**
+ * Who a time entry is logged for (FreshBooks: owners, admins and managers log and edit time for
+ * their team, https://support.freshbooks.com/hc/en-us/articles/360004025971, "except contractors,
+ * who can only edit their own time", https://support.freshbooks.com/hc/en-us/articles/115002137288):
+ * - members limited to their own time can only name themselves: anyone else is a 403;
+ * - everyone else can name an active (or invited) member of the team who isn't a contractor.
+ * An update that keeps the entry's member is fine (a member who has since left, or a project
+ * manager editing a teammate's entry). Exported for copy_previous_week.
+ */
+export function assertTimeEntryMember(
+  ctx: OpContext,
+  scope: RecordScope,
+  body: Record<string, unknown>,
+  existing?: unknown,
+): void {
+  const fields = isRecord(body.time_entry) ? body.time_entry : body;
+  const asked = bodyValue(fields, "identitySourceId", "identity_id");
+  if (!asked || scope.ownerIds.has(asked)) return;
+  if (isRecord(existing) && bodyValue(existing, "identitySourceId", "identity_source_id") === asked)
+    return;
+  if (scope.timeEntries === "own") throw new OpError(403, "You can only log your own time");
+  const active = listTeamMembers(ctx.db).filter((m) => m.active);
+  const identityUuid = new Map<string, string>();
+  const userIds = active.map((m) => m.userSourceId).filter(Boolean);
+  if (userIds.length) {
+    for (const u of ctx.db
+      .select({ sourceId: users.sourceId, identityUuid: users.identityUuid })
+      .from(users)
+      .where(inJsonArray(users.sourceId, userIds))
+      .all())
+      if (u.identityUuid) identityUuid.set(u.sourceId, u.identityUuid);
+  }
+  const member = active.find(
+    (m) =>
+      m.userSourceId === asked ||
+      m.sourceId === asked ||
+      identityUuid.get(m.userSourceId) === asked,
+  );
+  if (!member) throw new OpError(400, "Time can only be logged for an active member of your team");
+  if (member.role === "contractor")
+    throw new OpError(403, "Contractors log their own time, so time can't be logged for them");
 }
 
 /**
@@ -321,7 +456,9 @@ const PARENT_KEYS: Array<[ClientParentTable, string[]]> = [
 
 /** For ops that work across every expense (AI categorization): only members who see all expenses. */
 export function requireAllExpenses(ctx: OpContext): void {
-  if (scopeOf(ctx).expenses !== "all") {
+  const scope = scopeOf(ctx);
+  // Client Access: expenses of hidden clients are part of "every expense" too.
+  if (scope.expenses !== "all" || scope.clientAccess) {
     throw new OpError(
       403,
       "This works on every expense in the business, so it's limited to roles that can see them all",
@@ -337,7 +474,7 @@ export function ownExpensesSql(
   const scope = scopeOf(ctx);
   if (scope.expenses === "all") return null;
   const ids = [...scope.ownerIds];
-  return { clause: `${alias}.staff_source_id IN (${ids.map(() => "?").join(", ")})`, params: ids };
+  return { clause: `${alias}.staff_source_id IN ${JSON_LIST_SQL}`, params: [jsonListParam(ids)] };
 }
 
 /**
@@ -351,19 +488,19 @@ export function clientAccessSql(
   if (!ctx.session) return null;
   const access = scopeOf(ctx).clientAccess;
   if (!access) return null;
+  // The list is one JSON parameter: Durable Object SQLite allows 100 bound parameters per statement.
   const ids = access.clientIds;
-  const list = ids.map(() => "?").join(", ");
   if (access.mode === "specific") {
-    return {
-      clause: ids.length
-        ? `(${column} IS NULL OR ${column} = '' OR ${column} IN (${list}))`
-        : `(${column} IS NULL OR ${column} = '')`,
-      params: [...ids],
-    };
+    return ids.length
+      ? {
+          clause: `(${column} IS NULL OR ${column} = '' OR ${column} IN ${JSON_LIST_SQL})`,
+          params: [jsonListParam(ids)],
+        }
+      : { clause: `(${column} IS NULL OR ${column} = '')`, params: [] };
   }
   return {
-    clause: `(${column} IS NULL OR ${column} NOT IN (${list}))`,
-    params: [...ids],
+    clause: `(${column} IS NULL OR ${column} NOT IN ${JSON_LIST_SQL})`,
+    params: [jsonListParam(ids)],
   };
 }
 

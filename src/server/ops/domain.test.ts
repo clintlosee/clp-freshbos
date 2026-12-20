@@ -1,7 +1,8 @@
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { bankConnections, estimates, invoices } from "../../db/schema";
-import { resetRateLimit } from "../services/auth-store";
+import { bankConnections, bankReconciliations, estimates, invoices } from "../../db/schema";
 import { writeSettingsSection } from "../settings-store";
+import { createTeamMemberRecord } from "../services/auth-service";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { opCaller } from "./domain-test-helpers";
 
@@ -14,7 +15,6 @@ afterEach(() => {
 /** First-run setup through the (auth lane's) setup endpoint, then domain ops with the owner's cookie. */
 async function setupOwner(env: Parameters<typeof opCaller>[1] = {}) {
   t = createTestApp();
-  resetRateLimit("setup-ip:unknown");
   const res = await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
   expect(res.status).toBe(200);
   return { t, call: opCaller(t, env) };
@@ -91,6 +91,164 @@ describe("generic resources API", () => {
     }
     expect(one.json.data.rawJson.label).toBe("kept");
     expect(one.json.data.rawJson.nested).toEqual({ ok: 1 });
+  });
+
+  it("deleting a bank account also deletes its imported transactions and untouched expenses", async () => {
+    const { call } = await setupOwner();
+    const created = await call("POST", "/api/resources/bankConnections", "resources.create", {
+      resource: "bankConnections",
+      body: { sourceId: "bank-1", institutionName: "Example Bank", accountName: "Operating" },
+    });
+    expect(created.status).toBe(201);
+    const imported = await call(
+      "POST",
+      "/api/banking/import-statement",
+      "banking.importStatement",
+      {
+        content: "Date,Description,Amount\n2026-12-02,Paper Store,-19.00",
+        filename: "s.csv",
+        bankConnectionSourceId: "bank-1",
+        autoConvertExpenses: true,
+      },
+    );
+    expect(imported.json.createdExpensesCount).toBe(1);
+    const preview = await call("GET", "/api/banking/connections/bank-1", "banking.removalPreview", {
+      sourceId: "bank-1",
+    });
+    expect(preview.json.data).toMatchObject({ transactions: 1, expensesDeleted: 1 });
+
+    const removed = await call(
+      "DELETE",
+      "/api/resources/bankConnections/bank-1",
+      "resources.delete",
+      { resource: "bankConnections", sourceId: "bank-1" },
+    );
+    expect(removed.json).toEqual({ ok: true });
+    const txs = await call("GET", "/api/resources/bankTransactions", "resources.list", {
+      resource: "bankTransactions",
+    });
+    expect(txs.json.data).toHaveLength(0);
+    const expenses = await call("GET", "/api/resources/expenses", "resources.list", {
+      resource: "expenses",
+    });
+    expect(expenses.json.data).toHaveLength(0);
+  });
+
+  it("saves the opening balance of a bank account", async () => {
+    const { call } = await setupOwner();
+    await call("POST", "/api/resources/bankConnections", "resources.create", {
+      resource: "bankConnections",
+      body: { sourceId: "bank-1", institutionName: "Example Bank", currencyCode: "USD" },
+    });
+    const put = async (body: Record<string, unknown>) =>
+      (
+        await call("PUT", "/api/resources/bankConnections/bank-1", "resources.update", {
+          resource: "bankConnections",
+          sourceId: "bank-1",
+          body,
+        })
+      ).json.data.rawJson;
+    const saved = { openingBalance: "250.00", openingBalanceDate: "2026-01-01" };
+    expect(await put(saved)).toMatchObject(saved);
+    // Any other change keeps it.
+    expect(await put({ accountName: "Operating" })).toMatchObject(saved);
+    // A card or an overdrawn account starts below zero.
+    expect(await put({ openingBalance: "-50" })).toMatchObject({ openingBalance: "-50.00" });
+    for (const body of [
+      { openingBalance: "250.00", openingBalanceDate: "2026-02-30" },
+      { openingBalance: "abc" },
+      { openingBalance: "1.005" },
+    ]) {
+      const refused = await call(
+        "PUT",
+        "/api/resources/bankConnections/bank-1",
+        "resources.update",
+        {
+          resource: "bankConnections",
+          sourceId: "bank-1",
+          body,
+        },
+      );
+      expect(refused.status, JSON.stringify(body)).toBe(400);
+    }
+  });
+
+  it("changes a bank account to a card only while it has no finished reconciliation", async () => {
+    const { t, call } = await setupOwner();
+    await call("POST", "/api/resources/bankConnections", "resources.create", {
+      resource: "bankConnections",
+      body: { sourceId: "bank-1", institutionName: "Example Bank", accountType: "checking" },
+    });
+    const put = (accountType: string) =>
+      call("PUT", "/api/resources/bankConnections/bank-1", "resources.update", {
+        resource: "bankConnections",
+        sourceId: "bank-1",
+        body: { accountType },
+      });
+    t.db
+      .insert(bankReconciliations)
+      .values({
+        sourceId: "rec-1",
+        bankConnectionSourceId: "bank-1",
+        statementEndDate: "2026-03-31",
+        currencyCode: "USD",
+        openingBalanceMinor: 0,
+        endingBalanceMinor: 0,
+        status: "in_progress",
+        createdAt: "2026-04-01T00:00:00.000Z",
+        updatedAt: "2026-04-01T00:00:00.000Z",
+      })
+      .run();
+    // One still in progress is only recalculated.
+    expect((await put("credit_card")).json.data.accountType).toBe("credit_card");
+    t.db.update(bankReconciliations).set({ status: "completed" }).run();
+    const refused = await put("checking");
+    expect(refused.status).toBe(409);
+    expect(refused.json.error).toMatch(/finished reconciliation/);
+    // The type it has, and another kind of card or loan, are still fine.
+    expect((await put("credit_card")).status).toBe(200);
+    expect((await put("line of credit")).status).toBe(200);
+    // Plaid's own type decides how the account is reconciled, whatever this one says.
+    t.db
+      .update(bankConnections)
+      .set({ rawJson: { provider: "plaid", plaidType: "depository" } })
+      .where(eq(bankConnections.sourceId, "bank-1"))
+      .run();
+    expect((await put("checking")).status).toBe(200);
+  });
+
+  it("only lets an account added by hand be manual or imported", async () => {
+    const { t, call } = await setupOwner();
+    const put = (sourceId: string, status: string) =>
+      call("PUT", `/api/resources/bankConnections/${sourceId}`, "resources.update", {
+        resource: "bankConnections",
+        sourceId,
+        body: { status },
+      });
+    const created = await call("POST", "/api/resources/bankConnections", "resources.create", {
+      resource: "bankConnections",
+      body: { sourceId: "bank-1", institutionName: "Example Bank", status: "connected" },
+    });
+    expect(created.status).toBe(400);
+    await call("POST", "/api/resources/bankConnections", "resources.create", {
+      resource: "bankConnections",
+      body: { sourceId: "bank-1", institutionName: "Example Bank" },
+    });
+    expect((await put("bank-1", "connected")).status).toBe(400);
+    expect((await put("bank-1", "imported")).json.data.status).toBe("imported");
+
+    t.db
+      .insert(bankConnections)
+      .values({
+        sourceId: "plaid-1",
+        institutionName: "Example Bank",
+        status: "connected",
+        rawJson: { provider: "plaid" },
+      })
+      .run();
+    const feed = await put("plaid-1", "manual");
+    expect(feed.status).toBe(400);
+    expect(feed.json.error).toMatch(/Disconnect, Reconnect/);
   });
 
   it("paginates with limit/offset and filters by from/to", async () => {
@@ -258,6 +416,27 @@ describe("document and payment rules", () => {
       projectSourceId: "77",
     });
     expect(byProject.json.data.map((r: any) => r.sourceId)).toEqual([inv.sourceId]);
+  });
+
+  it("refuses linking an invoice to another client's project (#245)", async () => {
+    const { call } = await setupOwner();
+    const create = async (resource: string, body: Record<string, unknown>) =>
+      (await call("POST", `/api/resources/${resource}`, "resources.create", { resource, body }))
+        .json.data;
+    const acme = await create("clients", { organization: "Acme Inc." });
+    const globex = await create("clients", { organization: "Globex Corp." });
+    const globexProject = await create("projects", {
+      title: "Globex site",
+      clientSourceId: globex.sourceId,
+    });
+    const inv = await createInvoice(call, { clientSourceId: acme.sourceId });
+    const res = await call("PUT", `/api/resources/invoices/${inv.sourceId}`, "resources.update", {
+      resource: "invoices",
+      sourceId: inv.sourceId,
+      body: { projectSourceId: globexProject.sourceId },
+    });
+    expect(res.status).toBe(400);
+    expect(res.json.error).toMatch(/another client/);
   });
 
   it("validates payments and refuses to delete invoices that have payments", async () => {
@@ -598,6 +777,32 @@ describe("email and notifications", () => {
       (t.sqlite.prepare("SELECT COUNT(*) AS n FROM sent_emails").get() as { n: number }).n,
     ).toBe(0);
     expect((await call("GET", "/api/emails", "emails.list", {})).json).toEqual({ data: [] });
+  });
+
+  it("a member with Estimates but not Invoices sends estimates only", async () => {
+    const { t } = await setupOwner();
+    const member = createTeamMemberRecord(
+      t.db,
+      {
+        email: "sales@example.com",
+        firstName: "Sam",
+        role: "employee",
+        customPermissions: { modules: { estimates: true } },
+      },
+      { status: "Active" },
+    );
+    t.setCookie(t.sessionCookie(member.userSourceId));
+    const send = (entityType: string) =>
+      t.request("POST", "/api/emails/send", {
+        toEmail: "client@example.com",
+        subject: "Hi",
+        entityType,
+        entitySourceId: "doc-1",
+      });
+    expect((await send("invoice")).status).toBe(403);
+    expect((await send("statement")).status).toBe(403);
+    // Allowed through to sending, which isn't set up here.
+    expect((await send("estimate")).status).toBe(503);
   });
 
   it("words reminders, late fees and recurring invoices sent on their own", async () => {

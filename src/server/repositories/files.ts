@@ -1,5 +1,6 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
+import { proposalSectionFileIds, richTextFileIds } from "../../shared/rich-text";
 import {
   bills,
   clients,
@@ -118,11 +119,20 @@ export function linkFileToEntity(
       })
       .run();
     db.update(expenses)
-      .set({ hasReceipt: true, updatedAt: new Date().toISOString() })
+      .set(receiptFlag(true))
       .where(eq(expenses.sourceId, input.entitySourceId))
       .run();
   }
   return { created: true };
+}
+
+/** The expense's receipt flag, in its column and in its FreshBooks-shaped raw JSON (has_receipt). */
+function receiptFlag(value: boolean) {
+  return {
+    hasReceipt: value,
+    updatedAt: new Date().toISOString(),
+    rawJson: sql`json_set(COALESCE(${expenses.rawJson}, '{}'), '$.has_receipt', json(${value ? "true" : "false"}))`,
+  };
 }
 
 /**
@@ -136,10 +146,7 @@ export function detachExpenseReceipts(db: DatabaseClient, expenseSourceId: strin
   db.delete(fileLinks)
     .where(and(eq(fileLinks.entityType, "expense"), eq(fileLinks.entitySourceId, expenseSourceId)))
     .run();
-  db.update(expenses)
-    .set({ hasReceipt: false, updatedAt: new Date().toISOString() })
-    .where(eq(expenses.sourceId, expenseSourceId))
-    .run();
+  db.update(expenses).set(receiptFlag(false)).where(eq(expenses.sourceId, expenseSourceId)).run();
 }
 
 /**
@@ -166,6 +173,50 @@ export function setExpenseReceipt(
   });
 }
 
+/** The relation of an image shown inside a record's rich text (proposal sections, agreements). */
+export const INLINE_IMAGE_RELATION = "inline-image";
+
+/**
+ * Links every image a record's rich text shows to that record (relation `inline-image`), and
+ * drops the links of images it no longer shows. Opening the image then needs the record's own
+ * permission (src/server/ops/domain-files.ts), instead of being an unlinked upload anyone on the
+ * team could open by id, and the unlinked-image purge leaves it alone. Ids of files that don't
+ * exist are ignored. `content` is an estimate's proposal sections, or an agreement's or agreement
+ * template's HTML.
+ */
+export function syncInlineImageLinks(
+  db: DatabaseClient,
+  entityType: "estimate" | "agreement" | "agreement_template",
+  entitySourceId: string,
+  content: unknown,
+): void {
+  const wanted = new Set(
+    entityType === "estimate" ? proposalSectionFileIds(content) : richTextFileIds(content),
+  );
+  const current = db
+    .select({ id: fileLinks.id, fileSourceId: fileLinks.fileSourceId })
+    .from(fileLinks)
+    .where(
+      and(
+        eq(fileLinks.entityType, entityType),
+        eq(fileLinks.entitySourceId, entitySourceId),
+        eq(fileLinks.relation, INLINE_IMAGE_RELATION),
+      ),
+    )
+    .all();
+  for (const link of current) {
+    if (wanted.has(link.fileSourceId)) wanted.delete(link.fileSourceId);
+    else db.delete(fileLinks).where(eq(fileLinks.id, link.id)).run();
+  }
+  for (const fileSourceId of wanted) {
+    if (!db.select({ id: files.id }).from(files).where(eq(files.sourceId, fileSourceId)).get())
+      continue;
+    db.insert(fileLinks)
+      .values({ fileSourceId, entityType, entitySourceId, relation: INLINE_IMAGE_RELATION })
+      .run();
+  }
+}
+
 /** Entity types whose files are part of the business setup and can't be deleted from Uploads. */
 const PROTECTED_FILE_ENTITIES = new Set<string>(["logo", "business"]);
 
@@ -189,6 +240,19 @@ export function deleteFileRecord(
       { status: 409 },
     );
   }
+  // An image in an agreement that was sent is part of what was signed (its fingerprint, #409).
+  const inSentAgreement = links.some((l) => {
+    if (l.entityType !== "agreement") return false;
+    const row = db.get<{ status: string }>(
+      sql`SELECT status FROM agreements WHERE source_id = ${l.entitySourceId}`,
+    );
+    return row !== undefined && row.status !== "draft";
+  });
+  if (inSentAgreement)
+    throw Object.assign(
+      new Error("This image is part of an agreement that was sent, so it can't be deleted."),
+      { status: 409 },
+    );
   const attachmentRows = db
     .select()
     .from(expenseAttachments)
@@ -205,7 +269,7 @@ export function deleteFileRecord(
       .get();
     if (!left) {
       db.update(expenses)
-        .set({ hasReceipt: false, updatedAt: new Date().toISOString() })
+        .set(receiptFlag(false))
         .where(eq(expenses.sourceId, expenseSourceId))
         .run();
     }
@@ -234,6 +298,8 @@ export type DocumentAttachment = {
   uploadedByClient: string | null;
   /** The email address they were signed in with. */
   uploadedByEmail: string | null;
+  /** The project discussion post it was shared with, if any. */
+  commentSourceId: string | null;
 };
 
 function rawText(raw: unknown, key: string): string | null {
@@ -270,6 +336,7 @@ export function listDocumentAttachments(
       uploadedAt: file.downloadedAt ?? null,
       uploadedByClient: rawText(file.rawJson, "uploadedByClient"),
       uploadedByEmail: rawText(file.rawJson, "uploadedByEmail"),
+      commentSourceId: rawText(file.rawJson, "commentSourceId"),
     }));
 }
 

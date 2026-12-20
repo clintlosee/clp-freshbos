@@ -2,6 +2,7 @@
 // audit-log rows that belong to exactly this document, with the actor stored on the record.
 import { useQuery } from "@tanstack/react-query";
 import type { AuditAction, AuditFieldChange } from "../../../shared/audit-changes";
+import { todayISO } from "../../../shared/business";
 import { apiGet } from "../../lib/api";
 import { formatDate } from "../../lib/format";
 
@@ -45,6 +46,7 @@ export function documentAuditEvents(
   rows: AuditRow[] | undefined,
   entityType: "invoice" | "estimate",
   sourceId: string,
+  timeZone = "UTC",
 ): HistoryEvent[] {
   const idKeys =
     entityType === "invoice"
@@ -67,7 +69,7 @@ export function documentAuditEvents(
       const when = String(r.createdAt ?? r.created_at ?? a.issueDate ?? a.updatedAt ?? "");
       return {
         sortKey: when,
-        date: formatDate(when),
+        date: historyDate(when, timeZone),
         actor: String(r.actorName ?? r.userName ?? r.user_name ?? r.author ?? ""),
         text: String(r.description ?? a.title ?? ""),
       };
@@ -75,8 +77,109 @@ export function documentAuditEvents(
     .filter((e) => e.text);
 }
 
-export function sortHistory(events: HistoryEvent[]): HistoryEvent[] {
-  return [...events].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** A moment written as ISO (with "Z" or an offset) or "YYYY-MM-DD HH:MM:SS" (UTC), in epoch ms. */
+function momentOf(value: string): number | null {
+  const iso = value.trim().replace(" ", "T");
+  const zoned = /(Z|[+-]\d{2}:?\d{2})$/.test(iso) ? iso : `${iso}Z`;
+  const ms = Date.parse(zoned);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** "YYYY-MM-DDTHH:MM:SS" on the business's wall clock. */
+function wallClock(ms: number, timeZone: string): string {
+  const format = (tz: string) => {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(ms));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
+  };
+  try {
+    return format(timeZone);
+  } catch {
+    return format("UTC");
+  }
+}
+
+/**
+ * A comparable time ("YYYY-MM-DDTHH:MM:SS") for a history entry, on the business's wall clock.
+ * Sources write times differently: a date alone ("2027-01-05", an invoice or payment date) is
+ * already the business's own day and counts as its start; a moment ("2027-01-05 10:00:00" or ISO
+ * with "Z" or an offset) is converted to the business's time zone, so the two compare correctly.
+ */
+export function historySortKey(value: string, timeZone = "UTC"): string {
+  const v = value.trim();
+  if (DATE_ONLY.test(v)) return `${v}T00:00:00`;
+  const ms = momentOf(v);
+  return ms === null ? v : wallClock(ms, timeZone);
+}
+
+/**
+ * The date shown for a history entry: a moment's date in the business's time zone (an email sent at
+ * 10:30 pm in Toronto is that day's, not the next day's in UTC); a date alone as written.
+ */
+export function historyDate(value: string | null | undefined, timeZone = "UTC"): string {
+  const v = String(value ?? "").trim();
+  if (!v || DATE_ONLY.test(v)) return formatDate(v);
+  const ms = momentOf(v);
+  return formatDate(ms === null ? v.slice(0, 10) : todayISO(timeZone, new Date(ms)));
+}
+
+/** Entries oldest first, in the order they happened (ties keep their order). */
+export function sortHistory(events: HistoryEvent[], timeZone = "UTC"): HistoryEvent[] {
+  return events
+    .map((e, i) => ({ e, i, key: historySortKey(e.sortKey, timeZone) }))
+    .sort((a, b) => a.key.localeCompare(b.key) || a.i - b.i)
+    .map((x) => x.e);
+}
+
+/** What an email logged for a document was, by its kind (sent_emails.raw_json.type). */
+const EMAIL_KINDS: Record<string, string> = {
+  invoice: "Invoice",
+  estimate: "Estimate",
+  reminder: "Payment reminder",
+  payment_receipt: "Payment receipt",
+  payment_thank_you: "Payment thank you",
+  refund: "Refund notice",
+  credit_issued: "Credit notice",
+  payment_failed_client: "Failed payment notice",
+  comment_reply: "Comment reply",
+  payment_received: "Payment notification",
+  payment_recorded_as_credit: "Payment recorded as credit notification",
+  payment_failed: "Failed payment notification",
+  invoice_viewed: "Viewed notification",
+  invoice_delivery_failed: "Delivery failure notification",
+  client_comment: "Comment notification",
+  client_file: "File notification",
+  recurring_invoice_sent: "Recurring invoice notification",
+  estimate_accepted: "Estimate accepted notification",
+};
+
+/** "Payment receipt sent by email to jane@example.com", or the failure, for a logged email. */
+export function emailHistoryText(
+  email: { type?: unknown; status?: unknown; toEmail?: unknown; ccEmail?: unknown },
+  documentLabel = "Invoice",
+): string {
+  // Cc recipients are listed too (#704): "to jane@example.com, cc ops@example.com".
+  const cc = String(email.ccEmail ?? "")
+    .split(/[,;]/)
+    .map((a) => a.trim())
+    .filter(Boolean);
+  const to = `${String(email.toEmail || "the client")}${cc.length ? `, cc ${cc.join(", ")}` : ""}`;
+  const status = String(email.status ?? "sent");
+  const type = typeof email.type === "string" && email.type ? email.type : null;
+  const what = type ? (EMAIL_KINDS[type] ?? null) : documentLabel;
+  if (status === "sent") return what ? `${what} sent by email to ${to}` : `Email sent to ${to}`;
+  return `${what ? `${what} email` : "Email"} to ${to} not delivered (${status})`;
 }
 
 /** One audited change to a financial record (GET /api/resources/:resource/:sourceId/history). */
@@ -113,6 +216,22 @@ export function useRecordChanges(
     retry: false,
   });
   return q.data ?? [];
+}
+
+/**
+ * A document's amount when it was created (#704), from its audited changes: the amount the create
+ * saved, else what the first audited edit of the amount changed it from. `current` when neither says.
+ */
+export function createdAmount(changes: RecordChange[], current: number): number {
+  const amountOf = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
+  const created = changes.find((c) => c.action === "create");
+  const atCreate = amountOf(created?.changes.find((f) => f.field === "amount")?.to);
+  if (atCreate !== null && Number.isFinite(atCreate)) return atCreate;
+  for (const c of changes) {
+    const before = amountOf(c.changes.find((f) => f.field === "amount")?.from);
+    if (before !== null && Number.isFinite(before)) return before;
+  }
+  return current;
 }
 
 /** Audited edits, deletions and restores as history rows (the document shows its own creation). */

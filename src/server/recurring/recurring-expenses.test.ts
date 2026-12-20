@@ -4,10 +4,9 @@
  * monthly, yearly or on a custom interval, for a number of times or until stopped.
  */
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { createTypedResource } from "../repositories/resources";
-import { resetRateLimit } from "../services/auth-store";
 import { writeSettingsSection } from "../settings-store";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import {
@@ -20,6 +19,7 @@ import type { LockedSkip } from "./locked-skips";
 
 let apps: Array<ReturnType<typeof createTestApp>> = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const a of apps) a.close();
   apps = [];
 });
@@ -317,7 +317,6 @@ describe("recurring expenses API", () => {
 
   beforeAll(async () => {
     t = createTestApp();
-    resetRateLimit("setup-ip:unknown");
     expect(
       (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
         .status,
@@ -373,12 +372,22 @@ describe("recurring expenses API", () => {
       body({ frequency: "fortnightly-ish" }),
       body({ nextDate: "next tuesday" }),
       body({ template: { vendor: "No amount", categorySourceId: categoryId } }),
-      body({ template: { vendor: "No category", amount: "5.00" } }),
       body({ template: { vendor: "Gone", amount: "5.00", categorySourceId: "999999" } }),
     ];
     for (const b of bad) {
       expect((await asOwner().request("POST", "/api/expenses/recurring", b)).status).toBe(400);
     }
+  });
+
+  it("allows no category, as FreshBooks files it under Uncategorized Expenses (#315)", async () => {
+    const res = await asOwner().request(
+      "POST",
+      "/api/expenses/recurring",
+      body({ template: { vendor: "No category", amount: "5.00" } }),
+    );
+    expect(res.status).toBe(201);
+    expect(res.json.data.categorySourceId).toBeNull();
+    await asOwner().request("DELETE", `/api/expenses/recurring/${res.json.data.sourceId}`);
   });
 
   it("creates the first expense right away when the next date is today or earlier", async () => {
@@ -400,6 +409,90 @@ describe("recurring expenses API", () => {
     const expenses = await asOwner().request("GET", "/api/expenses");
     const made = expenses.json.data.find((e: any) => e.profile_source_id === id);
     expect(made).toMatchObject({ vendor: "Cloud Storage Co", date: "2020-03-10", amount: "20.00" });
+  });
+
+  it("compares the end and next dates on create and partial edits, allowing the same day", async () => {
+    const create = (endDate: string) =>
+      asOwner().request("POST", "/api/expenses/recurring", body({ endDate }));
+    expect((await create("2099-01-14")).status).toBe(400);
+    const created = await create("2099-01-15");
+    expect(created.status).toBe(201);
+    const path = `/api/expenses/recurring/${created.json.data.sourceId}`;
+    const edit = (changes: object) => asOwner().request("PUT", path, changes);
+    expect((await edit({ endDate: "2099-01-14" })).status).toBe(400);
+    expect((await edit({ nextDate: "2099-01-16" })).status).toBe(400);
+    expect((await edit({ nextDate: "2099-01-16", endDate: null })).json.data).toMatchObject({
+      nextDate: "2099-01-16",
+      endDate: null,
+    });
+  });
+
+  it("keeps an expired schedule paused until its end date is extended (#315)", async () => {
+    const dates = { nextDate: "2020-01-10", endDate: "2020-06-10", status: "paused" };
+    const created = await asOwner().request("POST", "/api/expenses/recurring", body(dates));
+    const path = `/api/expenses/recurring/${created.json.data.sourceId}`;
+    expect((await asOwner().request("PUT", path, { status: "active" })).status).toBe(400);
+    expect((await asOwner().request("GET", path)).json.data).toMatchObject(dates);
+    const resumed = await asOwner().request("PUT", path, {
+      status: "active",
+      endDate: "2099-12-31",
+    });
+    expect(resumed.json.data.status).toBe("active");
+  });
+
+  it("allows a pause alone on a legacy schedule with inverted dates", async () => {
+    const created = await asOwner().request("POST", "/api/expenses/recurring", body());
+    const id = created.json.data.sourceId;
+    t.db
+      .update(schema.recurringExpenses)
+      .set({ endDate: "2099-01-14" })
+      .where(eq(schema.recurringExpenses.sourceId, id))
+      .run();
+    const edit = (changes: object) =>
+      asOwner().request("PUT", `/api/expenses/recurring/${id}`, changes);
+    expect((await edit({ status: "paused", endDate: "2099-01-13" })).status).toBe(400);
+    expect((await edit({ status: "paused" })).json.data).toMatchObject({
+      status: "paused",
+      nextDate: "2099-01-15",
+      endDate: "2099-01-14",
+    });
+    expect((await edit({ status: "active" })).status).toBe(400);
+  });
+
+  it.each([
+    ["y", "d", 200],
+    ["d", "y", 400],
+  ] as const)("uses the new frequency when resuming from %s to %s", async (from, to, status) => {
+    vi.useFakeTimers({ now: new Date("2026-02-15T12:00:00Z"), toFake: ["Date"] });
+    const dates = {
+      status: "paused",
+      frequency: from,
+      nextDate: "2026-01-10",
+      endDate: "2026-02-15",
+    };
+    const created = await asOwner().request("POST", "/api/expenses/recurring", body(dates));
+    const path = `/api/expenses/recurring/${created.json.data.sourceId}`;
+    const resumed = await asOwner().request("PUT", path, { status: "active", frequency: to });
+    expect(resumed.status).toBe(status);
+    expect((await asOwner().request("GET", path)).json.data).toMatchObject(
+      status === 200 ? { status: "active", frequency: to, nextDate: dates.endDate } : dates,
+    );
+  });
+
+  it("keeps the 31st after resuming a monthly schedule in February", async () => {
+    vi.useFakeTimers({ now: new Date("2026-02-15T12:00:00Z"), toFake: ["Date"] });
+    const created = await asOwner().request(
+      "POST",
+      "/api/expenses/recurring",
+      body({ status: "paused", nextDate: "2026-01-31" }),
+    );
+    const id = created.json.data.sourceId;
+    const path = `/api/expenses/recurring/${id}`;
+    const resumed = await asOwner().request("PUT", path, { status: "active" });
+    expect(resumed.json.data.nextDate).toBe("2026-02-28");
+    vi.setSystemTime(new Date("2026-02-28T12:00:00Z"));
+    await runRecurringExpensesStep({ db: t.db, sqlite: t.sqlite, recordEvent: () => {} });
+    expect((await asOwner().request("GET", path)).json.data.nextDate).toBe("2026-03-31");
   });
 
   it("edits only what's to come, pauses and resumes, and deleting keeps the expenses", async () => {
@@ -434,6 +527,55 @@ describe("recurring expenses API", () => {
       (e: any) => e.profile_source_id === id,
     );
     expect(kept).toHaveLength(made.length);
+  });
+
+  // #315 (reported by tommyent): resuming a paused template back-filled every date it was paused for.
+  it("resumes a paused template from today instead of back-filling the paused months", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const id = (
+      await asOwner().request(
+        "POST",
+        "/api/expenses/recurring",
+        body({ nextDate: "2020-09-05", status: "paused" }),
+      )
+    ).json.data.sourceId;
+    const resumed = await asOwner().request("PUT", `/api/expenses/recurring/${id}`, {
+      status: "active",
+    });
+    expect(resumed.json.data.status).toBe("active");
+    const next = resumed.json.data.nextDate as string;
+    // The first monthly date on the 5th that's today or later.
+    expect(next >= today).toBe(true);
+    expect(next.slice(8)).toBe("05");
+    expect(next < new Date(Date.parse(today) + 32 * 86_400_000).toISOString().slice(0, 10)).toBe(
+      true,
+    );
+    await runRecurringExpensesStep({ db: t.db, sqlite: t.sqlite, recordEvent: () => {} });
+    const made = (await asOwner().request("GET", "/api/expenses")).json.data.filter(
+      (e: any) => e.profile_source_id === id,
+    );
+    expect(made.every((e: any) => e.date >= today)).toBe(true);
+    expect(made.length).toBeLessThanOrEqual(1);
+  });
+
+  it("resumes a template paused by a failed run at the failed date", async () => {
+    const id = (
+      await asOwner().request("POST", "/api/expenses/recurring", body({ nextDate: "2020-09-05" }))
+    ).json.data.sourceId;
+    t.db
+      .update(schema.recurringExpenses)
+      .set({ status: "paused", lastError: "Expense category not found" })
+      .where(eq(schema.recurringExpenses.sourceId, id))
+      .run();
+    const resumed = await asOwner().request("PUT", `/api/expenses/recurring/${id}`, {
+      status: "active",
+    });
+    expect(resumed.json.data).toMatchObject({
+      status: "active",
+      nextDate: "2020-09-05",
+      lastError: null,
+    });
+    await asOwner().request("DELETE", `/api/expenses/recurring/${id}`);
   });
 
   it("scopes templates like expenses: employees see and change only their own", async () => {
@@ -493,7 +635,6 @@ describe("when a team member leaves", () => {
 
   beforeAll(async () => {
     t = createTestApp();
-    resetRateLimit("setup-ip:unknown");
     expect(
       (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
         .status,
@@ -555,6 +696,40 @@ describe("when a team member leaves", () => {
       .all()
       .filter((e) => e.profileSourceId === id);
 
+  it.each(["template", "member"])(
+    "keeps the template if deleting run history fails on %s removal",
+    async (kind) => {
+      const { userSourceId, recurringId } = await memberWithRecurringExpense(`${kind}@example.com`);
+      const runs = () =>
+        t.sqlite
+          .prepare("SELECT * FROM recurring_expense_runs WHERE profile_source_id = ?")
+          .all(recurringId);
+      const before = runs();
+      const event =
+        kind === "member" ? "recurring_expenses.member_removed" : "recurring_expenses.delete";
+      const events = () => t.sqlite.prepare("SELECT id FROM app_events WHERE type = ?").all(event);
+      const beforeEvents = events();
+      expect(before.length).toBeGreaterThan(0);
+      t.sqlite
+        .prepare(
+          "CREATE TRIGGER fail_run_delete BEFORE DELETE ON recurring_expense_runs BEGIN SELECT RAISE(ABORT, 'delete failed'); END",
+        )
+        .run();
+      try {
+        const path =
+          kind === "member"
+            ? `/api/team-members/${userSourceId}`
+            : `/api/expenses/recurring/${recurringId}`;
+        expect((await t.request("DELETE", path)).status).toBe(500);
+        expect(recurringIds()).toContain(recurringId);
+        expect(runs()).toEqual(before);
+        expect(events()).toEqual(beforeEvents);
+      } finally {
+        t.sqlite.prepare("DROP TRIGGER fail_run_delete").run();
+      }
+    },
+  );
+
   it("deleting the member deletes their recurring expenses and keeps the expenses created", async () => {
     const owners = (
       await t.request("POST", "/api/expenses/recurring", {
@@ -579,7 +754,9 @@ describe("when a team member leaves", () => {
     expect(runs).toEqual([]);
   });
 
-  it("archiving the member deletes them too, but a suspension keeps them", async () => {
+  // #315: archiving is reversible, so it pauses the member's recurring expenses instead of deleting
+  // them (FreshBooks deletes them only when the member is deleted). Restore keeps them, paused.
+  it("archiving the member pauses them, restoring keeps them, and a suspension leaves them running", async () => {
     const archived = await memberWithRecurringExpense("archived@example.com");
     const suspended = await memberWithRecurringExpense("suspended@example.com");
 
@@ -588,8 +765,18 @@ describe("when a team member leaves", () => {
     expect((await put(suspended.userSourceId, "Suspended")).status).toBe(200);
     expect((await put(archived.userSourceId, "Archived")).status).toBe(200);
 
-    expect(recurringIds()).not.toContain(archived.recurringId);
+    const statusOf = (id: string) =>
+      t.db
+        .select()
+        .from(schema.recurringExpenses)
+        .all()
+        .find((r) => r.sourceId === id)?.status;
+    expect(recurringIds()).toContain(archived.recurringId);
+    expect(statusOf(archived.recurringId)).toBe("paused");
     expect(expensesOf(archived.recurringId).length).toBeGreaterThan(0);
-    expect(recurringIds()).toContain(suspended.recurringId);
+    expect(statusOf(suspended.recurringId)).toBe("active");
+
+    expect((await put(archived.userSourceId, "Active")).status).toBe(200);
+    expect(statusOf(archived.recurringId)).toBe("paused");
   });
 });

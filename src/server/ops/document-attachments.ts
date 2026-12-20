@@ -32,6 +32,14 @@ import {
 } from "../repositories/files";
 import type { AttachmentOwnerKind, DocumentAttachment } from "../repositories/files";
 import { storeUpload } from "./domain-files";
+import {
+  finishProjectUpload,
+  MAX_PROJECT_FILES,
+  ProjectUploadFinishFields,
+  ProjectUploadStartFields,
+  startProjectUpload,
+} from "./project-file-uploads";
+import type { StoredFileLocation } from "./project-file-uploads";
 import { asClientError, PathId } from "./domain-shared";
 import { assertVisible, canSeeClient, scopeWriteBody } from "./record-scope";
 import { defineOp, OpError } from "./types";
@@ -47,8 +55,7 @@ export const AttachmentUploadInput = DocumentRefInput.extend({
 
 /** Most files one document can carry: keeps emails and the portal list a sensible size. */
 export const MAX_DOCUMENT_ATTACHMENTS = 20;
-/** Most files one project can hold. */
-export const MAX_PROJECT_FILES = 200;
+export { MAX_PROJECT_FILES };
 
 const LABEL: Record<AttachmentOwnerKind, string> = {
   invoice: "Invoice",
@@ -66,6 +73,8 @@ export type AttachmentDto = {
   uploadedAt: string | null;
   /** Uploaded by the client from their client account (project files). */
   fromClient: boolean;
+  /** The discussion post it was shared with (project files), if any. */
+  commentId: string | null;
 };
 
 export function attachmentDto(a: DocumentAttachment): AttachmentDto {
@@ -76,6 +85,7 @@ export function attachmentDto(a: DocumentAttachment): AttachmentDto {
     byteLength: a.byteLength,
     uploadedAt: a.uploadedAt,
     fromClient: Boolean(a.uploadedByClient),
+    commentId: a.commentSourceId,
   };
 }
 
@@ -140,19 +150,69 @@ export async function readDocumentAttachment(
   return { bytes: await readAll(obj.body), mediaType: found.mediaType, filename: found.filename };
 }
 
-/** Every attachment of a document with its bytes, for sending with the email. */
+/** Where one of a document's attachments is stored (no bytes), or a 404. */
+export function locateDocumentAttachment(
+  ctx: { db: OpContext["db"] },
+  kind: AttachmentOwnerKind,
+  documentSourceId: string,
+  fileSourceId: string,
+): StoredFileLocation {
+  const found = listDocumentAttachments(ctx.db, kind, documentSourceId).find(
+    (a) => a.fileSourceId === fileSourceId,
+  );
+  if (!found?.localPath) throw new OpError(404, "Attachment not found");
+  return {
+    key: found.localPath,
+    mediaType: found.mediaType,
+    filename: found.filename,
+    byteLength: found.byteLength,
+  };
+}
+
+/**
+ * The most a document's attachments may add up to in one email (#899), before encoding. They're
+ * read into memory and base64-encoded (a third more) for the email provider, in a Worker with
+ * 128 MB; 15 MB encodes to about 20 MB, under the 25 MB most providers and mail servers accept.
+ */
+export const MAX_EMAIL_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+
+const megabytes = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+
+function attachmentsTooLarge(kind: AttachmentOwnerKind, total: number): OpError {
+  return new OpError(
+    413,
+    `This ${kind}'s attachments add up to ${megabytes(total)}, more than the ${megabytes(MAX_EMAIL_ATTACHMENT_BYTES)} one email can carry. Send it without the attachments (the client can still download them from the ${kind}), or remove some.`,
+    { code: "attachments_too_large", totalBytes: total, maxBytes: MAX_EMAIL_ATTACHMENT_BYTES },
+  );
+}
+
+/**
+ * Every attachment of a document with its bytes, for sending with the email. Over
+ * MAX_EMAIL_ATTACHMENT_BYTES in all, a 413 before any file is read (by their stored sizes), or as
+ * soon as the files read pass it.
+ */
 export async function loadDocumentAttachments(
   ctx: { db: OpContext["db"]; storage: FileStorage },
   kind: AttachmentOwnerKind,
   documentSourceId: string,
 ): Promise<Array<{ filename: string; mediaType: string; bytes: Uint8Array }>> {
+  const attachments = listDocumentAttachments(ctx.db, kind, documentSourceId).filter(
+    (a) => a.localPath,
+  );
+  const stored = attachments.reduce((sum, a) => sum + Math.max(0, a.byteLength ?? 0), 0);
+  if (stored > MAX_EMAIL_ATTACHMENT_BYTES) throw attachmentsTooLarge(kind, stored);
   const out: Array<{ filename: string; mediaType: string; bytes: Uint8Array }> = [];
-  for (const a of listDocumentAttachments(ctx.db, kind, documentSourceId)) {
-    if (!a.localPath) continue;
-    const obj = await ctx.storage.get(a.localPath);
+  let total = 0;
+  for (const a of attachments) {
+    const obj = await ctx.storage.get(a.localPath!);
     // A missing object can't be sent; the email still goes out with the rest.
     if (!obj) continue;
-    out.push({ filename: a.filename, mediaType: a.mediaType, bytes: await readAll(obj.body) });
+    const bytes = await readAll(obj.body);
+    total += bytes.byteLength;
+    // A size the database doesn't know (or got wrong): counted as the files are read.
+    if (total > MAX_EMAIL_ATTACHMENT_BYTES)
+      throw attachmentsTooLarge(kind, Math.max(total, stored));
+    out.push({ filename: a.filename, mediaType: a.mediaType, bytes });
   }
   return out;
 }
@@ -180,13 +240,18 @@ export const upload = defineOp({
           : `${kind === "bill" ? "A bill" : `An ${kind}`} can have at most ${max} attachments. Remove one first.`,
       );
     }
-    const file = await storeUpload(ctx, {
-      filename,
-      bytes,
-      entityType: kind,
-      entitySourceId: sourceId,
-      relation: DOCUMENT_ATTACHMENT_RELATION,
-    });
+    const file = await storeUpload(
+      ctx,
+      {
+        filename,
+        bytes,
+        entityType: kind,
+        entitySourceId: sourceId,
+        relation: DOCUMENT_ATTACHMENT_RELATION,
+      },
+      {},
+      { projectFile: kind === "project" },
+    );
     ctx.services.recordEvent(`${kind}.attachment_added`, "domain-api", {
       [`${kind}SourceId`]: sourceId,
       fileSourceId: file.sourceId,
@@ -206,6 +271,57 @@ export const content = defineOp({
   run: (ctx, { kind, sourceId, fileSourceId }) => {
     requireDocument(ctx, kind, sourceId);
     return readDocumentAttachment(ctx, kind, sourceId, fileSourceId);
+  },
+});
+
+/**
+ * Where an attachment is stored, for the route to stream it from R2 (a project file can be bigger
+ * than one Durable Object call may return). Same checks as `content`.
+ */
+export const locate = defineOp({
+  access: "session",
+  input: AttachmentRefInput,
+  run: (ctx, { kind, sourceId, fileSourceId }) => {
+    requireDocument(ctx, kind, sourceId);
+    return locateDocumentAttachment(ctx, kind, sourceId, fileSourceId);
+  },
+});
+
+const ProjectRefInput = z.object({ sourceId: PathId });
+
+/**
+ * POST /api/projects/:id/files with the raw file as the body (src/server/project-file-upload.ts),
+ * step 1: may this member add a file here, and is it a size and type a project takes? Answers the
+ * storage key to stream it to.
+ */
+export const projectUploadStart = defineOp({
+  access: "session",
+  input: ProjectRefInput.merge(ProjectUploadStartFields),
+  run: (ctx, { sourceId, ...input }) => {
+    requireDocument(ctx, "project", sourceId, true);
+    return startProjectUpload(ctx, sourceId, input);
+  },
+});
+
+/** Step 2, once the bytes are in storage: records the file on the project. */
+export const projectUploadFinish = defineOp({
+  access: "session",
+  input: ProjectRefInput.merge(ProjectUploadFinishFields),
+  run: async (ctx, { sourceId, ...input }) => {
+    requireDocument(ctx, "project", sourceId, true);
+    const fileSourceId = await finishProjectUpload(ctx, sourceId, input);
+    ctx.services.recordEvent("project.attachment_added", "domain-api", {
+      // Who added it, so they aren't notified about their own upload (#696).
+      userSourceId: ctx.session?.userSourceId ?? null,
+      projectSourceId: sourceId,
+      fileSourceId,
+      filename: input.filename,
+    });
+    ctx.setStatus(201);
+    const added = listDocumentAttachments(ctx.db, "project", sourceId).find(
+      (a) => a.fileSourceId === fileSourceId,
+    );
+    return { ok: true as const, data: added ? attachmentDto(added) : null };
   },
 });
 

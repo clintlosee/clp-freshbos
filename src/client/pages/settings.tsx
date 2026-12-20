@@ -1,3 +1,13 @@
+import { StripeSavedCardsLink } from "./settings/stripe-saved-cards";
+import { tabUrl } from "../lib/tab-business";
+import { EMAIL_PROVIDER_NAMES } from "../../shared/email-providers";
+import {
+  DATE_FORMAT_CHOICES,
+  fieldDateFormat,
+  normalizeDateFormat,
+} from "../../shared/field-date-format";
+import { UnsavedChangesGuard, useUnsavedChanges } from "../components/unsaved-changes";
+import type { EmailProvider } from "../../shared/email-providers";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LockedSettingsNote } from "../components/locked-settings-note";
 import type { ReactNode } from "react";
@@ -14,6 +24,7 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
+import { useToday } from "../lib/business";
 import {
   apiGet,
   useCreateResource,
@@ -23,13 +34,21 @@ import {
   useUpdateResource,
 } from "../lib/api";
 import { Loading } from "../components/ui";
-import { Field, Modal, TextField } from "../components/form-bits";
-import { DatePicker, Select, Toggle } from "../components/inputs";
+import { DecimalField, Field, Modal, TextField, focusFirstInvalid } from "../components/form-bits";
+import { DatePicker, MoneyInput, Select, Toggle } from "../components/inputs";
+import { checkedHourlyRate } from "../../shared/money";
+import { PaymentTermsField } from "../components/payment-terms-field";
+import {
+  MAX_PAYMENT_TERMS_DAYS,
+  normalizePaymentTermsDays,
+  paymentTermsLabel,
+} from "../../shared/invoice-terms";
 import { useToast } from "../components/toast";
 import { PaperDocumentSheet } from "../components/kit";
 import { NotificationSettings } from "./notification-settings";
 import { APP_NAME } from "../../shared/app-info";
 import { MIN_PASSWORD_LENGTH } from "../../shared/password-policy";
+import { timeWeekStart } from "../../shared/time-entry-times";
 import { ROLE_DEFINITIONS } from "../../shared/roles";
 import {
   browserTimeZone,
@@ -41,10 +60,13 @@ import {
   isValidEmail,
   isValidHex,
   normalizeCountry,
+  fiscalYearEndForMonth,
   parseFiscalYearEnd,
   timeZoneOptions,
 } from "./settings/options";
 import { RemindersSettings } from "./settings/reminders";
+import { ErrorTrackingTest } from "./settings/error-tracking-test";
+import { ExpenseSettings } from "./settings/expenses";
 import { EmailTemplatesEditor } from "./settings/email-templates";
 import type { EmailTemplateForm } from "./settings/email-templates";
 import {
@@ -54,8 +76,23 @@ import {
 } from "../../shared/email-templates";
 import type { EmailTemplateId } from "../../shared/email-templates";
 import { localeOptions } from "../lib/locale-options";
+import { defaultLocale, formatDate } from "../lib/format";
 import { useSession } from "../lib/session";
 import { useAccountMappingOptions } from "./reporting/chart-of-accounts";
+import { ServicesChecklist } from "./ops/project-services-picker";
+
+/** Settings → Business → Date Format: Automatic (the locale's) or one of FreshBooks' formats. */
+function dateFormatOptions(locale: string) {
+  const sample = "2026-03-31";
+  const auto = fieldDateFormat(locale || defaultLocale());
+  return [
+    { value: "", label: `Automatic (${auto.pattern}, ${auto.format(sample)})` },
+    ...DATE_FORMAT_CHOICES.map((choice) => {
+      const f = fieldDateFormat(locale || defaultLocale(), choice);
+      return { value: choice, label: `${f.pattern} (${f.format(sample)})` };
+    }),
+  ];
+}
 
 /** Keeps a stored value that isn't in the list selectable (e.g. a locale set during onboarding). */
 function withCurrentOption<T extends { value: string; label: string }>(
@@ -308,6 +345,53 @@ const SECTIONS: SettingsSectionMeta[] = [
     ),
   },
   {
+    id: "expenses",
+    title: "Expenses",
+    desc: "How closely new and imported expenses are checked for duplicates",
+    icon: (
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <path
+          d="M10 5h16v26l-4-3-4 3-4-3-4 3z"
+          fill="var(--accent-soft)"
+          stroke="var(--accent)"
+          strokeWidth="1.8"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M14 12h8M14 17h8M14 22h5"
+          stroke="var(--accent)"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+        />
+      </svg>
+    ),
+  },
+  {
+    id: "invoices",
+    title: "Invoices",
+    desc: "Payment terms: when new invoices are due",
+    icon: (
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect
+          x="8"
+          y="5"
+          width="20"
+          height="26"
+          rx="2.5"
+          fill="var(--accent-soft)"
+          stroke="var(--accent)"
+          strokeWidth="1.8"
+        />
+        <path
+          d="M13 13h10M13 18h10M13 23h6"
+          stroke="var(--accent)"
+          strokeWidth="2"
+          strokeLinecap="round"
+        />
+      </svg>
+    ),
+  },
+  {
     id: "recurring-templates",
     title: "Recurring Templates",
     desc: "Apply client credit to new recurring invoices automatically",
@@ -423,8 +507,8 @@ const SECTIONS: SettingsSectionMeta[] = [
   {
     // Its own page (/settings/mcp, src/client/pages/mcp-settings.tsx).
     id: "mcp",
-    title: "API & MCP Server",
-    desc: "Create personal access tokens and connect AI assistants over Model Context Protocol",
+    title: "AI Assistants & MCP",
+    desc: "Connect Claude, ChatGPT, Cursor and other AI assistants over MCP, and manage access tokens",
     icon: (
       <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
         <rect
@@ -535,13 +619,7 @@ function useVisibleSections(): SettingsSectionMeta[] {
 
 type AllSettingsData = Record<string, Record<string, unknown>>;
 
-type EmailProvider = "smtp" | "cloudflare" | "resend" | "postmark";
-const EMAIL_PROVIDER_LABELS: Record<EmailProvider, string> = {
-  smtp: "SMTP",
-  cloudflare: "Cloudflare Email Service",
-  resend: "Resend",
-  postmark: "Postmark",
-};
+const EMAIL_PROVIDER_LABELS = EMAIL_PROVIDER_NAMES;
 /** Labels in the Provider dropdown (the status pill uses the short labels above). */
 const EMAIL_PROVIDER_OPTION_LABELS: Record<EmailProvider, string> = {
   smtp: "SMTP (works with almost any email provider)",
@@ -570,6 +648,7 @@ const EDITABLE_SECTIONS = new Set([
   "payment-options",
   "time-tracking",
   "recurring-templates",
+  "invoices",
   "accounting",
 ]);
 
@@ -580,6 +659,17 @@ const TIME_ENTRY_FORMAT_OPTIONS = [
 ];
 
 /** Settings → Time Tracking → Round time (minutes; the server accepts the same list). */
+/** FreshBooks: the timesheet's week can start on any day (Sunday by default). */
+const WEEK_START_OPTIONS = [
+  "Sunday",
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+].map((label, i) => ({ value: String(i), label }));
+
 const TIME_ROUNDING_OPTIONS = [
   { value: "none", label: "Don't round (bill the exact time)" },
   { value: "1", label: "Up to the next minute" },
@@ -595,6 +685,44 @@ const TIME_ROUNDING_OPTIONS = [
 
 const s = (v: unknown, fallback = "") => (v === undefined || v === null ? fallback : String(v));
 
+type StripeCurrencyWarningData = { currencies: string[]; openInvoices: number; clients: number };
+
+function stripeCurrencyWarningOf(v: unknown): StripeCurrencyWarningData | null {
+  if (!v || typeof v !== "object") return null;
+  const w = v as Record<string, unknown>;
+  const currencies = Array.isArray(w.currencies)
+    ? w.currencies.filter((c): c is string => typeof c === "string")
+    : [];
+  if (currencies.length === 0) return null;
+  return {
+    currencies,
+    openInvoices: Number(w.openInvoices) || 0,
+    clients: Number(w.clients) || 0,
+  };
+}
+
+/** Settings → Payments: open invoices or clients in currencies Stripe can't charge (#461). */
+function StripeCurrencyWarning({ warning }: { warning: StripeCurrencyWarningData }) {
+  const list = warning.currencies.join(", ");
+  const parts = [
+    warning.openInvoices > 0
+      ? `${warning.openInvoices} open invoice${warning.openInvoices === 1 ? "" : "s"}`
+      : "",
+    warning.clients > 0 ? `${warning.clients} client${warning.clients === 1 ? "" : "s"}` : "",
+  ].filter(Boolean);
+  return (
+    <div
+      role="status"
+      style={{ fontSize: 12.5, color: "var(--amber)", marginTop: -8, lineHeight: 1.5 }}
+    >
+      Your Stripe account can't take payments in {list}
+      {parts.length ? ` (${parts.join(" and ")})` : ""}. Clients aren't offered card payment for
+      those invoices, and AutoPay and Charge card won't charge them. Add the currency in Stripe, or
+      ask those clients to pay another way.
+    </div>
+  );
+}
+
 function useNormalizedSettings() {
   return useQuery({
     queryKey: ["settings"],
@@ -608,6 +736,7 @@ function useNormalizedSettings() {
       const po = raw["payment-options"] ?? {};
       const tt = raw["time-tracking"] ?? {};
       const rt = raw["recurring-templates"] ?? {};
+      const inv = raw.invoices ?? {};
       const acc = raw.accounting ?? {};
 
       return {
@@ -629,6 +758,8 @@ function useNormalizedSettings() {
             b.baseCurrency || b.currency || f.defaultCurrency || f.baseCurrencyCode,
           ).toUpperCase(),
           locale: s(b.locale),
+          // FreshBooks' date format ("" is Automatic); a FreshBooks import brings its own.
+          dateFormat: normalizeDateFormat(b.dateFormat),
           industry: s(b.industry),
         },
         finance: {
@@ -671,6 +802,10 @@ function useNormalizedSettings() {
           apiKeySet: Boolean(em.apiKeySet),
           /** Server-computed: true when the saved settings (or env vars) can actually send email. */
           configured: Boolean(em.configured),
+          /** Server-computed: what's missing when it can't send (e.g. "no From address for Resend"). */
+          problem: s(em.problem),
+          /** Server-computed: the provider in use (EMAIL_PROVIDER can override the saved one). */
+          activeProvider: emailProvider(em.activeProvider ?? em.provider),
         },
         payments: {
           stripe: p.stripe === true,
@@ -696,21 +831,48 @@ function useNormalizedSettings() {
           stripeSecretKeyConfigured: Boolean(p.stripeSecretKeyConfigured),
           stripeWebhookSecretConfigured: Boolean(p.stripeWebhookSecretConfigured),
           stripeSecretsFromEnv: Boolean(p.stripeSecretsFromEnv),
+          /** Server-computed: this business's webhook paths (another business adds its id, #290). */
+          webhookPaths: {
+            stripe:
+              s((p.webhookPaths as Record<string, unknown> | undefined)?.stripe) ||
+              "/api/webhooks/stripe",
+            paypal:
+              s((p.webhookPaths as Record<string, unknown> | undefined)?.paypal) ||
+              "/api/webhooks/paypal",
+          },
+          /** Server-computed: STRIPE_PUBLISHABLE_KEY, which wins over the saved key. */
+          stripePublishableKeyFromEnv: s(p.stripePublishableKeyFromEnv),
+          /** Server-computed: the publishable and secret keys in effect are live and test (or the reverse). */
+          stripeKeyModeMismatch: p.stripeKeyModeMismatch === true,
+          /** Server-computed: open invoices and clients in currencies the Stripe account can't charge (#461). */
+          stripeCurrencyWarning: stripeCurrencyWarningOf(p.stripeCurrencyWarning),
           /** Server-computed: Plaid credentials exist (Settings or PLAID_* Worker vars). */
           plaidConfigured: Boolean(p.plaidConfigured),
         },
         "payment-options": {
           allowPartial: po.allowPartial === true,
           allowTips: po.allowTips === true,
+          feeExpensesFrom: s(po.feeExpensesFrom).slice(0, 10),
         },
         "time-tracking": {
           roundTo: TIME_ROUNDING_OPTIONS.some((o) => o.value === s(tt.roundTo))
             ? s(tt.roundTo)
             : "none",
           entryFormat: tt.entryFormat === "startEnd" ? "startEnd" : "duration",
+          weekStart: String(timeWeekStart(tt.weekStart)),
+          defaultProjectServiceIds: Array.isArray(tt.defaultProjectServiceIds)
+            ? tt.defaultProjectServiceIds.map(String)
+            : [],
+          // Kept in business settings, in the base currency (#795).
+          defaultHourlyRate:
+            Number(tt.defaultHourlyRate) > 0 ? String(Number(tt.defaultHourlyRate)) : "",
+          defaultHourlyRateCurrency: s(tt.defaultHourlyRateCurrency),
         },
         "recurring-templates": {
           autoApplyCredits: rt.autoApplyCredits !== false,
+        },
+        invoices: {
+          paymentTermsDays: String(normalizePaymentTermsDays(inv.paymentTermsDays) ?? 30),
         },
         accounting: {
           financialLockDate: s(acc.financialLockDate).slice(0, 10),
@@ -834,6 +996,7 @@ export function SettingsPage() {
         const on = [
           settings["payment-options"].allowPartial ? "Partial payments" : "",
           settings["payment-options"].allowTips ? "Tips" : "",
+          settings["payment-options"].feeExpensesFrom ? "Fees as expenses" : "",
         ].filter(Boolean);
         return on.length ? on.join(" · ") : "Clients pay the full balance";
       }
@@ -843,14 +1006,21 @@ export function SettingsPage() {
           settings["time-tracking"].roundTo === "none"
             ? "Exact time"
             : `Rounded up to ${settings["time-tracking"].roundTo} min`,
-        ].join(" · ");
+          settings["time-tracking"].defaultHourlyRate
+            ? `Default rate ${settings["time-tracking"].defaultHourlyRate} ${settings["time-tracking"].defaultHourlyRateCurrency}/hr`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      case "invoices":
+        return `Payment terms: ${paymentTermsLabel(Number(settings.invoices.paymentTermsDays))}`;
       case "recurring-templates":
         return settings["recurring-templates"].autoApplyCredits
           ? "Client credit applied automatically"
           : "Client credit not applied";
       case "accounting":
         return settings.accounting.financialLockDate
-          ? `Books locked through ${settings.accounting.financialLockDate}`
+          ? `Books locked through ${formatDate(settings.accounting.financialLockDate)}`
           : "Books not locked";
       default:
         return "";
@@ -904,7 +1074,7 @@ export function SettingsPage() {
           style={{
             fontSize: 28,
             fontWeight: 700,
-            color: "#18294a",
+            color: "var(--text)",
             margin: 0,
             letterSpacing: "-0.02em",
           }}
@@ -914,7 +1084,7 @@ export function SettingsPage() {
       </div>
 
       {isError ? (
-        <div className="card pad" style={{ marginBottom: 20, color: "#b91c1c" }}>
+        <div className="card pad" style={{ marginBottom: 20, color: "var(--danger-text)" }}>
           Couldn't load settings. Check that the server is running and try again.
         </div>
       ) : null}
@@ -932,8 +1102,8 @@ export function SettingsPage() {
                 if (e.key === "Enter") navigate({ to: `/settings/${s.id}` });
               }}
               style={{
-                background: "#fff",
-                border: "1px solid #d5dbe1",
+                background: "var(--surface)",
+                border: "1px solid var(--border)",
                 borderRadius: 8,
                 padding: "20px 24px",
                 display: "flex",
@@ -948,7 +1118,7 @@ export function SettingsPage() {
                 e.currentTarget.style.boxShadow = "0 4px 12px rgba(0, 117, 221, 0.08)";
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.borderColor = "#d5dbe1";
+                e.currentTarget.style.borderColor = "var(--border)";
                 e.currentTarget.style.boxShadow = "0 1px 2px rgba(24,41,74,0.04)";
               }}
             >
@@ -962,7 +1132,7 @@ export function SettingsPage() {
                     gap: 8,
                   }}
                 >
-                  <h3
+                  <h2
                     style={{
                       fontSize: 16,
                       fontWeight: 700,
@@ -971,9 +1141,16 @@ export function SettingsPage() {
                     }}
                   >
                     {s.title}
-                  </h3>
+                  </h2>
                 </div>
-                <p style={{ fontSize: 13.5, color: "#556b82", margin: 0, lineHeight: 1.45 }}>
+                <p
+                  style={{
+                    fontSize: 13.5,
+                    color: "var(--text-muted)",
+                    margin: 0,
+                    lineHeight: 1.45,
+                  }}
+                >
                   {s.desc}
                 </p>
                 {summary ? (
@@ -985,8 +1162,8 @@ export function SettingsPage() {
                       gap: 6,
                       fontSize: 11.5,
                       fontWeight: 600,
-                      color: "#36475a",
-                      background: "#f4f6f8",
+                      color: "var(--text-secondary)",
+                      background: "var(--surface-subtle)",
                       padding: "2px 8px",
                       borderRadius: 4,
                     }}
@@ -1015,9 +1192,9 @@ export function SettingsPage() {
         style={{
           marginTop: 28,
           paddingTop: 18,
-          borderTop: "1px solid #e2e7ed",
+          borderTop: "1px solid var(--border)",
           fontSize: 13,
-          color: "#556b82",
+          color: "var(--text-muted)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
@@ -1041,9 +1218,10 @@ export function SettingsPage() {
           </button>
         </span>
         {settings?.business.name ? (
-          <span style={{ color: "#8c9bab", fontSize: 12 }}>{settings.business.name}</span>
+          <span style={{ color: "var(--text-faint)", fontSize: 12 }}>{settings.business.name}</span>
         ) : null}
       </div>
+      <ErrorTrackingTest />
 
       {exportOpen && (
         <Modal
@@ -1057,7 +1235,7 @@ export function SettingsPage() {
               <button
                 type="button"
                 className="btn primary"
-                style={{ background: "#36a902", borderColor: "#2d8f02", color: "#fff" }}
+
                 onClick={handleSettingsExport}
                 disabled={!settings}
               >
@@ -1067,22 +1245,24 @@ export function SettingsPage() {
           }
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <p style={{ margin: 0, fontSize: 13.5, color: "#415364", lineHeight: 1.5 }}>
+            <p
+              style={{ margin: 0, fontSize: 13.5, color: "var(--text-secondary)", lineHeight: 1.5 }}
+            >
               Download your business configuration, brand theme, email templates and sales taxes as
               JSON. Secrets (SMTP password, API keys) are never included.
             </p>
-            <p style={{ margin: 0, fontSize: 13, color: "#8a4b00", lineHeight: 1.5 }}>
+            <p style={{ margin: 0, fontSize: 13, color: "var(--amber)", lineHeight: 1.5 }}>
               This is <strong>not</strong> a full backup: invoices, clients, expenses and other
               records are not included. To back up everything, copy your database file.
             </p>
             <div
               style={{
-                background: "#f8fafc",
-                border: "1px solid #d5dbe1",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border)",
                 borderRadius: 6,
                 padding: "12px 14px",
                 fontSize: 12.5,
-                color: "#36475a",
+                color: "var(--text-secondary)",
               }}
             >
               <div>• Business: {settings?.business.name || "Not set"}</div>
@@ -1137,11 +1317,17 @@ export function SettingsDetailPage() {
   const save = useSaveSettings(section);
 
   const [form, setForm] = useState<Record<string, unknown>>({});
+  // The setting a failed save was about: its message shows on (and is tied to) that field.
+  const [invalid, setInvalid] = useState<{ field: string; message: string } | null>(null);
   // Only (re)initialize the form when the section changes or data first arrives, so refetches don't wipe edits.
   const loadedSectionRef = useRef<string | null>(null);
 
   const { data: taxesRaw = [], isLoading: taxesLoading } =
     useResourceList<Record<string, unknown>>("taxes");
+  // Settings → Time Tracking → Default services for new projects.
+  const { data: serviceOptions = [] } = useResourceList("services", undefined, {
+    enabled: section === "time-tracking",
+  });
   const createTax = useCreateResource("taxes");
   const updateTax = useUpdateResource("taxes");
   const deleteTax = useDeleteResource("taxes");
@@ -1157,7 +1343,11 @@ export function SettingsDetailPage() {
     /** "" follows the business setting; "yes"/"no" is this tax's own Recoverable setting. */
     recoverable: "" as "" | "yes" | "no",
   };
+  const today = useToday();
+  // Kept apart from the date, so clearing the date to type another doesn't switch it off.
+  const [feeExpensesToggle, setFeeExpensesToggle] = useState<boolean | null>(null);
   const [taxForm, setTaxForm] = useState(emptyTaxForm);
+  const [taxErrors, setTaxErrors] = useState<{ name?: string; rate?: string }>({});
   const taxAccountOptions = useAccountMappingOptions("liability", "Sales tax");
   const [savingTax, setSavingTax] = useState(false);
 
@@ -1166,10 +1356,15 @@ export function SettingsDetailPage() {
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadingLogo, setUploadingLogo] = useState(false);
 
+  // Leaving a section with changes that aren't saved asks first (#539). The logo saves on its own.
+  const { logoId: _logoId, logoUrl: _logoUrl, ...unsavedForm } = form;
+  const unsaved = useUnsavedChanges(unsavedForm);
   useEffect(() => {
     if (!allSettings) return;
     if (loadedSectionRef.current === section) return;
     loadedSectionRef.current = section;
+    // A new section (or the saved settings) loads into the form: start tracking again.
+    unsaved.reset();
     const data = (allSettings as unknown as Record<string, Record<string, unknown>>)[section];
     setForm(data ? { ...data } : {});
   }, [allSettings, section]);
@@ -1200,27 +1395,53 @@ export function SettingsDetailPage() {
   const editable = EDITABLE_SECTIONS.has(section);
   const set = (k: string) => (v: unknown) => setForm((f) => ({ ...f, [k]: v }));
   const str = (k: string) => (form[k] === null || form[k] === undefined ? "" : String(form[k]));
+  const loadedDefaultRate = String(
+    (allSettings as unknown as Record<string, Record<string, unknown>> | undefined)?.[
+      "time-tracking"
+    ]?.defaultHourlyRate ?? "",
+  );
   const bool = (k: string) => Boolean(form[k]);
 
-  const validate = (): string | null => {
+  const fieldError = (k: string) => (invalid?.field === k ? invalid.message : null);
+  const feeExpensesOn = feeExpensesToggle ?? Boolean(str("feeExpensesFrom"));
+  const validate = (): { field: string; message: string } | null => {
+    const at = (field: string, message: string) => ({ field, message });
+    if (section === "payment-options" && feeExpensesOn && !str("feeExpensesFrom"))
+      return at("feeExpensesFrom", "Choose the first payment date whose fee is recorded");
     const emailFields: Record<string, string[]> = {
       business: ["email"],
       emails: ["replyToEmail", "smtpFrom"],
     };
     for (const k of emailFields[section] ?? []) {
       const v = str(k).trim();
-      if (v && !isValidEmail(v)) return `"${v}" is not a valid email address`;
+      if (v && !isValidEmail(v)) return at(k, `"${v}" is not a valid email address`);
+    }
+    if (section === "invoices" && normalizePaymentTermsDays(str("paymentTermsDays")) === null)
+      return at(
+        "paymentTermsDays",
+        `Payment terms must be a whole number of days from 0 (due on receipt) to ${MAX_PAYMENT_TERMS_DAYS}`,
+      );
+    // A rate as loaded is saved as it is (an imported one may have more decimals).
+    if (section === "time-tracking" && str("defaultHourlyRate") !== loadedDefaultRate) {
+      const checked = checkedHourlyRate(str("defaultHourlyRate"), "the default hourly rate");
+      if ("error" in checked) return at("defaultHourlyRate", checked.error);
     }
     if (section === "brand" && !isValidHex(str("accentColor")))
-      return "Accent colour must be a hex value like #0075dd";
+      return at("accentColor", "Accent color must be a hex value like #0075dd");
     if (section === "payments") {
       const key = str("stripeSecretKey").trim();
       if (key && !/^(sk|rk)_(live|test)_[A-Za-z0-9_]{4,}$/.test(key)) {
-        return "That isn't a Stripe secret key: it starts with sk_live_ or sk_test_ (or rk_ for a restricted key).";
+        return at(
+          "stripeSecretKey",
+          "That isn't a Stripe secret key: it starts with sk_live_ or sk_test_ (or rk_ for a restricted key).",
+        );
       }
       const hook = str("stripeWebhookSecret").trim();
       if (hook && !/^whsec_[A-Za-z0-9_+/=]{4,}$/.test(hook)) {
-        return "That isn't a Stripe webhook signing secret: it starts with whsec_.";
+        return at(
+          "stripeWebhookSecret",
+          "That isn't a Stripe webhook signing secret: it starts with whsec_.",
+        );
       }
     }
     if (section === "emails") {
@@ -1228,23 +1449,30 @@ export function SettingsDetailPage() {
       for (const [id, t] of Object.entries(templates)) {
         const replyTo = t?.replyTo?.trim();
         if (replyTo && !isValidEmail(replyTo))
-          return `${emailTemplateType(id as EmailTemplateId).label} email: "${replyTo}" is not a valid email address`;
+          return at(
+            `template:${id}`,
+            `${emailTemplateType(id as EmailTemplateId).label} email: "${replyTo}" is not a valid email address`,
+          );
       }
     }
     if (section === "emails" && emailProvider(form.provider) === "smtp" && str("smtpPort")) {
       const port = Number(str("smtpPort"));
       if (!Number.isInteger(port) || port < 1 || port > 65535)
-        return "SMTP port must be a number between 1 and 65535";
+        return at("smtpPort", "SMTP port must be a number between 1 and 65535");
     }
     return null;
   };
 
-  const doSave = async () => {
-    if (!editable) return;
+  const doSave = () => unsaved.whileSaving(saveSection);
+  // Resolves true once saved, false when it wasn't (the unsaved-changes guard, #645).
+  const saveSection = async (): Promise<boolean> => {
+    if (!editable) return false;
     const problem = validate();
+    setInvalid(problem);
     if (problem) {
-      toast(problem, "error");
-      return;
+      toast(problem.message, "error");
+      focusFirstInvalid();
+      return false;
     }
     const payload: Record<string, unknown> = { ...form };
     // Secrets are write-only: "" means unchanged (omit it), null clears it. Never send the "is set" flags back.
@@ -1259,6 +1487,10 @@ export function SettingsDetailPage() {
         "stripeSecretKeyConfigured",
         "stripeWebhookSecretConfigured",
         "stripeSecretsFromEnv",
+        "stripePublishableKeyFromEnv",
+        "stripeKeyModeMismatch",
+        "stripeCurrencyWarning",
+        "stripeCurrencies",
         "paypalConfigured",
         "paypalCredentialsConfigured",
         "paypalWebhookIdConfigured",
@@ -1273,6 +1505,8 @@ export function SettingsDetailPage() {
       delete payload.logoId;
       delete payload.logoUrl;
     }
+    if (section === "invoices")
+      payload.paymentTermsDays = normalizePaymentTermsDays(payload.paymentTermsDays);
     if (section === "emails" && payload.smtpPort !== undefined && payload.smtpPort !== "") {
       payload.smtpPort = Number(payload.smtpPort);
     }
@@ -1282,9 +1516,14 @@ export function SettingsDetailPage() {
       await qc.invalidateQueries({ queryKey: ["settings"] });
       await qc.invalidateQueries({ queryKey: ["business-profile"] });
       await qc.invalidateQueries({ queryKey: ["auth-session"] });
+      // Saving can add expenses for fees already paid: lists and reports are read again.
+      if (feeExpensesOn) void qc.invalidateQueries();
+      setFeeExpensesToggle(null);
       toast(`${meta?.title ?? "Settings"} saved`, "success");
+      return true;
     } catch (e) {
       toast(`Couldn't save settings: ${errMsg(e)}`, "error");
+      return false;
     }
   };
 
@@ -1292,6 +1531,7 @@ export function SettingsDetailPage() {
   const openCreateTax = () => {
     setEditingTaxId(null);
     setTaxForm(emptyTaxForm);
+    setTaxErrors({});
     setTaxModalOpen(true);
   };
 
@@ -1305,17 +1545,24 @@ export function SettingsDetailPage() {
       accountSourceId: t.accountSourceId,
       recoverable: t.recoverable,
     });
+    setTaxErrors({});
     setTaxModalOpen(true);
   };
 
   const handleSaveTax = async () => {
-    if (!taxForm.name.trim()) {
-      toast("Tax name is required", "error");
-      return;
-    }
     const rateNum = Number(taxForm.rate);
-    if (taxForm.rate.trim() === "" || !Number.isFinite(rateNum) || rateNum < 0 || rateNum > 100) {
-      toast("Tax rate must be a number between 0 and 100", "error");
+    const errors = {
+      name: taxForm.name.trim() ? undefined : "Tax name is required",
+      rate:
+        taxForm.rate.trim() === "" || !Number.isFinite(rateNum) || rateNum < 0 || rateNum > 100
+          ? "Tax rate must be a number between 0 and 100"
+          : undefined,
+    };
+    setTaxErrors(errors);
+    const first = errors.name ?? errors.rate;
+    if (first) {
+      toast(first, "error");
+      focusFirstInvalid();
       return;
     }
     const payload = {
@@ -1411,7 +1658,7 @@ export function SettingsDetailPage() {
       setForm((f) => ({
         ...f,
         logoId: id,
-        logoUrl: `/api/files/${encodeURIComponent(id)}/content`,
+        logoUrl: tabUrl(`/api/files/${encodeURIComponent(id)}/content`),
         showLogo: true,
       }));
       toast(`Logo updated`, "success");
@@ -1457,10 +1704,12 @@ export function SettingsDetailPage() {
 
   const sectionHeading = (title: string, desc?: string) => (
     <>
-      <h3 style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: "0 0 4px" }}>
+      <h2 style={{ fontSize: 16, fontWeight: 700, color: "var(--text)", margin: "0 0 4px" }}>
         {title}
-      </h3>
-      {desc ? <p style={{ fontSize: 13, color: "#556b82", margin: "0 0 16px" }}>{desc}</p> : null}
+      </h2>
+      {desc ? (
+        <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 16px" }}>{desc}</p>
+      ) : null}
     </>
   );
 
@@ -1491,6 +1740,7 @@ export function SettingsDetailPage() {
                   label="Contact Email"
                   value={str("email")}
                   onChange={set("email")}
+                  error={fieldError("email")}
                   type="email"
                   placeholder="jane@example.com"
                 />
@@ -1513,7 +1763,7 @@ export function SettingsDetailPage() {
               </div>
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: "4px 0" }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "4px 0" }} />
 
             <div>
               {sectionHeading(
@@ -1554,7 +1804,7 @@ export function SettingsDetailPage() {
               </div>
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: "4px 0" }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: "4px 0" }} />
 
             <div>
               {sectionHeading("Regional & Formatting Preferences")}
@@ -1578,7 +1828,7 @@ export function SettingsDetailPage() {
                 </Field>
                 <Field
                   label="Number & Date Format"
-                  hint="How amounts and dates are written on screen and on documents."
+                  hint="How amounts are written on screen and on documents, and dates when Date Format is Automatic."
                 >
                   <Select
                     value={str("locale")}
@@ -1586,6 +1836,16 @@ export function SettingsDetailPage() {
                     onChange={set("locale")}
                     placeholder="Select a format…"
                     searchable
+                  />
+                </Field>
+                <Field
+                  label="Date Format"
+                  hint="How dates are written in lists, reports, invoices, emails and the client portal."
+                >
+                  <Select
+                    value={str("dateFormat")}
+                    options={dateFormatOptions(str("locale"))}
+                    onChange={set("dateFormat")}
                   />
                 </Field>
               </div>
@@ -1609,10 +1869,7 @@ export function SettingsDetailPage() {
                       <Select
                         value={fiscalEnd.month}
                         options={fiscalMonthOptions()}
-                        onChange={(m) => {
-                          const maxDay = fiscalDayOptions(m).length;
-                          set("fiscalYearEnd")(`${m} ${Math.min(fiscalEnd.day, maxDay)}`);
-                        }}
+                        onChange={(m) => set("fiscalYearEnd")(fiscalYearEndForMonth(fiscalEnd, m))}
                       />
                     </div>
                     <div style={{ flex: 1 }}>
@@ -1641,7 +1898,7 @@ export function SettingsDetailPage() {
               </div>
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
             <div>
               <div
@@ -1654,18 +1911,23 @@ export function SettingsDetailPage() {
               >
                 <div>
                   <h3
-                    style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: "0 0 2px" }}
+                    style={{
+                      fontSize: 16,
+                      fontWeight: 700,
+                      color: "var(--text)",
+                      margin: "0 0 2px",
+                    }}
                   >
                     Sales Taxes ({taxes.length})
                   </h3>
-                  <p style={{ fontSize: 13, color: "#556b82", margin: 0 }}>
+                  <p style={{ fontSize: 13, color: "var(--text-muted)", margin: 0 }}>
                     Manage tax rates available on invoices, estimates, expenses, and billable items.
                   </p>
                 </div>
                 <button
                   type="button"
                   className="btn primary"
-                  style={{ background: "#36a902", borderColor: "#2d8f02", color: "#fff" }}
+
                   onClick={openCreateTax}
                 >
                   <Plus size={15} /> Add Tax
@@ -1676,10 +1938,10 @@ export function SettingsDetailPage() {
 
               <div
                 style={{
-                  border: "1px solid #d5dbe1",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                   overflow: "hidden",
-                  background: "#fff",
+                  background: "var(--surface)",
                 }}
               >
                 {taxes.length === 0 ? (
@@ -1688,7 +1950,7 @@ export function SettingsDetailPage() {
                       padding: "28px 16px",
                       textAlign: "center",
                       fontSize: 13.5,
-                      color: "#556b82",
+                      color: "var(--text-muted)",
                     }}
                   >
                     {taxesLoading ? (
@@ -1705,34 +1967,38 @@ export function SettingsDetailPage() {
                     <thead>
                       <tr
                         style={{
-                          background: "#f8fafc",
-                          borderBottom: "2px solid #d5dbe1",
+                          background: "var(--surface-subtle)",
+                          borderBottom: "2px solid var(--border)",
                           textAlign: "left",
                         }}
                       >
-                        <th style={{ padding: "10px 14px", color: "#18294a", fontWeight: 700 }}>
+                        <th style={{ padding: "10px 14px", color: "var(--text)", fontWeight: 700 }}>
                           Tax Name
                         </th>
-                        <th style={{ padding: "10px 14px", color: "#18294a", fontWeight: 700 }}>
+                        <th style={{ padding: "10px 14px", color: "var(--text)", fontWeight: 700 }}>
                           Registration Number
                         </th>
                         <th
                           style={{
                             padding: "10px 14px",
-                            color: "#18294a",
+                            color: "var(--text)",
                             fontWeight: 700,
                             textAlign: "right",
                           }}
                         >
                           Rate (%)
                         </th>
-                        <th style={{ padding: "10px 14px", width: 100 }} />
+                        <th style={{ padding: "10px 14px", width: 100 }}>
+                          <span className="sr-only">Actions</span>
+                        </th>
                       </tr>
                     </thead>
                     <tbody>
                       {taxes.map((t) => (
-                        <tr key={t.id} style={{ borderBottom: "1px solid #e6ebf0" }}>
-                          <td style={{ padding: "10px 14px", fontWeight: 600, color: "#18294a" }}>
+                        <tr key={t.id} style={{ borderBottom: "1px solid var(--border-subtle)" }}>
+                          <td
+                            style={{ padding: "10px 14px", fontWeight: 600, color: "var(--text)" }}
+                          >
                             {t.name}
                             {t.compound ? (
                               <span
@@ -1752,7 +2018,7 @@ export function SettingsDetailPage() {
                           <td
                             style={{
                               padding: "10px 14px",
-                              color: "#556b82",
+                              color: "var(--text-muted)",
                               fontFamily: "monospace",
                               fontSize: 12.5,
                             }}
@@ -1764,7 +2030,7 @@ export function SettingsDetailPage() {
                               padding: "10px 14px",
                               textAlign: "right",
                               fontWeight: 600,
-                              color: "#18294a",
+                              color: "var(--text)",
                             }}
                           >
                             {t.rate}%
@@ -1835,19 +2101,21 @@ export function SettingsDetailPage() {
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div
                 style={{
-                  background: "#f8fafc",
-                  border: "1px solid #d5dbe1",
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                   padding: 16,
                 }}
               >
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#18294a", marginBottom: 10 }}>
+                <div
+                  style={{ fontSize: 13, fontWeight: 700, color: "var(--text)", marginBottom: 10 }}
+                >
                   Company Logo
                 </div>
                 <div
                   style={{
-                    background: "#fff",
-                    border: "1px dashed #b8c4d0",
+                    background: "var(--surface)",
+                    border: "1px dashed var(--border-strong)",
                     borderRadius: 8,
                     padding: 16,
                     display: "flex",
@@ -1866,7 +2134,7 @@ export function SettingsDetailPage() {
                     <div
                       style={{
                         fontSize: 12.5,
-                        color: "#8c9bab",
+                        color: "var(--text-faint)",
                         padding: "16px 0",
                         textAlign: "center",
                       }}
@@ -1912,7 +2180,7 @@ export function SettingsDetailPage() {
                     justifyContent: "space-between",
                   }}
                 >
-                  <span style={{ fontSize: 13, color: "#36475a", fontWeight: 500 }}>
+                  <span style={{ fontSize: 13, color: "var(--text-secondary)", fontWeight: 500 }}>
                     Show Logo on Documents
                   </span>
                   <Toggle
@@ -1924,7 +2192,9 @@ export function SettingsDetailPage() {
               </div>
 
               <div>
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#18294a", marginBottom: 8 }}>
+                <div
+                  style={{ fontSize: 13, fontWeight: 700, color: "var(--text)", marginBottom: 8 }}
+                >
                   Template Style
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
@@ -1938,12 +2208,12 @@ export function SettingsDetailPage() {
                         style={{
                           padding: "10px 8px",
                           borderRadius: 6,
-                          border: active ? `2px solid ${accentColor}` : "1px solid #d5dbe1",
-                          background: active ? "#f8fafc" : "#fff",
+                          border: active ? `2px solid ${accentColor}` : "1px solid var(--border)",
+                          background: active ? "var(--surface-subtle)" : "var(--surface)",
                           cursor: "pointer",
                           fontWeight: active ? 700 : 500,
                           fontSize: 13,
-                          color: "#18294a",
+                          color: "var(--text)",
                           display: "flex",
                           flexDirection: "column",
                           alignItems: "center",
@@ -1955,13 +2225,13 @@ export function SettingsDetailPage() {
                             width: "100%",
                             height: 28,
                             borderRadius: 3,
-                            background: "#f1f5f9",
+                            background: "var(--surface-muted)",
                             borderTop:
                               tpl === "Modern"
                                 ? `5px solid ${accentColor}`
                                 : tpl === "Classic"
                                   ? `2px solid ${accentColor}`
-                                  : "1px solid #cbd5e1",
+                                  : "1px solid var(--border-strong)",
                           }}
                         />
                         {tpl}
@@ -1972,7 +2242,9 @@ export function SettingsDetailPage() {
               </div>
 
               <div>
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#18294a", marginBottom: 8 }}>
+                <div
+                  style={{ fontSize: 13, fontWeight: 700, color: "var(--text)", marginBottom: 8 }}
+                >
                   Theme Accent Color
                 </div>
                 <div
@@ -1996,13 +2268,13 @@ export function SettingsDetailPage() {
                         background: hex,
                         border:
                           accentColor.toLowerCase() === hex.toLowerCase()
-                            ? "3px solid #18294a"
-                            : "2px solid #fff",
-                        boxShadow: "0 0 0 1px #cbd5e1",
+                            ? "3px solid var(--text)"
+                            : "2px solid var(--surface)",
+                        boxShadow: "0 0 0 1px var(--border-strong)",
                         cursor: "pointer",
                       }}
                       title={hex}
-                      aria-label={`Use accent colour ${hex}`}
+                      aria-label={`Use accent color ${hex}`}
                     />
                   ))}
                 </div>
@@ -2014,10 +2286,10 @@ export function SettingsDetailPage() {
                     style={{
                       width: 44,
                       height: 36,
-                      border: "1px solid #d5dbe1",
+                      border: "1px solid var(--border)",
                       borderRadius: 6,
                       padding: 2,
-                      background: "#fff",
+                      background: "var(--surface)",
                       cursor: "pointer",
                     }}
                   />
@@ -2029,15 +2301,21 @@ export function SettingsDetailPage() {
                     style={{
                       fontFamily: "monospace",
                       width: 120,
-                      borderColor: isValidHex(rawAccent) ? undefined : "#dc2626",
+                      borderColor: isValidHex(rawAccent) ? undefined : "var(--danger)",
                     }}
                     placeholder={DEFAULT_ACCENT}
+                    aria-label="Accent color hex value"
                     aria-invalid={!isValidHex(rawAccent)}
+                    aria-describedby={isValidHex(rawAccent) ? undefined : "accent-hex-error"}
                   />
                 </div>
                 {!isValidHex(rawAccent) ? (
-                  <div style={{ fontSize: 12, color: "#dc2626", marginTop: 6 }}>
-                    Use a 6-digit hex colour, e.g. #0075dd
+                  <div
+                    id="accent-hex-error"
+                    role="alert"
+                    style={{ fontSize: 12, color: "var(--danger-text)", marginTop: 6 }}
+                  >
+                    Use a 6-digit hex color, e.g. #0075dd
                   </div>
                 ) : null}
               </div>
@@ -2062,7 +2340,7 @@ export function SettingsDetailPage() {
                   fontWeight: 700,
                   textTransform: "uppercase",
                   letterSpacing: "0.05em",
-                  color: "#556b82",
+                  color: "var(--text-muted)",
                   marginBottom: 10,
                   display: "flex",
                   alignItems: "center",
@@ -2134,7 +2412,9 @@ export function SettingsDetailPage() {
         const passSet = bool("smtpPassSet") && form.smtpPass !== null;
         // "configured" reflects what is saved on the server (including env vars), not unsaved edits.
         const configured = Boolean(allSettings?.emails.configured);
-        const savedProvider = allSettings?.emails.provider ?? "smtp";
+        const savedProvider =
+          allSettings?.emails.activeProvider ?? allSettings?.emails.provider ?? "smtp";
+        const setupProblem = allSettings?.emails.problem ?? "";
         const PROVIDER_OPTIONS = (Object.keys(EMAIL_PROVIDER_LABELS) as EmailProvider[]).map(
           (value) => ({
             value,
@@ -2145,10 +2425,10 @@ export function SettingsDetailPage() {
           <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
             <div
               style={{
-                border: "1px solid #d5dbe1",
+                border: "1px solid var(--border)",
                 borderRadius: 10,
                 padding: 20,
-                background: "#f8fafc",
+                background: "var(--surface-subtle)",
                 display: "flex",
                 flexDirection: "column",
                 gap: 14,
@@ -2165,7 +2445,7 @@ export function SettingsDetailPage() {
               >
                 <div>
                   <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                    <h3 style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: 0 }}>
+                    <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text)", margin: 0 }}>
                       Outgoing Email
                     </h3>
                     <StatusPill tone={configured ? "ok" : "warn"}>
@@ -2173,8 +2453,20 @@ export function SettingsDetailPage() {
                         ? `Configured (${savedProvider === "smtp" ? allSettings?.emails.smtpHost || "SMTP" : EMAIL_PROVIDER_LABELS[savedProvider]})`
                         : "Not configured"}
                     </StatusPill>
+                    {!configured && setupProblem ? (
+                      <span style={{ fontSize: 13, color: "var(--text-muted)" }}>
+                        {setupProblem[0]!.toUpperCase() + setupProblem.slice(1)}
+                      </span>
+                    ) : null}
                   </div>
-                  <p style={{ fontSize: 13, color: "#475569", margin: "4px 0 0", maxWidth: 620 }}>
+                  <p
+                    style={{
+                      fontSize: 13,
+                      color: "var(--text-muted)",
+                      margin: "4px 0 0",
+                      maxWidth: 620,
+                    }}
+                  >
                     {APP_NAME} sends invoices, estimates and reminders over SMTP, which works with
                     almost any email provider (Gmail, Fastmail, Amazon SES, Mailgun, SendGrid,
                     Postmark, Resend…), or through Cloudflare Email Service, Resend or Postmark
@@ -2186,7 +2478,11 @@ export function SettingsDetailPage() {
                 <button
                   type="button"
                   className="btn primary"
-                  style={{ background: "var(--accent)", borderColor: "#0062ba", color: "#fff" }}
+                  style={{
+                    background: "var(--accent-solid)",
+                    borderColor: "var(--accent-solid)",
+                    color: "#fff",
+                  }}
                   onClick={handleSendTestEmail}
                   disabled={sendingTestEmail || !configured}
                   title={
@@ -2222,6 +2518,7 @@ export function SettingsDetailPage() {
                     />
                     <TextField
                       label="SMTP Port"
+                      error={fieldError("smtpPort")}
                       value={str("smtpPort")}
                       onChange={(v) => set("smtpPort")(v.replaceAll(/[^0-9]/g, ""))}
                       placeholder="587"
@@ -2243,7 +2540,7 @@ export function SettingsDetailPage() {
                     style={{
                       gridColumn: "1 / -1",
                       fontSize: 13,
-                      color: "#475569",
+                      color: "var(--text-muted)",
                       lineHeight: 1.5,
                     }}
                   >
@@ -2264,6 +2561,7 @@ export function SettingsDetailPage() {
                 )}
                 <TextField
                   label="From Email Address"
+                  error={fieldError("smtpFrom")}
                   value={str("smtpFrom")}
                   onChange={set("smtpFrom")}
                   type="email"
@@ -2271,6 +2569,7 @@ export function SettingsDetailPage() {
                 />
                 <TextField
                   label="Reply-To Email Address"
+                  error={fieldError("replyToEmail")}
                   value={str("replyToEmail")}
                   onChange={set("replyToEmail")}
                   type="email"
@@ -2282,11 +2581,13 @@ export function SettingsDetailPage() {
               str("smtpHost").trim() &&
               str("smtpUser") &&
               !str("smtpPass") ? (
-                <div style={{ fontSize: 12.5, color: "#b45309" }}>No SMTP password saved yet.</div>
+                <div style={{ fontSize: 12.5, color: "var(--amber)" }}>
+                  No SMTP password saved yet.
+                </div>
               ) : null}
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
             <div className="form-grid">
               <Field
@@ -2302,7 +2603,7 @@ export function SettingsDetailPage() {
               </Field>
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
             <div>
               {sectionHeading(
@@ -2342,6 +2643,7 @@ export function SettingsDetailPage() {
       case "payments": {
         const savedEnabled = stripeConfigured(allSettings);
         const fromEnv = Boolean(allSettings?.payments.stripeSecretsFromEnv);
+        const publishableFromEnv = allSettings?.payments.stripePublishableKeyFromEnv || "";
         const keyAvailable =
           Boolean(
             allSettings?.payments.stripeSecretKeyConfigured && form.stripeSecretKey !== null,
@@ -2351,29 +2653,33 @@ export function SettingsDetailPage() {
             allSettings?.payments.stripeWebhookSecretConfigured &&
             form.stripeWebhookSecret !== null,
           ) || Boolean(str("stripeWebhookSecret"));
+        const stripeWebhookPath =
+          allSettings?.payments.webhookPaths.stripe ?? "/api/webhooks/stripe";
         const webhookUrl =
           typeof window !== "undefined"
-            ? `${window.location.origin}/api/webhooks/stripe`
-            : "/api/webhooks/stripe";
+            ? `${window.location.origin}${stripeWebhookPath}`
+            : stripeWebhookPath;
         return (
           <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
             <div
               style={{
-                border: "1px solid #d5dbe1",
+                border: "1px solid var(--border)",
                 borderRadius: 8,
                 padding: 20,
-                background: "#f8fafc",
+                background: "var(--surface-subtle)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
+                flexWrap: "wrap",
                 gap: 16,
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
                 <div
                   style={{
                     width: 48,
                     height: 48,
+                    flex: "none",
                     borderRadius: 10,
                     background: "#635bff",
                     color: "#fff",
@@ -2387,13 +2693,22 @@ export function SettingsDetailPage() {
                   S
                 </div>
                 <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 16, fontWeight: 700, color: "#18294a" }}>Stripe</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 16, fontWeight: 700, color: "var(--text)" }}>
+                      Stripe
+                    </span>
                     <StatusPill tone={savedEnabled ? "ok" : "muted"}>
                       {savedEnabled ? "Configured" : "Not connected"}
                     </StatusPill>
                   </div>
-                  <div style={{ fontSize: 13, color: "#556b82", marginTop: 2, maxWidth: 560 }}>
+                  <div
+                    style={{
+                      fontSize: 13,
+                      color: "var(--text-muted)",
+                      marginTop: 2,
+                      maxWidth: 560,
+                    }}
+                  >
                     When enabled with a secret key and a webhook signing secret, clients see a "Pay
                     now" button that sends them to Stripe Checkout. Payments are recorded from
                     Stripe's webhook.
@@ -2407,7 +2722,7 @@ export function SettingsDetailPage() {
               />
             </div>
             {bool("stripe") && (!keyAvailable || !webhookAvailable) ? (
-              <div style={{ fontSize: 12.5, color: "#b45309", marginTop: -8 }}>
+              <div style={{ fontSize: 12.5, color: "var(--amber)", marginTop: -8 }}>
                 {!keyAvailable && !webhookAvailable
                   ? "Add your Stripe secret key and webhook signing secret below, or online payments stay off."
                   : !keyAvailable
@@ -2417,7 +2732,7 @@ export function SettingsDetailPage() {
             ) : null}
 
             {fromEnv ? (
-              <div style={{ fontSize: 12.5, color: "#415364", marginTop: -8 }}>
+              <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: -8 }}>
                 The Stripe keys come from the server's STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET
                 secrets, which take priority over the fields below.
               </div>
@@ -2429,6 +2744,7 @@ export function SettingsDetailPage() {
                 value={form.stripeSecretKey as string | null | undefined}
                 isSet={bool("stripeSecretKeySet")}
                 onChange={set("stripeSecretKey")}
+                error={fieldError("stripeSecretKey")}
                 placeholder="sk_… or rk_… (live or test)"
               />
               <SecretField
@@ -2436,52 +2752,87 @@ export function SettingsDetailPage() {
                 value={form.stripeWebhookSecret as string | null | undefined}
                 isSet={bool("stripeWebhookSecretSet")}
                 onChange={set("stripeWebhookSecret")}
+                error={fieldError("stripeWebhookSecret")}
                 placeholder="whsec_…"
               />
             </div>
-            <div style={{ fontSize: 12.5, color: "#556b82", marginTop: -8, lineHeight: 1.5 }}>
+            <div
+              style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: -8, lineHeight: 1.5 }}
+            >
               In the Stripe dashboard, add a webhook endpoint for <code>{webhookUrl}</code> with the
               events <code>checkout.session.completed</code> and{" "}
-              <code>checkout.session.async_payment_succeeded</code>, then paste its signing secret
-              here. Charging saved cards and bank accounts on recurring invoices also needs{" "}
-              <code>payment_intent.succeeded</code>, <code>payment_intent.payment_failed</code>,{" "}
-              <code>payment_method.detached</code> and <code>mandate.updated</code>. Refunds need{" "}
-              <code>charge.refunded</code> and <code>refund.updated</code>.
+              <code>checkout.session.async_payment_succeeded</code> (and{" "}
+              <code>checkout.session.async_payment_failed</code> to hear about failed bank
+              payments), then paste its signing secret here. Charging saved cards and bank accounts
+              on recurring invoices also needs <code>payment_intent.succeeded</code>,{" "}
+              <code>payment_intent.payment_failed</code>, <code>payment_method.detached</code> and{" "}
+              <code>mandate.updated</code>; clients adding a card or bank account without paying
+              also need <code>setup_intent.succeeded</code> and{" "}
+              <code>setup_intent.setup_failed</code>. Refunds need <code>charge.refunded</code> and{" "}
+              <code>refund.updated</code>.
             </div>
 
             <div className="form-grid">
-              <TextField
-                label="Stripe Publishable Key (for Charge card)"
-                value={str("stripePublishableKey")}
-                onChange={set("stripePublishableKey")}
-                placeholder="pk_live_… or pk_test_…"
-              />
+              {publishableFromEnv ? (
+                <Field label="Stripe Publishable Key (for Charge card)">
+                  <input className="input" value={publishableFromEnv} readOnly disabled />
+                </Field>
+              ) : (
+                <TextField
+                  label="Stripe Publishable Key (for Charge card)"
+                  value={str("stripePublishableKey")}
+                  onChange={set("stripePublishableKey")}
+                  placeholder="pk_live_… or pk_test_…"
+                />
+              )}
             </div>
-            <div style={{ fontSize: 12.5, color: "#556b82", marginTop: -8, lineHeight: 1.5 }}>
-              Optional. With it, owners and admins can enter a client's card themselves from an
-              invoice (<strong>Charge card</strong>, FreshBooks Advanced Payments). The card goes
-              straight to Stripe in Stripe's own secure field; Freshbos never sees it.
+            <div
+              style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: -8, lineHeight: 1.5 }}
+            >
+              {publishableFromEnv ? (
+                <>
+                  Set by the server's <code>STRIPE_PUBLISHABLE_KEY</code> variable, which takes
+                  priority over this field. Change it there.{" "}
+                </>
+              ) : (
+                "Optional. "
+              )}
+              With it, owners and admins can enter a client's card themselves from an invoice (
+              <strong>Charge card</strong>, FreshBooks Advanced Payments). The card goes straight to
+              Stripe in Stripe's own secure field; Freshbos never sees it.
             </div>
+            {allSettings?.payments.stripeCurrencyWarning ? (
+              <StripeCurrencyWarning warning={allSettings.payments.stripeCurrencyWarning} />
+            ) : null}
+            {allSettings?.payments.stripeKeyModeMismatch ? (
+              <div style={{ fontSize: 12.5, color: "var(--amber)", marginTop: -8 }}>
+                The publishable key and the secret key are from different modes (one live, one
+                test). Use keys from the same mode, or Charge card fails.
+              </div>
+            ) : null}
+            {savedEnabled ? <StripeSavedCardsLink /> : null}
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
             <div
               style={{
-                border: "1px solid #d5dbe1",
+                border: "1px solid var(--border)",
                 borderRadius: 8,
                 padding: 20,
-                background: "#f8fafc",
+                background: "var(--surface-subtle)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
+                flexWrap: "wrap",
                 gap: 16,
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
                 <div
                   style={{
                     width: 48,
                     height: 48,
+                    flex: "none",
                     borderRadius: 10,
                     background: "#003087",
                     color: "#fff",
@@ -2495,13 +2846,22 @@ export function SettingsDetailPage() {
                   P
                 </div>
                 <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 16, fontWeight: 700, color: "#18294a" }}>PayPal</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 16, fontWeight: 700, color: "var(--text)" }}>
+                      PayPal
+                    </span>
                     <StatusPill tone={allSettings?.payments.paypalConfigured ? "ok" : "muted"}>
                       {allSettings?.payments.paypalConfigured ? "Configured" : "Not connected"}
                     </StatusPill>
                   </div>
-                  <div style={{ fontSize: 13, color: "#556b82", marginTop: 2, maxWidth: 560 }}>
+                  <div
+                    style={{
+                      fontSize: 13,
+                      color: "var(--text-muted)",
+                      marginTop: 2,
+                      maxWidth: 560,
+                    }}
+                  >
                     Clients can choose PayPal instead of a card when they pay an invoice. Payments
                     are recorded when PayPal confirms them, and can be refunded from Freshbos.
                   </div>
@@ -2543,19 +2903,23 @@ export function SettingsDetailPage() {
                 />
               </Field>
             </div>
-            <div style={{ fontSize: 12.5, color: "#556b82", marginTop: -8, lineHeight: 1.5 }}>
+            <div
+              style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: -8, lineHeight: 1.5 }}
+            >
               In the PayPal Developer Dashboard, open your app (Apps &amp; Credentials), copy its
               client ID and secret, and add a webhook for{" "}
               <code>
-                {typeof window !== "undefined" ? window.location.origin : ""}/api/webhooks/paypal
+                {typeof window !== "undefined" ? window.location.origin : ""}
+                {allSettings?.payments.webhookPaths.paypal ?? "/api/webhooks/paypal"}
               </code>{" "}
-              with the events <code>CHECKOUT.ORDER.APPROVED</code>,{" "}
+              with all four of these events: <code>CHECKOUT.ORDER.APPROVED</code>,{" "}
               <code>PAYMENT.CAPTURE.COMPLETED</code>, <code>PAYMENT.CAPTURE.REFUNDED</code> and{" "}
-              <code>PAYMENT.CAPTURE.REVERSED</code>. Paste the webhook's ID here: PayPal payments
-              stay off without it, because they couldn't be verified.
+              <code>PAYMENT.CAPTURE.REVERSED</code>. Without <code>CHECKOUT.ORDER.APPROVED</code>, a
+              client who approves at PayPal and closes the tab is never charged. Paste the webhook's
+              ID here: PayPal payments stay off without it, because they couldn't be verified.
             </div>
 
-            <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+            <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
             <div>
               {sectionHeading(
@@ -2597,6 +2961,9 @@ export function SettingsDetailPage() {
       case "reminders":
         return <RemindersSettings />;
 
+      case "expenses":
+        return <ExpenseSettings />;
+
       case "notifications":
         return <NotificationSettings emailConfigured={Boolean(allSettings?.emails?.configured)} />;
 
@@ -2619,10 +2986,35 @@ export function SettingsDetailPage() {
                 onChange={set("allowTips")}
               />
             </div>
-            <p style={{ fontSize: 12.5, color: "#556b82", margin: "12px 0 0" }}>
+            <p style={{ fontSize: 12.5, color: "var(--text-muted)", margin: "12px 0 0" }}>
               A tip isn't added to the invoice: it is recorded as Other Income in the Tips category,
               and the rest of the payment pays the invoice.
             </p>
+            <div style={{ marginTop: 24 }}>
+              {sectionHeading(
+                "Processing Fees",
+                "Stripe and PayPal take their fee before they pay you. Record it as an expense, so your profit and cash match what reaches your bank.",
+              )}
+              <ToggleRow
+                label="Add an expense for the processing fee of each online payment"
+                checked={feeExpensesOn}
+                onChange={(on) => {
+                  setFeeExpensesToggle(on);
+                  set("feeExpensesFrom")(on ? str("feeExpensesFrom") || today : "");
+                }}
+              />
+              {feeExpensesOn ? (
+                <div className="form-grid" style={{ marginTop: 12 }}>
+                  <Field
+                    label="For payments from"
+                    hint="Payments from this date on get their expense when you save. Leave out those whose fees you already entered, so they aren't counted twice."
+                  >
+                    <DatePicker value={str("feeExpensesFrom")} onChange={set("feeExpensesFrom")} />
+                    <FeeExpensesPreview from={str("feeExpensesFrom")} />
+                  </Field>
+                </div>
+              ) : null}
+            </div>
           </div>
         );
 
@@ -2641,6 +3033,13 @@ export function SettingsDetailPage() {
                   onChange={set("entryFormat")}
                 />
               </Field>
+              <Field label="Week starts on" full>
+                <Select
+                  value={str("weekStart") || "0"}
+                  options={WEEK_START_OPTIONS}
+                  onChange={set("weekStart")}
+                />
+              </Field>
             </div>
             {sectionHeading(
               "Time Rounding",
@@ -2655,6 +3054,65 @@ export function SettingsDetailPage() {
                 />
               </Field>
             </div>
+            {sectionHeading(
+              "Default Hourly Rate",
+              "The rate for billable time with no project, service, task or team member rate: the last one tried before time shows as having no rate.",
+            )}
+            <div className="form-grid" style={{ marginBottom: 20 }}>
+              <Field
+                label={`Default hourly rate (${str("defaultHourlyRateCurrency") || "base currency"} per hour, optional)`}
+                full
+                error={fieldError("defaultHourlyRate")}
+                hint={`In your base currency, ${str("defaultHourlyRateCurrency") || "the business's currency"}: it values only time billed in it. Rates aren't converted, so time for clients billed in another currency needs a rate in that currency on its project, service or Team Rates. Leave blank for none.`}
+              >
+                <MoneyInput
+                  value={str("defaultHourlyRate")}
+                  onChange={set("defaultHourlyRate")}
+                  currency={str("defaultHourlyRateCurrency") || undefined}
+                  ariaLabel="Default hourly rate"
+                />
+              </Field>
+            </div>
+            {sectionHeading(
+              "Project Services",
+              "The services a new project starts with. You can still add or remove services on each project.",
+            )}
+            <div className="form-grid">
+              <ServicesChecklist
+                legend="Default services for new projects"
+                emptyLabel="None selected"
+                services={serviceOptions}
+                value={(Array.isArray(form.defaultProjectServiceIds)
+                  ? (form.defaultProjectServiceIds as unknown[])
+                  : []
+                )
+                  .map(String)
+                  .filter((id) => serviceOptions.some((o) => String(o.sourceId) === id))}
+                onChange={set("defaultProjectServiceIds")}
+              />
+            </div>
+          </div>
+        );
+
+      case "invoices":
+        return (
+          <div>
+            {sectionHeading(
+              "Payment Terms",
+              "When a new invoice is due: New Invoice, Convert to Invoice, invoices generated from time, new recurring templates, and the API. A client can have their own terms (Edit Client → Payment terms).",
+            )}
+            <div className="form-grid">
+              <Field label="Payment terms" full error={fieldError("paymentTermsDays")}>
+                <PaymentTermsField
+                  value={str("paymentTermsDays")}
+                  onChange={set("paymentTermsDays")}
+                />
+              </Field>
+            </div>
+            <p style={{ fontSize: 12.5, color: "var(--text-muted)", margin: "12px 0 0" }}>
+              Existing invoices keep their due dates. You can still change the due date on any
+              invoice.
+            </p>
           </div>
         );
 
@@ -2670,7 +3128,7 @@ export function SettingsDetailPage() {
               checked={bool("autoApplyCredits")}
               onChange={set("autoApplyCredits")}
             />
-            <p style={{ fontSize: 12.5, color: "#556b82", margin: "12px 0 0" }}>
+            <p style={{ fontSize: 12.5, color: "var(--text-muted)", margin: "12px 0 0" }}>
               Credit notes and overpayments in the invoice's currency are applied, oldest first,
               before the invoice is sent or charged, so the client is only billed for what's left.
             </p>
@@ -2714,7 +3172,7 @@ export function SettingsDetailPage() {
               flexDirection: "column",
               gap: 12,
               fontSize: 13.5,
-              color: "#415364",
+              color: "var(--text-secondary)",
             }}
           >
             {sectionHeading("Billing")}
@@ -2734,7 +3192,7 @@ export function SettingsDetailPage() {
 
       default:
         return (
-          <div style={{ fontSize: 13.5, color: "#415364" }}>
+          <div style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>
             <p style={{ marginTop: 0 }}>This settings page doesn't exist.</p>
             <Link to="/settings" style={{ color: "var(--accent)", fontWeight: 600 }}>
               Back to all settings
@@ -2745,7 +3203,16 @@ export function SettingsDetailPage() {
   };
 
   return (
-    <div style={{ maxWidth: 1120, margin: "0 auto", paddingBottom: 48 }}>
+    <div
+      style={{ maxWidth: 1120, margin: "0 auto", paddingBottom: 48 }}
+      {...(editable ? unsaved.captureProps : {})}
+    >
+      {editable ? (
+        <UnsavedChangesGuard
+          isDirty={unsaved.isDirty}
+          message={`Leave this page? Your changes to ${meta?.title ?? "these settings"} haven't been saved.`}
+        />
+      ) : null}
       <div
         style={{
           display: "flex",
@@ -2765,7 +3232,7 @@ export function SettingsDetailPage() {
           >
             <ArrowLeft size={15} /> Settings
           </button>
-          <h1 style={{ fontSize: 26, fontWeight: 700, color: "#18294a", margin: 0 }}>
+          <h1 style={{ fontSize: 26, fontWeight: 700, color: "var(--text)", margin: 0 }}>
             {meta?.title ?? "Settings"}
           </h1>
         </div>
@@ -2778,8 +3245,8 @@ export function SettingsDetailPage() {
               type="button"
               className="btn primary"
               style={{
-                background: "#36a902",
-                borderColor: "#2d8f02",
+                background: "var(--ui-green)",
+                borderColor: "var(--ui-green)",
                 color: "#fff",
                 minWidth: 130,
               }}
@@ -2793,7 +3260,7 @@ export function SettingsDetailPage() {
       </div>
 
       {isError ? (
-        <div className="card pad" style={{ marginBottom: 16, color: "#b91c1c" }}>
+        <div className="card pad" style={{ marginBottom: 16, color: "var(--danger-text)" }}>
           Couldn't load settings. Saving is disabled until they load.
         </div>
       ) : null}
@@ -2803,8 +3270,8 @@ export function SettingsDetailPage() {
           aria-label="Settings sections"
           className="settings-section-nav"
           style={{
-            background: "#fff",
-            border: "1px solid #d5dbe1",
+            background: "var(--surface)",
+            border: "1px solid var(--border)",
             borderRadius: 8,
             padding: 6,
             display: "flex",
@@ -2826,7 +3293,7 @@ export function SettingsDetailPage() {
                   borderRadius: 6,
                   border: "none",
                   background: active ? "var(--accent-soft)" : "transparent",
-                  color: active ? "var(--accent)" : "#36475a",
+                  color: active ? "var(--accent)" : "var(--text-secondary)",
                   fontWeight: active ? 700 : 500,
                   fontSize: 13,
                   cursor: "pointer",
@@ -2840,7 +3307,11 @@ export function SettingsDetailPage() {
 
         <section
           className="card pad settings-detail-body"
-          style={{ background: "#fff", border: "1px solid #d5dbe1", borderRadius: 8 }}
+          style={{
+            background: "var(--surface)",
+            border: "1px solid var(--border)",
+            borderRadius: 8,
+          }}
         >
           {renderSectionContent()}
         </section>
@@ -2858,7 +3329,7 @@ export function SettingsDetailPage() {
               <button
                 type="button"
                 className="btn primary"
-                style={{ background: "#36a902", borderColor: "#2d8f02", color: "#fff" }}
+
                 onClick={handleSaveTax}
                 disabled={savingTax}
               >
@@ -2871,15 +3342,18 @@ export function SettingsDetailPage() {
           <div className="form-grid">
             <TextField
               label="Tax Name"
+              error={taxErrors.name}
               value={taxForm.name}
               onChange={(v) => setTaxForm((f) => ({ ...f, name: v }))}
               placeholder="e.g. VAT, GST, Sales Tax"
             />
-            <TextField
+            <DecimalField
               label="Tax Rate (%)"
+              error={taxErrors.rate}
               value={taxForm.rate}
               onChange={(v) => setTaxForm((f) => ({ ...f, rate: v }))}
-              type="number"
+              maxDecimals={4}
+              maxIntegerDigits={3}
               placeholder="e.g. 10"
             />
             <TextField
@@ -2895,7 +3369,7 @@ export function SettingsDetailPage() {
                   onChange={(v) => setTaxForm((f) => ({ ...f, compound: v }))}
                   ariaLabel="Compound tax"
                 />
-                <span style={{ fontSize: 13, color: "#556b82" }}>
+                <span style={{ fontSize: 13, color: "var(--text-muted)" }}>
                   Calculate this tax on top of the subtotal plus primary tax
                 </span>
               </div>
@@ -2944,7 +3418,7 @@ export function SettingsDetailPage() {
  * Profile & password (never goes through /api/settings)
  * ========================================================================== */
 
-function ProfileSection() {
+export function ProfileSection() {
   const toast = useToast();
   const qc = useQueryClient();
   const { data: user, isLoading, isError } = useSessionUser();
@@ -2956,8 +3430,11 @@ function ProfileSection() {
     timezone: "",
   });
   const [savingProfile, setSavingProfile] = useState(false);
+  const [profileEmailError, setProfileEmailError] = useState<string | null>(null);
   const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
   const [savingPw, setSavingPw] = useState(false);
+  /** Asked for when the sign-in email changes. */
+  const [emailPassword, setEmailPassword] = useState("");
   const loadedRef = useRef(false);
 
   useEffect(() => {
@@ -2970,7 +3447,7 @@ function ProfileSection() {
   if (isLoading) return <Loading />;
   if (isError || !user) {
     return (
-      <p style={{ fontSize: 13.5, color: "#b91c1c" }}>
+      <p style={{ fontSize: 13.5, color: "var(--danger-text)" }}>
         Couldn't load your profile. Try signing in again.
       </p>
     );
@@ -2980,22 +3457,39 @@ function ProfileSection() {
 
   const saveProfile = async () => {
     if (!profile.email.trim() || !isValidEmail(profile.email)) {
+      setProfileEmailError("Enter a valid email address");
       toast("Enter a valid email address", "error");
+      focusFirstInvalid();
+      return;
+    }
+    setProfileEmailError(null);
+    const emailChanging = profile.email.trim().toLowerCase() !== user.email.toLowerCase();
+    if (emailChanging && !emailPassword) {
+      toast("Enter your current password to change your email", "error");
       return;
     }
     setSavingProfile(true);
     try {
-      await sendJson("/api/auth/profile", "PUT", {
+      const saved = await sendJson<{ pendingEmail?: string | null }>("/api/auth/profile", "PUT", {
         firstName: profile.firstName.trim(),
         lastName: profile.lastName.trim(),
         email: profile.email.trim(),
+        ...(emailChanging ? { currentPassword: emailPassword } : {}),
         // The session may not include a phone; don't send "" (which would wipe a stored one) unless it was edited.
         ...(profile.phone.trim() || user.phone ? { phone: profile.phone.trim() } : {}),
         timezone: profile.timezone,
       });
       await qc.invalidateQueries({ queryKey: ["settings", "session-user"] });
       await qc.invalidateQueries({ queryKey: ["auth-session"] });
-      toast("Profile saved", "success");
+      setEmailPassword("");
+      if (saved?.pendingEmail) {
+        // The sign-in email changes only once the new address opens its link.
+        setProfile((p) => ({ ...p, email: user.email }));
+        toast(
+          `We sent a link to ${saved.pendingEmail}. Your sign-in email changes when you open it; until then, keep using ${user.email}.`,
+          "success",
+        );
+      } else toast("Profile saved", "success");
     } catch (e) {
       toast(`Couldn't save profile: ${errMsg(e)}`, "error");
     } finally {
@@ -3034,10 +3528,10 @@ function ProfileSection() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
       <div>
-        <h3 style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: "0 0 4px" }}>
+        <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text)", margin: "0 0 4px" }}>
           Personal Profile
         </h3>
-        <p style={{ fontSize: 13, color: "#556b82", margin: "0 0 16px" }}>
+        <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 16px" }}>
           Your {APP_NAME} login details.
         </p>
         <div className="form-grid">
@@ -3045,11 +3539,20 @@ function ProfileSection() {
           <TextField label="Last Name" value={profile.lastName} onChange={setP("lastName")} />
           <TextField
             label="Account Email"
+            error={profileEmailError}
             value={profile.email}
             onChange={setP("email")}
             type="email"
             required
           />
+          {profile.email.trim().toLowerCase() !== user.email.toLowerCase() ? (
+            <TextField
+              label="Current Password (to change your email)"
+              value={emailPassword}
+              onChange={setEmailPassword}
+              type="password"
+            />
+          ) : null}
           <TextField label="Phone" value={profile.phone} onChange={setP("phone")} />
           <Field label="Time Zone">
             <Select
@@ -3072,14 +3575,14 @@ function ProfileSection() {
         </div>
       </div>
 
-      <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+      <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
       <div>
         <h3
           style={{
             fontSize: 16,
             fontWeight: 700,
-            color: "#18294a",
+            color: "var(--text)",
             margin: "0 0 4px",
             display: "flex",
             alignItems: "center",
@@ -3088,7 +3591,7 @@ function ProfileSection() {
         >
           <KeyRound size={16} /> Change Password
         </h3>
-        <p style={{ fontSize: 13, color: "#556b82", margin: "0 0 16px" }}>
+        <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 16px" }}>
           Use at least {MIN_PASSWORD_LENGTH} characters. You'll need your current password.
         </p>
         <div className="form-grid">
@@ -3119,10 +3622,16 @@ function ProfileSection() {
         </div>
       </div>
 
-      <hr style={{ border: "none", borderTop: "1px solid #e2e7ed", margin: 0 }} />
+      <hr style={{ border: "none", borderTop: "1px solid var(--border)", margin: 0 }} />
 
       <div
-        style={{ fontSize: 13, color: "#556b82", display: "flex", alignItems: "center", gap: 8 }}
+        style={{
+          fontSize: 13,
+          color: "var(--text-muted)",
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+        }}
       >
         <ShieldCheck size={16} color="var(--accent)" />
         <span>
@@ -3148,16 +3657,18 @@ function SecretField({
   isSet,
   onChange,
   placeholder,
+  error,
 }: {
   label: string;
   value: string | null | undefined;
   isSet: boolean;
   onChange: (v: string | null) => void;
   placeholder?: string;
+  error?: string | null;
 }) {
   const clearing = value === null;
   return (
-    <Field label={label}>
+    <Field label={label} error={error}>
       <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
         <input
           className="input"
@@ -3198,9 +3709,9 @@ function SecretField({
 
 function StatusPill({ tone, children }: { tone: "ok" | "warn" | "muted"; children: ReactNode }) {
   const palette = {
-    ok: { bg: "#dcfce7", fg: "#15803d" },
-    warn: { bg: "#fef3c7", fg: "#b45309" },
-    muted: { bg: "#eef2f6", fg: "#475569" },
+    ok: { bg: "var(--green-soft)", fg: "var(--green-text)" },
+    warn: { bg: "var(--amber-soft)", fg: "var(--amber-text)" },
+    muted: { bg: "var(--surface-muted)", fg: "var(--text-muted)" },
   }[tone];
   return (
     <span
@@ -3237,16 +3748,42 @@ function ToggleRow({
         alignItems: "center",
         justifyContent: "space-between",
         padding: "12px 0",
-        borderBottom: "1px solid #e6ebf0",
+        borderBottom: "1px solid var(--border-subtle)",
         gap: 16,
       }}
     >
-      <span style={{ fontWeight: 500, color: "#18294a", fontSize: 13.5 }}>{label}</span>
+      <span style={{ fontWeight: 500, color: "var(--text)", fontSize: 13.5 }}>{label}</span>
       <Toggle
         checked={checked}
         onChange={onChange}
         ariaLabel={typeof label === "string" ? label : undefined}
       />
+    </div>
+  );
+}
+
+/**
+ * Under "For payments from": how many fee expenses saving adds right away (#785), for the date
+ * chosen.
+ */
+function FeeExpensesPreview({ from }: { from: string }) {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(from) ? from : "";
+  const preview = useQuery({
+    queryKey: ["fee-expenses-preview", day],
+    queryFn: () =>
+      apiGet<{ data: { count: number } }>(
+        `/api/settings/payment-options/fee-expenses-preview?from=${encodeURIComponent(day)}`,
+      ),
+    enabled: Boolean(day),
+    staleTime: 30_000,
+  });
+  const count = preview.data?.data.count;
+  if (!day || count === undefined) return null;
+  return (
+    <div role="status" style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 6 }}>
+      {count === 0
+        ? `No payments since ${formatDate(day)} need a fee expense.`
+        : `Saving adds ${count} expense${count === 1 ? "" : "s"} for payments since ${formatDate(day)}.`}
     </div>
   );
 }

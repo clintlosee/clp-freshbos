@@ -158,6 +158,50 @@ describe("email templates", () => {
     });
     expect(sent[4].subject).toBe("Hello");
     expect(sent[4].text).toBe("Hi, thanks");
+
+    // PayPal only: "Pay now" for a currency it takes, but not for KWD, which nothing can charge.
+    await t.request("PUT", "/api/settings/payments", {
+      stripe: false,
+      paypal: true,
+      paypalClientId: "client-id",
+      paypalClientSecret: "client-secret",
+      paypalWebhookId: "WH-1",
+    });
+    const send = async () =>
+      t.request("POST", "/api/emails/send", {
+        entityType: "invoice",
+        entitySourceId: "i1",
+        body: "Hi",
+        attachPdf: false,
+      });
+    await send();
+    expect(sent.at(-1)!.text).toMatch(/^Hi\n\nPay now: view and pay invoice 0042 online at/);
+    t.db.update(invoices).set({ currencyCode: "KWD" }).run();
+    await send();
+    expect(sent.at(-1)!.text).toMatch(/^Hi\n\nView invoice 0042 online at/);
+
+    // Being charged by AutoPay (a recurring invoice): no "Pay now", the client is told (#842).
+    t.db
+      .update(invoices)
+      .set({
+        currencyCode: "USD",
+        rawJson: { autobill: { status: "pending", card: "Visa ending 4242" } },
+      })
+      .run();
+    await send();
+    expect(sent.at(-1)!.text).toMatch(
+      /^Hi\n\nYour saved card \(Visa ending 4242\) is being charged automatically, so there's nothing to pay\.\n\nView invoice 0042 online at/,
+    );
+  });
+
+  it("puts the Amount Due line in the built-in invoice email, as a recurring invoice sends it (#842)", async () => {
+    const { t, sent } = await setupWithEmail();
+    await t.request("POST", "/api/emails/send", {
+      entityType: "invoice",
+      entitySourceId: "i1",
+      attachPdf: false,
+    });
+    expect(sent.at(-1)!.text).toContain("Amount Due: $10.00");
   });
 
   it("attaches the client statement for the chosen period, and refuses to send without a requested PDF", async () => {
@@ -275,6 +319,19 @@ describe("templates for every email type", () => {
     });
     expect(res.status, JSON.stringify(res.json)).toBe(200);
     expect(sent[0].subject).toBe("Statement for Client Co");
-    expect(sent[0].text).toBe("Hi Jane, here is Jan 1, 2026 to Jun 30, 2026.");
+    expect(sent[0].text).toBe("Hi Jane, here is 01/01/2026 to 06/30/2026.");
+    // The business's chosen Date Format wins over the locale's (#586).
+    await t.request("PUT", "/api/settings/business", { dateFormat: "dd/mm/yyyy" });
+    await t.request("POST", "/api/emails/send", {
+      entityType: "client_statement",
+      clientSourceId: "c1",
+      entitySourceId: "c1",
+      subject: "Statement for {{client_name}}",
+      body: "Hi {{client_first_name}}, here is {{start_date}} to {{end_date}}.",
+      attachPdf: false,
+      periodStart: "2026-01-01",
+      periodEnd: "2026-06-30",
+    });
+    expect(sent.at(-1)!.text).toBe("Hi Jane, here is 01/01/2026 to 30/06/2026.");
   });
 });

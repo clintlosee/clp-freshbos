@@ -9,8 +9,13 @@
  *    `discountable: false` (a late fee) is left out of the discount: the fee is charged as set;
  *  - tax is worked out and rounded per line and per tax, half away from zero (the second tax can compound);
  *  - the total is subtotal − discount + tax.
+ *
+ * In a whole-unit currency (JPY, KRW, UGX, ISK: src/shared/money.ts moneyDecimals) "the cent" is the
+ * whole unit: each line, the discount and each tax round to whole units, so the total is always an
+ * amount that can be charged exactly (1,234 UGX + 18% is 1,456, never 1,456.12). Amounts stay in
+ * cents (multiples of 100), so storage and the rest of the books don't change.
  */
-import { lineAmountMinor, parseMinor } from "./money";
+import { lineAmountMinor, minorStep, moneyDecimals, parseMinor, percentOfMinor } from "./money";
 import type { MoneyInput } from "./money";
 
 export type DocumentMathLine = {
@@ -43,8 +48,7 @@ function finite(v: unknown): number {
 
 /** Tax on a base in minor units at a percent rate, rounded half away from zero. */
 export function lineTaxMinor(baseMinor: number, ratePercent: number): number {
-  const v = (baseMinor * ratePercent) / 100;
-  return Math.sign(v) * Math.round(Math.abs(v));
+  return percentOfMinor(baseMinor, ratePercent);
 }
 
 /**
@@ -113,32 +117,47 @@ export function documentLineBasesMinor(
 
 export function computeDocumentMath(
   lines: DocumentMathLine[],
-  opts: { discountPercent?: MoneyInput; discountAmount?: MoneyInput } = {},
+  opts: {
+    discountPercent?: MoneyInput;
+    discountAmount?: MoneyInput;
+    /** The document's currency: a whole-unit one (JPY) rounds every amount to whole units. */
+    currency?: string | null;
+  } = {},
 ): DocumentMath {
-  const lineMinor = lines.map((l) => lineAmountMinor(l.qty, l.unitCost));
+  // Work in the currency's smallest amount (`step` cents: 1, or 100 for JPY), then back to cents.
+  const step = minorStep(opts.currency);
+  const lineUnits = lines.map((l) =>
+    lineAmountMinor(l.qty, l.unitCost, moneyDecimals(opts.currency)),
+  );
+  const lineMinor = lineUnits.map((u) => u * step);
   const subtotalMinor = lineMinor.reduce((a, b) => a + b, 0);
 
   // The discount is worked out on, and spread over, the lines it applies to (not a late fee).
   const canDiscount = lines.map((l) => l.discountable !== false);
-  const discountableMinor = lineMinor.reduce((a, m, i) => (canDiscount[i] ? a + m : a), 0);
+  const discountableUnits = lineUnits.reduce((a, u, i) => (canDiscount[i] ? a + u : a), 0);
   const discountRate = finite(opts.discountPercent);
-  const explicitMinor = Math.abs(parseMinor(opts.discountAmount ?? 0));
-  const discountMinor = Math.min(
-    Math.max(0, discountableMinor),
-    discountRate > 0 ? Math.round((discountableMinor * discountRate) / 100) : explicitMinor,
+  const explicitUnits = Math.abs(
+    parseMinor(opts.discountAmount ?? 0, moneyDecimals(opts.currency)),
   );
+  const discountUnits = Math.min(
+    Math.max(0, discountableUnits),
+    discountRate > 0 ? percentOfMinor(discountableUnits, discountRate) : explicitUnits,
+  );
+  const discountMinor = discountUnits * step;
 
-  const lineDiscountMinor = spreadDiscountMinor(lineMinor, discountMinor, canDiscount);
+  const lineDiscountMinor = spreadDiscountMinor(lineUnits, discountUnits, canDiscount).map(
+    (u) => u * step,
+  );
   const lineBaseMinor = lineMinor.map((m, i) => m - lineDiscountMinor[i]);
 
   const tax1Minor: number[] = [];
   const tax2Minor: number[] = [];
   lines.forEach((l, i) => {
-    const taxable = lineBaseMinor[i];
+    const taxable = lineBaseMinor[i] / step;
     const t1 = lineTaxMinor(taxable, finite(l.taxRate1));
     const t2 = lineTaxMinor(l.compoundedTax ? taxable + t1 : taxable, finite(l.taxRate2));
-    tax1Minor.push(t1);
-    tax2Minor.push(t2);
+    tax1Minor.push(t1 * step);
+    tax2Minor.push(t2 * step);
   });
   const taxMinor = [...tax1Minor, ...tax2Minor].reduce((a, b) => a + b, 0);
 
@@ -153,4 +172,61 @@ export function computeDocumentMath(
     taxMinor,
     totalMinor: Math.max(0, subtotalMinor - discountMinor + taxMinor),
   };
+}
+
+/**
+ * Which tax on a line compounds, from the taxes' Compound setting (FreshBooks: "compound taxes are
+ * calculated on top of primary taxes"). A line carries up to two taxes and, as in FreshBooks' line
+ * model (`compounded_tax`), only the second can compound: it is charged on the line plus the first.
+ *
+ *  - a compound second tax over a primary first tax compounds;
+ *  - a compound first tax over a primary second tax is moved to second (`swap`) and compounds;
+ *  - a compound tax on its own, or two compound taxes, has no primary tax to sit on: it is charged
+ *    on the line, like any tax.
+ */
+export function lineCompounding(
+  line: { taxName1?: string | null; taxName2?: string | null },
+  isCompound: (taxName: string) => boolean,
+): { swap: boolean; compounded: boolean } {
+  const name1 = line.taxName1?.trim();
+  const name2 = line.taxName2?.trim();
+  if (!name1 || !name2) return { swap: false, compounded: false };
+  const c1 = isCompound(name1);
+  const c2 = isCompound(name2);
+  if (c1 === c2) return { swap: false, compounded: false };
+  return { swap: c1, compounded: true };
+}
+
+/** A case-insensitive lookup of the configured taxes marked Compound, by name. */
+export function compoundTaxLookup(
+  taxes: ReadonlyArray<{ name?: string | null; compound?: boolean | number | null }>,
+): (taxName: string) => boolean {
+  const names = new Set(
+    taxes
+      .filter((t) => Boolean(t.compound) && t.name?.trim())
+      .map((t) => t.name!.trim().toLowerCase()),
+  );
+  return (taxName) => names.has(taxName.trim().toLowerCase());
+}
+
+/**
+ * Up to two taxes added on top of a pre-tax amount (an expense entered before tax), each from its
+ * percent and rounded to the cent, half away from zero. A compound tax beside a primary tax
+ * (lineCompounding) is charged on the amount plus the primary tax.
+ */
+export function taxesOnAmountMinor(
+  subtotalMinor: number,
+  taxes: ReadonlyArray<{ name?: string | null; percent: unknown }>,
+  isCompound: (taxName: string) => boolean = () => false,
+): number[] {
+  const { swap, compounded } = lineCompounding(
+    { taxName1: taxes[0]?.name, taxName2: taxes[1]?.name },
+    isCompound,
+  );
+  const out = taxes.map((t) => lineTaxMinor(subtotalMinor, finite(t.percent)));
+  if (compounded && taxes.length === 2) {
+    const [primary, compound] = swap ? [1, 0] : [0, 1];
+    out[compound] = lineTaxMinor(subtotalMinor + out[primary], finite(taxes[compound].percent));
+  }
+  return out;
 }

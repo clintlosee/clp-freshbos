@@ -77,7 +77,11 @@ async function setup(opts: { status?: number } = {}) {
           amount_total: cents,
           currency: "usd",
           payment_intent: `pi_${id}`,
-          metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: invoiceId,
+          },
         },
       },
     });
@@ -192,7 +196,7 @@ describe("owner notification events as push", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({
       kind: "payment_received",
-      title: expect.stringMatching(/^Globex has paid invoice /),
+      title: expect.stringMatching(/^Globex made a partial payment on invoice /),
       body: "Paid online: $40.00. Amount outstanding: $60.00",
       url: `/invoices/${inv}`,
       status: "pending",

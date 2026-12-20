@@ -16,12 +16,29 @@
  */
 import type { DatabaseClient } from "../../db/client";
 import { fromMinor, toMinor } from "../../shared/business";
-import { loadTaxRules } from "./account-mapping";
+import { minorStep, moneyScale } from "../../shared/money";
+
+/** Minor units of a currency (cents, or fils for KWD and the other three-decimal currencies, #481). */
+const minorIn = (v: number, currency?: string | null): number => toMinor(v, moneyScale(currency));
+const amountOfMinor = (minor: number, currency?: string | null): number =>
+  fromMinor(minor, moneyScale(currency));
+import { loadPrepaymentRule, loadTaxRules } from "./account-mapping";
 import { allocateCash } from "./cash-allocation";
 import type { CashDocument, CashStep } from "./cash-allocation";
-import { loadExpenseTaxSplit } from "./tax-lines";
+import { creditNoteTaxLines, loadExpenseTaxSplit } from "./tax-lines";
+import { creditNotes } from "../../db/schema";
+import {
+  creditRefunds,
+  isOverpaymentCreditType,
+  isPrepaymentCreditType,
+} from "../../shared/credits";
 
-export type IncomeInvoice = { amount: number; netAmount: number };
+export type IncomeInvoice = {
+  amount: number;
+  netAmount: number;
+  /** Its currency: amounts are allocated in its minor units (cents when not given). */
+  currencyCode?: string | null;
+};
 
 /** Accrual-basis income for an invoice: its amount excluding sales tax. */
 export function invoiceIncome(inv: IncomeInvoice): number {
@@ -33,28 +50,61 @@ export type CashReceipt = {
   /** Unique across receipts (a payment's source id, or a refund key). */
   id: string;
   invoiceSourceId: string | null;
+  /** A refund of a sales credit note: the credit note it pays back (#213). */
+  creditNoteSourceId?: string | null;
   date: string;
   amount: number;
+  /** Its currency, for a receipt of no known invoice (else the invoice's or credit's). */
+  currencyCode?: string | null;
+  /** A zero-total invoice settling without cash (#872): carries its signed net and tax. */
+  settles?: boolean;
 };
 
 /**
  * Cash-basis income and tax for every receipt (#172): each invoice's receipts, in date order,
- * share out its pre-tax amount and tax in whole cents, up to the invoice's total: what is paid
+ * share out its pre-tax amount and tax in whole minor units of its currency (cents; fils for KWD,
+ * #481), up to the invoice's total: what is paid
  * beyond it (`excessMinor`) is an overpayment, client credit rather than income or tax (#68). A
- * receipt with no known invoice is all income. `byEntry` has each receipt's step (netMinor = income, taxMinor = sales tax);
- * `byInvoice` has each invoice's allocation, for splitting tax over its tax lines.
+ * receipt with no known invoice is all income.
+ *
+ * A refund of a sales credit note (`creditNoteSourceId`, in `creditById`) gives back the credit's
+ * own net and tax (#213, reported by ApicVir): the credit note already reversed its sales tax on
+ * its date, so only its pre-tax share is income given back. Its refunds, in date order, share
+ * out the credit's net in whole cents the same way, so a full refund (in one or several parts)
+ * gives back exactly the credit's net, and a tax-free credit is all net.
+ *
+ * A sales credit applied to an invoice (#871) is a negative receipt on the credit too, so the
+ * credit gives back its share when it is used, as when it is refunded; the invoice's side is the
+ * payment from the credit, in its own order. A zero-total exchange invoice settles on its date
+ * (`settles`, #872). Once a document is settled its net and each signed tax equal its accrual.
+ *
+ * `byEntry` has each receipt's step (netMinor = income, taxMinor = sales tax); `byInvoice` has
+ * each invoice's allocation, for splitting tax over its tax lines.
  */
 export function allocateInvoiceCash(
   invoiceById: Map<string, IncomeInvoice>,
   receipts: CashReceipt[],
-): { byInvoice: Map<string, CashDocument>; byEntry: Map<string, CashStep> } {
+  creditById: Map<string, IncomeInvoice> = new Map(),
+): {
+  byInvoice: Map<string, CashDocument>;
+  byEntry: Map<string, CashStep>;
+  /** Each sales credit note's refunds, allocated over its total and pre-tax amount. */
+  byCredit: Map<string, CashDocument>;
+} {
   const grouped = new Map<string, CashReceipt[]>();
+  const refundsByCredit = new Map<string, CashReceipt[]>();
   const byEntry = new Map<string, CashStep>();
   for (const r of receipts) {
+    if (!r.invoiceSourceId && r.creditNoteSourceId && creditById.has(r.creditNoteSourceId)) {
+      const list = refundsByCredit.get(r.creditNoteSourceId) ?? [];
+      list.push(r);
+      refundsByCredit.set(r.creditNoteSourceId, list);
+      continue;
+    }
     const inv = r.invoiceSourceId ? invoiceById.get(r.invoiceSourceId) : undefined;
     if (!inv || !r.invoiceSourceId) {
       const [step] = allocateCash(0, 0, [
-        { id: r.id, date: r.date, amountMinor: toMinor(r.amount) },
+        { id: r.id, date: r.date, amountMinor: minorIn(r.amount, r.currencyCode) },
       ]).steps;
       byEntry.set(r.id, step);
       continue;
@@ -67,25 +117,110 @@ export function allocateInvoiceCash(
   for (const [invoiceId, list] of grouped) {
     const inv = invoiceById.get(invoiceId)!;
     const doc = allocateCash(
-      toMinor(inv.amount),
-      toMinor(inv.netAmount),
+      minorIn(inv.amount, inv.currencyCode),
+      minorIn(inv.netAmount, inv.currencyCode),
       list.map((r) => ({
         id: r.id,
         date: (r.date ?? "").slice(0, 10),
-        amountMinor: toMinor(r.amount),
+        amountMinor: minorIn(r.amount, inv.currencyCode),
+        ...(r.settles ? { settles: true } : {}),
       })),
-      { capAtTotal: true },
+      // A whole-unit currency (JPY) is shared out in whole units (#858).
+      { capAtTotal: true, unitMinor: minorStep(inv.currencyCode) },
     );
     byInvoice.set(invoiceId, doc);
     for (const step of doc.steps) byEntry.set(step.id, step);
   }
-  return { byInvoice, byEntry };
+  // Refunds are negative: each takes the change in the credit's cumulative net, uncapped.
+  const byCredit = new Map<string, CashDocument>();
+  for (const [creditId, list] of refundsByCredit) {
+    const cn = creditById.get(creditId)!;
+    const doc = allocateCash(
+      minorIn(cn.amount, cn.currencyCode),
+      minorIn(cn.netAmount, cn.currencyCode),
+      list.map((r) => ({
+        id: r.id,
+        date: (r.date ?? "").slice(0, 10),
+        amountMinor: minorIn(r.amount, cn.currencyCode),
+      })),
+      { unitMinor: minorStep(cn.currencyCode) },
+    );
+    byCredit.set(creditId, doc);
+    for (const step of doc.steps) byEntry.set(step.id, step);
+  }
+  return { byInvoice, byEntry, byCredit };
+}
+
+/** A cash refund of a sales credit note: a negative receipt, in the credit note's currency. */
+export type SalesCreditRefund = CashReceipt & {
+  currencyCode: string;
+  clientSourceId: string | null;
+};
+
+/**
+ * Sales credit notes' cash refunds and each credit's total and pre-tax amount (its total less the
+ * tax it reverses), for `allocateInvoiceCash` (#213). Shared by the cash Profit and Loss and the
+ * dashboard, so both give back only a refunded credit's net. Refunds of overpayment credits only
+ * settle the Client Credits liability, so they aren't here.
+ */
+export function loadSalesCreditCash(
+  db: DatabaseClient,
+  baseCurrency: string,
+): { refunds: SalesCreditRefund[]; totals: Map<string, IncomeInvoice> } {
+  const rows = db
+    .select()
+    .from(creditNotes)
+    .all()
+    .filter((cn) => cn.visibilityState !== 1 && !isOverpaymentCreditType(cn.creditType));
+  // A prepayment's refund only settles Client Credits too (#390), except in a period closed
+  // before that change, where it was income given back.
+  const prepaymentAsCash = loadPrepaymentRule(db);
+  const taxMinor = new Map<string, number>();
+  for (const tl of creditNoteTaxLines(db, baseCurrency))
+    taxMinor.set(tl.sourceId, (taxMinor.get(tl.sourceId) ?? 0) - tl.owedMinor);
+  const amountOf = (v: unknown) => {
+    const x = Number(String(v ?? "").replaceAll(",", ""));
+    return Number.isFinite(x) ? x : 0;
+  };
+  const totals = new Map<string, IncomeInvoice>();
+  const refunds: SalesCreditRefund[] = [];
+  for (const cn of rows) {
+    const amount = amountOf(cn.amount);
+    const currencyCode = (cn.currencyCode || baseCurrency).toUpperCase();
+    totals.set(cn.sourceId, {
+      amount,
+      netAmount: amountOfMinor(
+        minorIn(amount, currencyCode) - (taxMinor.get(cn.sourceId) ?? 0),
+        currencyCode,
+      ),
+      currencyCode,
+    });
+    const prepayment = isPrepaymentCreditType(cn.creditType);
+    for (const r of creditRefunds(cn.rawJson)) {
+      if (prepayment && prepaymentAsCash(r.date)) continue;
+      refunds.push({
+        id: `refund:${cn.sourceId}:${r.id}`,
+        invoiceSourceId: null,
+        creditNoteSourceId: cn.sourceId,
+        currencyCode: (cn.currencyCode || baseCurrency).toUpperCase(),
+        clientSourceId: cn.clientSourceId,
+        date: r.date.slice(0, 10),
+        amount: -amountOf(r.amount),
+      });
+    }
+  }
+  return { refunds, totals };
 }
 
 /** Cash-basis income of one receipt from `allocateInvoiceCash` (the whole amount when not allocated). */
-export function receiptIncome(byEntry: Map<string, CashStep>, id: string, amount: number): number {
+export function receiptIncome(
+  byEntry: Map<string, CashStep>,
+  id: string,
+  amount: number,
+  currency?: string | null,
+): number {
   const step = byEntry.get(id);
-  return step ? fromMinor(step.netMinor) : amount;
+  return step ? amountOfMinor(step.netMinor, currency) : amount;
 }
 
 /**
@@ -103,6 +238,10 @@ export function loadRecoverableExpenseTaxMinor(
 }
 
 /** The cost of an expense for profit and loss purposes: its amount less its recoverable tax. */
-export function expenseCost(amount: number, recoverableTaxMinor: number): number {
-  return fromMinor(toMinor(amount) - recoverableTaxMinor);
+export function expenseCost(
+  amount: number,
+  recoverableTaxMinor: number,
+  currency?: string | null,
+): number {
+  return amountOfMinor(minorIn(amount, currency) - recoverableTaxMinor, currency);
 }

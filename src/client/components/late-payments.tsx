@@ -1,6 +1,10 @@
 // Editors for late-payment reminders and late fees, used by Settings → Reminders, the invoice editor
 // ("Settings for this invoice") and the client form. Shapes and rules: src/shared/late-payments.ts.
+import { useMemo } from "react";
 import { Toggle } from "./inputs";
+import { DecimalInput } from "./decimal-input";
+import { useResourceList } from "../lib/api";
+import { compoundTaxLookup, lineCompounding } from "../../shared/document-math";
 import {
   MAX_REMINDER_DAYS,
   defaultLateFee,
@@ -8,6 +12,8 @@ import {
   describeReminder,
 } from "../../shared/late-payments";
 import type { LateFee, LateReminder } from "../../shared/late-payments";
+import { storedMoney } from "../../shared/money";
+import { defaultCurrency } from "../lib/format";
 
 // Wraps in narrow places (the invoice editor's settings panel): the select drops to its own line.
 const rowStyle = {
@@ -53,16 +59,15 @@ export function ReminderRowsEditor({
               onChange={(v) => update(i, { enabled: v })}
               label={<span style={{ fontSize: 12.5 }}>Reminder {r.position}</span>}
             />
-            <input
+            <DecimalInput
               className="input"
-              type="number"
-              min={0}
-              max={MAX_REMINDER_DAYS}
+              maxDecimals={0}
+              maxIntegerDigits={3}
               aria-label={`Reminder ${r.position}: days`}
               style={{ ...smallInput, width: 70 }}
               value={r.delay}
               disabled={!r.enabled}
-              onChange={(e) => update(i, { delay: clampDays(e.target.value) })}
+              onValueChange={(_, text) => update(i, { delay: clampDays(text) })}
             />
             <select
               className="select"
@@ -107,6 +112,64 @@ const FEE_KINDS = [
   { value: "flat", label: "Flat amount" },
 ];
 
+/** A sales tax from Settings → Taxes, offered for the late fee. */
+export type LateFeeTaxOption = { name: string; percent: string; compound: boolean };
+
+type TaxRow = {
+  title?: unknown;
+  name?: unknown;
+  amount?: unknown;
+  compound?: unknown;
+  rawJson?: unknown;
+};
+
+/** The saved taxes (Settings → Taxes), once each, as the late fee's tax choices. */
+export function lateFeeTaxOptions(rows: ReadonlyArray<TaxRow>): LateFeeTaxOption[] {
+  const seen = new Set<string>();
+  const out: LateFeeTaxOption[] = [];
+  for (const t of rows) {
+    const raw = (t.rawJson && typeof t.rawJson === "object" ? t.rawJson : {}) as TaxRow;
+    const name = String(raw.name ?? t.name ?? t.title ?? "").trim();
+    const n = Number(raw.amount ?? t.amount ?? 0);
+    const percent = String(Number.isFinite(n) ? n : 0);
+    if (!name || seen.has(`${name}:${percent}`)) continue;
+    seen.add(`${name}:${percent}`);
+    out.push({ name, percent, compound: Boolean(t.compound ?? raw.compound) });
+  }
+  return out;
+}
+
+/**
+ * The late fee with its two tax slots set (null clears one). Which tax compounds follows the taxes'
+ * Compound setting, the rule invoice lines use (lineCompounding): a compound tax over a primary one
+ * goes second and is charged on the fee plus the first tax.
+ */
+export function setLateFeeTaxes(
+  fee: LateFee,
+  first: { name: string; percent: string } | null,
+  second: { name: string; percent: string } | null,
+  options: ReadonlyArray<LateFeeTaxOption>,
+): LateFee {
+  const [a, b] = first ? [first, second] : [second, null];
+  const { swap, compounded } = lineCompounding(
+    { taxName1: a?.name, taxName2: b?.name },
+    compoundTaxLookup(options),
+  );
+  const [t1, t2] = swap ? [b, a] : [a, b];
+  return {
+    ...fee,
+    first_tax_name: t1?.name ?? null,
+    first_tax_percent: t1?.percent ?? "0",
+    second_tax_name: t2?.name ?? null,
+    second_tax_percent: t2?.percent ?? "0",
+    compounded_taxes: compounded,
+  };
+}
+
+function feeTax(name: string | null, percent: string): { name: string; percent: string } | null {
+  return name && Number(percent) > 0 ? { name, percent: String(Number(percent)) } : null;
+}
+
 export function LateFeeEditor({
   value,
   onChange,
@@ -119,6 +182,18 @@ export function LateFeeEditor({
   const fee = { ...defaultLateFee(), ...(value ?? {}) };
   const set = (patch: Partial<LateFee>) => onChange({ ...fee, ...patch });
   const kind = fee.type === "flat" ? "flat" : `percent:${fee.calculation_type}`;
+  const taxRows = useResourceList<TaxRow>("taxes");
+  const taxOptions = useMemo(() => lateFeeTaxOptions(taxRows.data ?? []), [taxRows.data]);
+  const taxes = [
+    feeTax(fee.first_tax_name, fee.first_tax_percent),
+    feeTax(fee.second_tax_name, fee.second_tax_percent),
+  ] as const;
+  const setTax = (slot: 0 | 1, v: string) => {
+    const i = v.lastIndexOf(":");
+    const picked = v ? { name: v.slice(0, i), percent: v.slice(i + 1) } : null;
+    const next = slot === 0 ? [picked, taxes[1]] : [taxes[0], picked];
+    onChange(setLateFeeTaxes(fee, next[0], next[1], taxOptions));
+  };
   return (
     <div style={{ display: "grid", gap: 10 }}>
       <Toggle
@@ -129,16 +204,19 @@ export function LateFeeEditor({
       {fee.enabled ? (
         <>
           <div style={{ display: "grid", gridTemplateColumns: "96px minmax(0, 1fr)", gap: 8 }}>
-            <input
+            <DecimalInput
               className="input"
-              type="number"
-              min={0}
-              step="0.01"
+              // A flat fee takes its currency's decimals (3 for KWD, none for JPY), like the server (#804).
+              maxDecimals={fee.type === "flat" ? undefined : 4}
+              maxIntegerDigits={fee.type === "flat" ? 9 : 3}
               aria-label={fee.type === "flat" ? `Late fee (${currencyCode ?? ""})` : "Late fee %"}
+              currency={
+                fee.type === "flat" ? currencyCode || defaultCurrency() || undefined : undefined
+              }
               style={smallInput}
               value={fee.value === "0" ? "" : fee.value}
               placeholder={fee.type === "flat" ? "0.00" : "0"}
-              onChange={(e) => set({ value: e.target.value })}
+              onValueChange={(_, text) => set({ value: text })}
             />
             <select
               className="select"
@@ -164,40 +242,60 @@ export function LateFeeEditor({
           </div>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
             Added
-            <input
+            <DecimalInput
               className="input"
-              type="number"
-              min={0}
-              max={MAX_REMINDER_DAYS}
+              maxDecimals={0}
+              maxIntegerDigits={3}
               aria-label="Days after the due date"
               style={{ ...smallInput, width: 74 }}
               value={fee.days}
-              onChange={(e) => set({ days: clampDays(e.target.value) })}
+              onValueChange={(_, text) => set({ days: clampDays(text) })}
             />
             days after the due date, once
           </label>
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 74px", gap: 8 }}>
-            <input
-              className="input"
-              aria-label="Late fee tax name"
-              placeholder="Tax on the fee (optional)"
-              style={smallInput}
-              value={fee.first_tax_name ?? ""}
-              onChange={(e) => set({ first_tax_name: e.target.value || null })}
-            />
-            <input
-              className="input"
-              type="number"
-              min={0}
-              max={100}
-              step="0.001"
-              aria-label="Late fee tax %"
-              placeholder="%"
-              style={smallInput}
-              value={fee.first_tax_percent === "0" ? "" : fee.first_tax_percent}
-              onChange={(e) => set({ first_tax_percent: e.target.value || "0" })}
-            />
-          </div>
+          {([0, 1] as const).map((slot) => {
+            if (slot === 1 && !taxes[0]) return null;
+            const current = taxes[slot];
+            const other = taxes[slot === 0 ? 1 : 0]?.name.trim().toLowerCase();
+            // The same tax can't be charged twice: each list leaves out the other slot's tax.
+            const choices = taxOptions.filter((t) => t.name.trim().toLowerCase() !== other);
+            return (
+              <select
+                key={slot}
+                className="select"
+                aria-label={slot === 0 ? "Late fee tax" : "Late fee second tax"}
+                style={smallInput}
+                value={current ? `${current.name}:${current.percent}` : ""}
+                onChange={(e) => setTax(slot, e.target.value)}
+              >
+                <option value="">
+                  {slot === 0
+                    ? taxOptions.length
+                      ? "No tax on the fee"
+                      : "No tax on the fee (add taxes in Settings → Taxes)"
+                    : "No second tax"}
+                </option>
+                {current &&
+                !taxOptions.some(
+                  (t) => t.name === current.name && t.percent === current.percent,
+                ) ? (
+                  <option value={`${current.name}:${current.percent}`}>
+                    {current.name} ({current.percent}%)
+                  </option>
+                ) : null}
+                {choices.map((t) => (
+                  <option key={`${t.name}:${t.percent}`} value={`${t.name}:${t.percent}`}>
+                    {t.name} ({t.percent}%){t.compound ? ", compound" : ""}
+                  </option>
+                ))}
+              </select>
+            );
+          })}
+          {fee.compounded_taxes && taxes[0] && taxes[1] ? (
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              {taxes[1].name} is compound: charged on the fee plus {taxes[0].name}.
+            </div>
+          ) : null}
         </>
       ) : null}
     </div>
@@ -209,7 +307,7 @@ export function summarizeLateFee(value: LateFee | null | undefined, currencyCode
   if (!value?.enabled || !(Number(value.value) > 0)) return "Off";
   const what =
     value.type === "flat"
-      ? `${currencyCode ? `${currencyCode} ` : ""}${Number(value.value).toFixed(2)}`
+      ? `${currencyCode ? `${currencyCode} ` : ""}${storedMoney(Number(value.value), currencyCode)}`
       : `${Number(value.value)}% of the ${value.calculation_type === "total" ? "invoice total" : "outstanding balance"}`;
   return `${what}, ${value.days} day${value.days === 1 ? "" : "s"} after the due date`;
 }

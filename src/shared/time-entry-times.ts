@@ -7,12 +7,47 @@
  * https://support.freshbooks.com/hc/en-us/articles/225525527
  */
 
+import { invalidDateMessage, isRealIsoDay } from "./iso-date";
+
 /** Settings → Time Tracking → "Track time as". */
 export const TIME_ENTRY_FORMATS = ["duration", "startEnd"] as const;
 export type TimeEntryFormat = (typeof TIME_ENTRY_FORMATS)[number];
 
 export function timeEntryFormat(value: unknown): TimeEntryFormat {
   return value === "startEnd" ? "startEnd" : "duration";
+}
+
+/** Settings → Time Tracking → "Week starts on": 0 = Sunday … 6 = Saturday (FreshBooks: Sunday). */
+export function timeWeekStart(value: unknown): number {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 && n <= 6 ? n : 0;
+}
+
+/**
+ * Seconds for a typed duration, as FreshBooks' time fields take it: "1:30", "0:90", "1:30:15",
+ * "1.5", "1h30m", "1h 30m", "2h", "45m", "90 min". "" is 0; anything else is null.
+ */
+export function parseDurationInput(value: string): number | null {
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return 0;
+  const hms = /^(\d+):(\d{1,2}):(\d{1,2})$/.exec(trimmed);
+  if (hms) return Number(hms[1]) * 3600 + Number(hms[2]) * 60 + Number(hms[3]);
+  // Minutes may run past 59 ("0:90" = 1:30).
+  const hm = /^(\d+):(\d+)$/.exec(trimmed);
+  if (hm) return Number(hm[1]) * 3600 + Number(hm[2]) * 60;
+  if (/^\d*\.?\d+$/.test(trimmed)) return Math.round(Number(trimmed) * 3600);
+  const units =
+    /^(?:(\d*\.?\d+)\s*(?:h|hr|hrs|hour|hours))?\s*(?:(\d+)\s*(?:m|min|mins|minute|minutes))?$/.exec(
+      trimmed,
+    );
+  if (units && (units[1] !== undefined || units[2] !== undefined))
+    return Math.round(Number(units[1] ?? 0) * 3600) + Number(units[2] ?? 0) * 60;
+  return null;
+}
+
+/** A timer's seconds rounded to the nearest minute (at least one), as FreshBooks' timer logs them. */
+export function timerMinuteSeconds(seconds: number): number {
+  return Math.max(60, Math.round(Math.max(0, seconds) / 60) * 60);
 }
 
 /**
@@ -57,6 +92,7 @@ export function startEndToEntry(
   end: unknown,
 ): { startedAt: string; duration: number } | { error: string } {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: "Date must be YYYY-MM-DD" };
+  if (!isRealIsoDay(date)) return { error: invalidDateMessage(date) };
   const s = parseClockTime(start);
   const e = parseClockTime(end);
   if (s === null) return { error: "Enter a start time, like 9:00 or 9:00 AM" };
@@ -102,7 +138,7 @@ export function entryStartMinutes(
  * - detailed: one line per time entry, in date order;
  * - grouped: one line per service (or task), listing each entry's date, hours and note;
  * - simple: one line per project, with the total hours.
- * Time at different rates never shares a line, so each line is still hours x one rate.
+ * Grouped and simple lines with time at several rates use the blended rate (src/shared/time-invoice-lines.ts).
  */
 export const TIME_INVOICE_FORMATS = ["detailed", "grouped", "simple"] as const;
 export type TimeInvoiceFormat = (typeof TIME_INVOICE_FORMATS)[number];

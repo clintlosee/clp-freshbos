@@ -1,7 +1,13 @@
-import { desc, eq } from "drizzle-orm";
+import { EMAIL_PROVIDER_NAMES } from "../../shared/email-providers";
+import { formatBusinessDate } from "../../shared/field-date-format";
+import type { EmailProvider } from "../../shared/email-providers";
+import { and, desc, eq, sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { clients, estimates, invoices, sentEmails } from "../../db/schema";
+import { storedEmailBody } from "../../shared/account-emails";
 import { APP_NAME } from "../../shared/app-info";
+import { savedChargePending } from "../payments/saved-cards";
 import {
   defaultDocumentEmail,
   documentTranslator,
@@ -9,6 +15,7 @@ import {
 } from "../../shared/document-i18n";
 import { resolveEmailTemplate } from "../../shared/email-templates";
 import type { EmailTemplateId } from "../../shared/email-templates";
+import { clientDocumentLocale } from "../document-locale";
 import { formatMoney, getBusinessProfile, readSettings } from "../settings-store";
 import {
   clientAccountUrl,
@@ -22,6 +29,7 @@ import {
   generateClientStatementPdfBuffer,
   generateEstimatePdfBuffer,
   generateInvoicePdfBuffer,
+  pdfWithFonts,
 } from "./pdf-service";
 
 export type SendEmailInput = {
@@ -65,7 +73,7 @@ export type ListSentEmailsFilter = {
   q?: string | null;
 };
 
-export type EmailProvider = "smtp" | "cloudflare" | "resend" | "postmark";
+export type { EmailProvider } from "../../shared/email-providers";
 
 export type SmtpConfig = {
   host: string | null;
@@ -141,13 +149,21 @@ function attachmentsOf(m: {
 }
 
 export const EMAIL_NOT_CONFIGURED_MESSAGE =
-  "Email is not configured. Set up SMTP in Settings → Email.";
+  "Email is not configured. Set it up in Settings → Email.";
 
-/** Thrown when SMTP is not configured. Routes map it to HTTP 503. */
+/** "Email is not configured (<what's missing>). Set it up in Settings → Email." */
+export function emailNotConfiguredMessage(problem: string | null | undefined): string {
+  return problem
+    ? `Email is not configured (${problem}). Set it up in Settings → Email.`
+    : EMAIL_NOT_CONFIGURED_MESSAGE;
+}
+
+/** Thrown when email is not configured. Routes map it to HTTP 503. */
 export class EmailNotConfiguredError extends Error {
   readonly status = 503;
-  constructor() {
-    super(EMAIL_NOT_CONFIGURED_MESSAGE);
+  /** Pass the database to say what's missing (see emailSetupProblem). */
+  constructor(db?: DatabaseClient) {
+    super(emailNotConfiguredMessage(db ? emailSetupProblem(db) : null));
     this.name = "EmailNotConfiguredError";
   }
 }
@@ -353,12 +369,24 @@ export function resolveEmailTransportConfig(db: DatabaseClient): EmailTransportC
   return { ...smtp, provider, apiKey };
 }
 
-export function isEmailConfigured(db: DatabaseClient): boolean {
+/**
+ * What stops email from being sent with the provider in use, or null when it's ready. Said in the
+ * "not configured" errors and on Settings → Email, so a missing piece is named instead of guessed.
+ */
+export function emailSetupProblem(db: DatabaseClient): string | null {
   const cfg = resolveEmailTransportConfig(db);
-  if (!cfg.from) return false;
-  if (cfg.provider === "smtp") return Boolean(cfg.host);
-  if (cfg.provider === "cloudflare") return emailBinding !== null;
-  return Boolean(cfg.apiKey);
+  const name = EMAIL_PROVIDER_NAMES[cfg.provider];
+  if (!cfg.from) return `no From address for ${name}`;
+  if (cfg.provider === "smtp") return cfg.host ? null : "no SMTP server";
+  if (cfg.provider === "cloudflare")
+    return emailBinding !== null
+      ? null
+      : "this Worker has no EMAIL binding for Cloudflare Email Service";
+  return cfg.apiKey ? null : `no ${name} API key`;
+}
+
+export function isEmailConfigured(db: DatabaseClient): boolean {
+  return emailSetupProblem(db) === null;
 }
 
 /** Builds the transport for a config. Returns null when the config is incomplete. */
@@ -543,36 +571,116 @@ function createPostmarkTransport(serverToken: string): EmailTransport {
   };
 }
 
-export function listSentEmails(db: DatabaseClient, filters?: ListSentEmailsFilter) {
-  const rows = db
-    .select()
-    .from(sentEmails)
-    .orderBy(desc(sentEmails.sentAt), desc(sentEmails.id))
-    .all();
-
-  return rows.filter((row) => {
-    if (filters?.clientSourceId && row.clientSourceId !== filters.clientSourceId) return false;
-    if (filters?.entityType && row.entityType !== filters.entityType) return false;
-    if (filters?.entitySourceId && row.entitySourceId !== filters.entitySourceId) return false;
-    if (filters?.q) {
-      const needle = filters.q.toLowerCase();
-      const hay = [
-        row.toEmail,
-        row.ccEmail,
-        row.subject,
-        row.body,
-        row.entityType,
-        row.entitySourceId,
-        row.clientSourceId,
-        row.status,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase();
-      if (!hay.includes(needle)) return false;
+/**
+ * Sent emails, newest first, `limit` at a time from `offset` (counted in the emails `keep` lets
+ * through: the member's view). The filters run in SQL; the search narrows in SQL and is decided by
+ * `matchesSentEmailQuery`. Rows are read a chunk at a time, so a long mail history (bodies included)
+ * is never held whole (#899). `more`: there are more after this page.
+ */
+export function listSentEmails(
+  db: DatabaseClient,
+  filters: ListSentEmailsFilter | undefined,
+  page: { limit: number; offset?: number },
+  keep: (rows: Array<typeof sentEmails.$inferSelect>) => Array<typeof sentEmails.$inferSelect> = (
+    rows,
+  ) => rows,
+): { rows: Array<typeof sentEmails.$inferSelect>; more: boolean } {
+  const q = filters?.q?.trim().toLowerCase() || undefined;
+  const parts: SQL[] = [];
+  if (filters?.clientSourceId) parts.push(eq(sentEmails.clientSourceId, filters.clientSourceId));
+  if (filters?.entityType) parts.push(eq(sentEmails.entityType, filters.entityType));
+  if (filters?.entitySourceId) parts.push(eq(sentEmails.entitySourceId, filters.entitySourceId));
+  // Narrowing only: lower() and instr() in SQLite fold ASCII letters alone.
+  if (q && /^[ -~]+$/.test(q))
+    parts.push(
+      sql`(${sql.join(
+        SEARCHED_COLUMNS.map((c) => sql`instr(lower(coalesce(${c}, '')), ${q}) > 0`),
+        sql` or `,
+      )})`,
+    );
+  const where = parts.length ? and(...parts) : undefined;
+  const offset = Math.max(0, page.offset ?? 0);
+  const limit = Math.max(1, page.limit);
+  const rows: Array<typeof sentEmails.$inferSelect> = [];
+  let matched = 0;
+  let read = 0;
+  for (;;) {
+    const chunk = db
+      .select()
+      .from(sentEmails)
+      .where(where)
+      .orderBy(desc(sentEmails.sentAt), desc(sentEmails.id))
+      .limit(SENT_EMAIL_CHUNK)
+      .offset(read)
+      .all();
+    read += chunk.length;
+    const shown = new Set(keep(chunk.filter((row) => matchesSentEmailQuery(row, q))));
+    for (const row of chunk) {
+      if (!shown.has(row)) continue;
+      if (matched >= offset + limit) return { rows, more: true };
+      if (matched >= offset) rows.push(row);
+      matched += 1;
     }
-    return true;
-  });
+    if (chunk.length < SENT_EMAIL_CHUNK) return { rows, more: false };
+  }
+}
+
+/** Sent emails read per SQL query while listing (bodies included). */
+const SENT_EMAIL_CHUNK = 200;
+
+const SEARCHED_COLUMNS = [
+  sentEmails.toEmail,
+  sentEmails.ccEmail,
+  sentEmails.subject,
+  sentEmails.body,
+  sentEmails.entityType,
+  sentEmails.entitySourceId,
+  sentEmails.clientSourceId,
+  sentEmails.status,
+];
+
+/** The search of GET /api/emails: any of the email's addresses, subject, body, document or status. */
+function matchesSentEmailQuery(
+  row: typeof sentEmails.$inferSelect,
+  q: string | undefined,
+): boolean {
+  if (!q) return true;
+  const hay = [
+    row.toEmail,
+    row.ccEmail,
+    row.subject,
+    row.body,
+    row.entityType,
+    row.entitySourceId,
+    row.clientSourceId,
+    row.status,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(q);
+}
+
+const ENGLISH_FILE_WORD = { invoice: "Invoice", estimate: "Estimate", proposal: "Proposal" };
+
+/**
+ * The document's name in its client's language for an attachment file name ("Facture-0001.pdf"),
+ * accents dropped. A name in another script stays English, so mail clients that don't decode
+ * encoded file names still show it.
+ */
+export function documentFileWord(
+  db: DatabaseClient,
+  clientSourceId: string | null | undefined,
+  kind: keyof typeof ENGLISH_FILE_WORD,
+): string {
+  const docLocale = clientDocumentLocale(db, clientSourceId);
+  const t = documentTranslator(docLocale.language, docLocale);
+  const word = t(kind)
+    .normalize("NFD")
+    .replaceAll(/[\u0300-\u036f]/g, "")
+    .trim()
+    .replaceAll(/\s+/g, "-");
+  return /^[A-Za-z-]+$/.test(word) ? word : ENGLISH_FILE_WORD[kind];
 }
 
 async function generatePdfAttachment(
@@ -584,20 +692,31 @@ async function generatePdfAttachment(
 ): Promise<PdfAttachment | null> {
   const options = { logo: await loadDocumentLogo(db) };
   if (entityType === "invoice" && entitySourceId) {
-    const buffer = generateInvoicePdfBuffer(db, entitySourceId, options);
+    const buffer = await pdfWithFonts(() => generateInvoicePdfBuffer(db, entitySourceId, options));
     const inv = db.select().from(invoices).where(eq(invoices.sourceId, entitySourceId)).get();
     return buffer
-      ? { buffer, filename: `Invoice-${inv?.invoiceNumber || entitySourceId}.pdf` }
+      ? {
+          buffer,
+          filename: `${documentFileWord(db, inv?.clientSourceId, "invoice")}-${inv?.invoiceNumber || entitySourceId}.pdf`,
+        }
       : null;
   }
   if (entityType === "estimate" && entitySourceId) {
-    const buffer = generateEstimatePdfBuffer(db, entitySourceId, {
+    const estimateOptions = {
       ...options,
-      proposalImages: await loadProposalImages(db, documentStorage(), entitySourceId),
-    });
+      proposalImages: await loadProposalImages(db, documentStorage(db), entitySourceId),
+    };
+    const buffer = await pdfWithFonts(() =>
+      generateEstimatePdfBuffer(db, entitySourceId, estimateOptions),
+    );
     const est = db.select().from(estimates).where(eq(estimates.sourceId, entitySourceId)).get();
+    const word = documentFileWord(
+      db,
+      est?.clientSourceId,
+      est?.isProposal ? "proposal" : "estimate",
+    );
     return buffer
-      ? { buffer, filename: `Estimate-${est?.estimateNumber || entitySourceId}.pdf` }
+      ? { buffer, filename: `${word}-${est?.estimateNumber || entitySourceId}.pdf` }
       : null;
   }
   if (
@@ -605,7 +724,9 @@ async function generatePdfAttachment(
     (entitySourceId || clientSourceId)
   ) {
     const targetClientId = clientSourceId || entitySourceId!;
-    const buffer = generateClientStatementPdfBuffer(db, targetClientId, period, options);
+    const buffer = await pdfWithFonts(() =>
+      generateClientStatementPdfBuffer(db, targetClientId, period, options),
+    );
     const suffix = period.end ? `-${period.end}` : "";
     return buffer ? { buffer, filename: `Statement${suffix}.pdf` } : null;
   }
@@ -651,20 +772,12 @@ function fillTemplate(template: string, vars: Record<string, string>): string {
   });
 }
 
-/** "Jan 15, 2026" in the business locale (the date is a calendar date: no timezone shift). */
-export function formatEmailDate(iso: string, locale: string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
-  if (!m) return iso;
-  try {
-    return new Intl.DateTimeFormat(locale || undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      timeZone: "UTC",
-    }).format(new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))));
-  } catch {
-    return iso.slice(0, 10);
-  }
+/**
+ * A calendar date (no timezone shift) for an email, in the business's date format (Settings →
+ * Business → Date Format, #586); Automatic writes `locale`'s numeric date.
+ */
+export function formatEmailDate(iso: string, locale: string, dateFormat?: unknown): string {
+  return formatBusinessDate(iso, locale || "en-US", dateFormat);
 }
 
 /** Removes leftover {{placeholders}} (from a custom email or an unknown name) and tidies the gaps they leave. */
@@ -739,7 +852,7 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
           ? ((doc as typeof invoices.$inferSelect).invoiceNumber ?? doc.sourceId)
           : ((doc as typeof estimates.$inferSelect).estimateNumber ?? doc.sourceId);
       // The client-portal link ("View and pay online"), when the app's address is known.
-      const link = portalUrlFor(entityType, doc.sourceId) ?? "";
+      const link = portalUrlFor(db, entityType, doc.sourceId) ?? "";
       const profile = getBusinessProfile(db);
       const currency = doc.currencyCode || profile.currency;
       const outstanding =
@@ -765,13 +878,16 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
           outstanding != null && outstanding !== ""
             ? formatMoney(outstanding, currency, docLocale.locale || profile.locale)
             : "",
-        due_date: dueIso ? formatEmailDate(dueIso, docLocale.locale || profile.locale) : "",
+        due_date: dueIso
+          ? formatEmailDate(dueIso, docLocale.locale || profile.locale, profile.dateFormat)
+          : "",
         link,
       };
       if (!resolvedTo) resolvedTo = str(client?.email);
       // Without a saved template, the built-in text is in the client's language (FreshBooks parity).
       const builtIn = defaultDocumentEmail({
         language: docLocale.language,
+        quotes: docLocale.quotes,
         kind:
           entityType === "invoice"
             ? "invoice"
@@ -779,6 +895,8 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
               ? "proposal"
               : "estimate",
         number,
+        // The amount due, as the invoice email written on the invoice page has it (#842).
+        amount: entityType === "invoice" ? vars.amount_due || undefined : undefined,
         businessName,
         recipientName: client?.firstName || clientName,
       });
@@ -794,20 +912,26 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
       resolvedSubject = fillTemplate(resolvedSubject, vars);
       resolvedBody = fillTemplate(resolvedBody, vars);
       if (link) {
-        const linkLine =
-          entityType === "invoice"
-            ? onlinePaymentReady(db) &&
+        // In the client's language, like the rest of the built-in text.
+        const linkT = documentTranslator(docLocale.language, docLocale);
+        // Being charged by AutoPay (a recurring invoice is charged just before it is emailed): no
+        // "Pay now", and the client is told it's being paid (#842).
+        const autoPay = entityType === "invoice" ? savedChargePending(doc) : null;
+        const linkLine = autoPay
+          ? `${linkT(autoPay.method === "bank" ? "emailAutoBillDebiting" : "emailAutoBillCharging", { card: autoPay.card })}\n\n${linkT("emailViewInvoiceLink", { number })}`
+          : entityType === "invoice"
+            ? onlinePaymentReady(db, currency) &&
               (doc.rawJson as Record<string, unknown> | null)?.onlinePaymentsEnabled !== false
-              ? `Pay now: view and pay invoice ${number} online at`
-              : `View invoice ${number} online at`
-            : `View and accept estimate ${number} online at`;
+              ? linkT("emailPayNowLink", { number })
+              : linkT("emailViewInvoiceLink", { number })
+            : linkT("emailViewEstimateLink", { number });
         resolvedBody = withPortalLink(resolvedBody, linkLine, link, str(saved.effectiveSignature));
       }
       // Footer: the client account, where the client sees all their documents (FreshBooks: "Log in
       // to view all invoices / estimates / proposals"). The sign-in page, never a sign-in link.
-      const accountUrl = clientAccountUrl();
+      const accountUrl = clientAccountUrl(db);
       if (accountUrl && resolvedBody !== null && !resolvedBody.includes(accountUrl)) {
-        const t = documentTranslator(docLocale.language);
+        const t = documentTranslator(docLocale.language, docLocale);
         const footer = `${t("portalEmailFooter", { business: businessName || APP_NAME })}\n${accountUrl}`;
         resolvedBody = `${resolvedBody.replace(/\s+$/, "")}\n\n--\n${footer}`;
       }
@@ -818,18 +942,23 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
     if (!resolvedTo) resolvedTo = str(client?.email);
     const clientName =
       client?.organization || [client?.firstName, client?.lastName].filter(Boolean).join(" ") || "";
+    const statementProfile = getBusinessProfile(db);
     const locale = resolveDocumentLocale({
       clientLanguage: client?.language,
       clientCountry: client?.pCountry,
-      businessLocale: getBusinessProfile(db).locale,
+      businessLocale: statementProfile.locale,
     }).locale;
     const vars: Record<string, string> = {
       client_name: clientName,
       client_first_name: client?.firstName || clientName,
       company_name: businessName,
       business_name: businessName,
-      start_date: input.periodStart ? formatEmailDate(input.periodStart, locale) : "",
-      end_date: input.periodEnd ? formatEmailDate(input.periodEnd, locale) : "",
+      start_date: input.periodStart
+        ? formatEmailDate(input.periodStart, locale, statementProfile.dateFormat)
+        : "",
+      end_date: input.periodEnd
+        ? formatEmailDate(input.periodEnd, locale, statementProfile.dateFormat)
+        : "",
     };
     if (resolvedSubject) resolvedSubject = fillTemplate(resolvedSubject, vars);
     if (resolvedBody) resolvedBody = fillTemplate(resolvedBody, vars);
@@ -854,7 +983,7 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
 
   const transportConfig = resolveEmailTransportConfig(db);
   const transport = createEmailTransport(transportConfig);
-  if (!transport || !transportConfig.from) throw new EmailNotConfiguredError();
+  if (!transport || !transportConfig.from) throw new EmailNotConfiguredError(db);
   const templateId = templateIdFor(entityType, str(input.kind));
   const replyTo =
     parseAddress(str(input.replyTo) ?? "") ??
@@ -950,7 +1079,8 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
       toEmail,
       ccEmail,
       subject,
-      body: input.storedBody ?? body,
+      // One-time sign-in, invite and reset links are never kept (src/shared/account-emails.ts).
+      body: storedEmailBody(entityType, input.storedBody ?? body),
       status,
       sentAt,
       rawJson,
@@ -973,6 +1103,7 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
 /** Client notification emails, composed in src/server/notifications/notification-emails.ts. */
 const CLIENT_NOTIFICATION_KINDS = new Set([
   "payment_receipt",
+  "payment_thank_you",
   "comment_reply",
   "credit_issued",
   "refund",
@@ -981,7 +1112,13 @@ const CLIENT_NOTIFICATION_KINDS = new Set([
 /** The template an email follows, for its Reply-To (Settings → Email → Email templates). */
 function templateIdFor(entityType: string, kind: string | null): EmailTemplateId | null {
   if (kind === "reminder") return "reminder";
-  if (kind === "payment_receipt" || kind === "credit_issued" || kind === "refund") return kind;
+  if (
+    kind === "payment_receipt" ||
+    kind === "payment_thank_you" ||
+    kind === "credit_issued" ||
+    kind === "refund"
+  )
+    return kind;
   if (kind === "comment_reply") return "comment_reply";
   if (entityType === "invoice") return "invoice";
   if (entityType === "estimate") return "estimate";
@@ -1062,7 +1199,9 @@ export function buildMimeMessage(opts: {
     textPart,
   ];
   for (const a of attachments) {
-    const safeFilename = safeAttachmentName(a.filename);
+    const plain = safeAttachmentName(a.filename);
+    // A file listed as "spec ünï.txt" (#684): encoded, as mail clients read non-ASCII names.
+    const safeFilename = encodeHeaderWord(plain);
     const mediaType = /^[a-z]+\/[a-z0-9.+-]+$/i.test(a.mediaType)
       ? a.mediaType
       : "application/octet-stream";

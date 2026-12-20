@@ -3,13 +3,15 @@
  *
  * - Restore points: Cloudflare point-in-time recovery bookmarks saved before each update and
  *   before a backup is restored. Restore one, or undo the last restore.
- * - Download backup: the whole database as database.sql (the same file as `pnpm run backup`).
- * - Restore from backup: upload a database.sql; it replaces every record.
+ * - Restore to a moment: any date and time in the last 30 days (Cloudflare keeps that history).
+ * - Download backup: this business's database as database.sql (the same file as `pnpm run backup`).
+ * - Restore from backup: upload a database.sql; it replaces every record of this business.
  *
  * Each asks for the owner's password again (and the two-factor code when it's on). Server:
  * src/server/ops/backups.ts. Files in R2 aren't in the backup file (docs/deploy-cloudflare.md).
  */
 import { useRef, useState } from "react";
+import { tabUrl } from "../lib/tab-business";
 import type { FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
@@ -35,6 +37,7 @@ type RestorePoint = {
 
 type BackupsStatus = {
   pitrAvailable: boolean;
+  momentWindow?: { earliest: string };
   restorePoints: RestorePoint[];
   undoPointId: number | null;
   twoFactorRequired: boolean;
@@ -64,9 +67,16 @@ function describePoint(p: RestorePoint): string {
   return p.note ?? "Before a restore (undo)";
 }
 
+/** `Date` as the value of an `<input type="datetime-local">` (local time, to the minute). */
+function toLocalInput(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 /** What the confirmation dialog is for. */
 type Pending =
   | { kind: "restorePoint"; point: RestorePoint; undo: boolean }
+  | { kind: "moment"; at: string }
   | { kind: "download" }
   | { kind: "upload"; file: File };
 
@@ -79,6 +89,7 @@ export function BackupsSettingsPage() {
     enabled: isOwner,
   });
   const [pending, setPending] = useState<Pending | null>(null);
+  const [moment, setMoment] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
   if (!isOwner) {
@@ -91,6 +102,17 @@ export function BackupsSettingsPage() {
   if (isLoading) return <Loading />;
 
   const undoPoint = data?.restorePoints.find((p) => p.id === data.undoPointId) ?? null;
+  const momentDate = moment ? new Date(moment) : null;
+  const earliest = data?.momentWindow ? new Date(data.momentWindow.earliest) : null;
+  const momentProblem = !momentDate
+    ? null
+    : Number.isNaN(momentDate.getTime())
+      ? "Pick a date and time."
+      : momentDate.getTime() > Date.now()
+        ? "Pick a moment in the past."
+        : earliest && momentDate.getTime() < earliest.getTime() + 5 * 60 * 1000
+          ? "Cloudflare keeps 30 days of history: pick a later moment."
+          : null;
   const docsUrl = data?.docsUrl;
 
   return (
@@ -114,7 +136,7 @@ export function BackupsSettingsPage() {
         <div style={{ minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: 22 }}>Backups</h1>
           <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Restore points, and a copy of your whole database to keep somewhere safe.
+            Restore points, and a copy of this business's books to keep somewhere safe.
           </p>
         </div>
       </div>
@@ -157,6 +179,51 @@ export function BackupsSettingsPage() {
             </button>
           </div>
         ) : null}
+        {data?.pitrAvailable ? (
+          <div
+            style={{
+              display: "grid",
+              gap: 8,
+              padding: "12px",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+            }}
+          >
+            <strong>Restore to a moment</strong>
+            <span className="muted" style={{ fontSize: 12.5 }}>
+              Put this business's books back to any date and time in the last 30 days, for example
+              just before records were deleted or imported by mistake. Only this business's books go
+              back; sign-ins and passwords stay as they are. You can undo it afterwards.
+            </span>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+              <input
+                className="input"
+                type="datetime-local"
+                aria-label="Date and time to restore to"
+                value={moment}
+                min={
+                  earliest ? toLocalInput(new Date(earliest.getTime() + 5 * 60 * 1000)) : undefined
+                }
+                max={toLocalInput(new Date())}
+                onChange={(e) => setMoment(e.target.value)}
+                style={{ width: "auto" }}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={!momentDate || Boolean(momentProblem)}
+                onClick={() =>
+                  momentDate && setPending({ kind: "moment", at: momentDate.toISOString() })
+                }
+              >
+                Restore to this moment
+              </button>
+            </div>
+            {momentProblem ? (
+              <span style={{ fontSize: 12.5, color: "var(--danger-text)" }}>{momentProblem}</span>
+            ) : null}
+          </div>
+        ) : null}
         {data && data.restorePoints.length === 0 ? (
           <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
             No restore points yet.
@@ -173,7 +240,7 @@ export function BackupsSettingsPage() {
                 justifyContent: "space-between",
                 gap: 12,
                 padding: "10px 12px",
-                border: "1px solid var(--border, #d8dee4)",
+                border: "1px solid var(--border)",
                 borderRadius: 8,
               }}
             >
@@ -206,7 +273,7 @@ export function BackupsSettingsPage() {
           <Download size={16} /> Download backup
         </h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          Your whole database as one file (<code>database.sql</code>), the same as{" "}
+          This business's books as one file (<code>database.sql</code>), the same as{" "}
           <code>pnpm run backup</code> makes. It holds password hashes, bank connection credentials
           and the secrets saved in Settings: keep it somewhere private.
         </p>
@@ -230,9 +297,11 @@ export function BackupsSettingsPage() {
           <Upload size={16} /> Restore from backup
         </h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          Replaces <strong>every</strong> record in {APP_NAME} with the backup's, and signs everyone
-          out. A restore point is saved first, so you can undo it above. The backup must come from
-          this version of {APP_NAME} or an older one.
+          Replaces <strong>every</strong> record of this business with the backup's. People who sign
+          in to this business only are signed out and get their passwords, two-factor and access
+          tokens back from the backup; anyone who also belongs to another business keeps their
+          sign-in as it is. A restore point is saved first, so you can undo it above. The backup
+          must come from this version of {APP_NAME} or an older one.
         </p>
         <R2Note docsUrl={docsUrl} />
         <input
@@ -274,7 +343,7 @@ export function BackupsSettingsPage() {
 
 function R2Note({ docsUrl }: { docsUrl: string | undefined }) {
   return (
-    <p style={{ margin: 0, fontSize: 13, color: "#8a4b00" }}>
+    <p style={{ margin: 0, fontSize: 13, color: "var(--amber)" }}>
       Uploaded files kept in your R2 bucket (receipts, attachments, logos) aren't in this file.{" "}
       {docsUrl ? (
         <a href={docsUrl} target="_blank" rel="noopener noreferrer">
@@ -313,15 +382,23 @@ function ConfirmDialog({
       ? "Download backup"
       : pending.kind === "upload"
         ? "Restore from backup"
-        : pending.undo
-          ? "Undo the last restore"
-          : "Restore the database";
+        : pending.kind === "moment"
+          ? "Restore to this moment"
+          : pending.undo
+            ? "Undo the last restore"
+            : "Restore the database";
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
+      if (pending.kind === "moment") {
+        await apiSend("/api/backups/restore-moment", "POST", { at: pending.at, ...auth() });
+        toast("Restored. Reloading…", "success");
+        window.setTimeout(() => window.location.reload(), 1500);
+        return;
+      }
       if (pending.kind === "restorePoint") {
         await apiSend("/api/backups/restore-points/restore", "POST", {
           id: pending.point.id,
@@ -337,7 +414,7 @@ function ConfirmDialog({
       });
       if (pending.kind === "download") {
         // A plain navigation: the browser streams the file to disk.
-        window.location.href = `/api/backups/download?grant=${encodeURIComponent(grant)}`;
+        window.location.href = tabUrl(`/api/backups/download?grant=${encodeURIComponent(grant)}`);
         toast("Your backup is downloading.", "success");
         onDone();
         return;
@@ -386,8 +463,8 @@ function ConfirmDialog({
         style={{ display: "grid", gap: 12, fontSize: 13.5, lineHeight: 1.5 }}
       >
         {pending.kind === "restorePoint" ? (
-          <p style={{ margin: 0, color: "#8a4b00" }}>
-            The whole database goes back to {formatWhen(pending.point.createdAt)}. Everything
+          <p style={{ margin: 0, color: "var(--amber)" }}>
+            This business's books go back to {formatWhen(pending.point.createdAt)}. Everything
             entered since is lost{pending.undo ? "" : " (you can undo this restore afterwards)"}.{" "}
             {APP_NAME} restarts; you may need to sign in again.
             {pending.point.kind === "update"
@@ -395,10 +472,20 @@ function ConfirmDialog({
               : ""}
           </p>
         ) : null}
+        {pending.kind === "moment" ? (
+          <p style={{ margin: 0, color: "var(--amber)" }}>
+            This business's books go back to about {formatWhen(pending.at)}. Everything entered
+            since is lost (you can undo this restore afterwards). Sign-ins and passwords aren't
+            changed. {APP_NAME} restarts; you may need to sign in again. If {APP_NAME} was updated
+            since then, the update runs again on the restored data.
+          </p>
+        ) : null}
         {pending.kind === "upload" ? (
-          <p style={{ margin: 0, color: "#b91c1c" }}>
-            Every record in {APP_NAME} is replaced with the contents of{" "}
-            <strong>{pending.file.name}</strong>, and everyone is signed out. A restore point is
+          <p style={{ margin: 0, color: "var(--danger-text)" }}>
+            Every record of this business is replaced with the contents of{" "}
+            <strong>{pending.file.name}</strong>. People who sign in to this business only are
+            signed out and get their passwords, two-factor and access tokens from the backup; anyone
+            who also belongs to another business keeps their sign-in as it is. A restore point is
             saved first.
           </p>
         ) : null}

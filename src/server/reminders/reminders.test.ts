@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { INVOICE_REMINDERS_WHERE_SQL } from "../../db/invoice-reminders-index";
 import * as schema from "../../db/schema";
 import {
   addIsoDays,
@@ -14,20 +15,26 @@ import { businessToday, loadReportBusinessInfo } from "../repositories/business-
 import { runReport } from "../repositories/reports";
 import { createTypedResource, getResource, updateTypedResource } from "../repositories/resources";
 import { writeSettingsSection } from "../settings-store";
-import { configureEmailBinding } from "../services/email-service";
+import { configureEmailBinding, sendEmail } from "../services/email-service";
 import type { EmailBinding } from "../services/email-service";
-import { resetRateLimit } from "../services/auth-store";
 import { computeDocumentTotals } from "../../client/pages/documents/totals";
 import { mapRawLinesToPaperLines } from "../../client/pages/forms";
+import {
+  lateFeeTaxOptions,
+  setLateFeeTaxes,
+  summarizeLateFee,
+} from "../../client/components/late-payments";
 import { invoicePaymentChoices } from "../ops/public";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import {
   GRACE_DAYS,
   dueStatus,
   fillReminderTemplate,
+  REMINDER_INVOICES_PER_RUN,
   remindersPendingAt,
   runInvoiceSteps,
   runRemindersStep,
+  sendReminderNow,
 } from "./reminders";
 
 let apps: Array<ReturnType<typeof createTestApp>> = [];
@@ -64,12 +71,19 @@ function setup(opts: { email?: boolean; appUrl?: string | null } = {}) {
     })
     .run();
   writeSettingsSection(t.db, "business", { name: "Acme Inc.", timezone: "UTC" });
-  const sends: Array<{ to: string[]; subject: string; text: string; attachments: number }> = [];
+  const sends: Array<{
+    to: string[];
+    cc?: string[];
+    subject: string;
+    text: string;
+    attachments: number;
+  }> = [];
   if (opts.email !== false) {
     const binding: EmailBinding = {
       send: vi.fn(async (m) => {
         sends.push({
           to: m.to,
+          cc: m.cc,
           subject: m.subject,
           text: String(m.text ?? ""),
           attachments: Array.isArray(m.attachments) ? m.attachments.length : 0,
@@ -259,7 +273,226 @@ describe("where an invoice's settings come from", () => {
   });
 });
 
+describe("issue #252 (reported by tommyent)", () => {
+  it("puts a client's open invoices back on the defaults when the client goes back to them", async () => {
+    const s = setup();
+    const open = s.invoice();
+    updateTypedResource(s.t.db, "clients", s.client.sourceId, { lateReminders: [ON(2), ON(9)] });
+    expect(normalizeReminders(s.inv(open.sourceId).lateRemindersJson)?.[0].enabled).toBe(true);
+    // "Use the defaults": the client form sends an empty list. Settings → Reminders has them off.
+    updateTypedResource(s.t.db, "clients", s.client.sourceId, { lateReminders: [] });
+    expect(normalizeReminders(s.inv(open.sourceId).lateRemindersJson)?.some((r) => r.enabled)).toBe(
+      false,
+    );
+    await s.step(addIsoDays(s.today, 2));
+    await s.step(addIsoDays(s.today, 9));
+    expect(s.sends).toHaveLength(0);
+  });
+
+  it("leaves an invoice's own reminders alone when a client already on the defaults is saved", () => {
+    const s = setup();
+    const own = s.invoice({ lateReminders: [ON(4)] });
+    updateTypedResource(s.t.db, "clients", s.client.sourceId, { lateReminders: [] });
+    expect(normalizeReminders(s.inv(own.sourceId).lateRemindersJson)?.[0]).toMatchObject({
+      enabled: true,
+      delay: 4,
+    });
+  });
+
+  it("saves a late fee set on a new invoice as the client's, as the editor says", () => {
+    const s = setup();
+    s.invoice({ lateFee: { enabled: true, type: "flat", value: "15", days: 5 } });
+    const client = any(getResource(s.t.db, "clients", s.client.sourceId));
+    expect(normalizeLateFee(client.lateFeeJson)).toMatchObject({ enabled: true, value: "15" });
+    expect(normalizeLateFee(s.invoice().lateFeeJson)).toMatchObject({ enabled: true, value: "15" });
+  });
+
+  it("sends no reminders and adds no late fees on a deleted client's invoices (#342)", async () => {
+    const s = setup();
+    const i = s.invoice({
+      dueDate: addIsoDays(s.today, -3),
+      lateReminders: [ON(3)],
+      lateFee: { enabled: true, type: "flat", value: "25", days: 3 },
+    });
+    updateTypedResource(s.t.db, "clients", s.client.sourceId, { visibilityState: 1 });
+    expect(remindersPendingAt(s.t.db, s.t.sqlite, Date.now())).toBeNull();
+    await s.step(s.today);
+    expect(await runInvoiceSteps(s.deps, i.sourceId, { today: s.today })).toEqual([]);
+    expect(s.sends).toHaveLength(0);
+    expect(s.inv(i.sourceId).lines).toHaveLength(1);
+    expect(s.runs()).toHaveLength(0);
+    // Restored: the steps due today run again.
+    updateTypedResource(s.t.db, "clients", s.client.sourceId, { visibilityState: 0 });
+    await s.step(s.today);
+    expect(s.inv(i.sourceId).lines).toHaveLength(2);
+    expect(s.sends).toHaveLength(1);
+  });
+
+  it("adds a late fee that was skipped as missed once its date is moved ahead", async () => {
+    const s = setup();
+    const i = s.invoice({
+      dueDate: addIsoDays(s.today, -20),
+      lateFee: { enabled: true, type: "flat", value: "25", days: 5 },
+    });
+    await s.step(s.today);
+    expect(s.runs()).toMatchObject([{ status: "skipped", detail: "missed" }]);
+    updateTypedResource(s.t.db, "invoices", i.sourceId, {
+      lateFee: { enabled: true, type: "flat", value: "25", days: 25 },
+    });
+    const now = Date.now();
+    expect(remindersPendingAt(s.t.db, s.t.sqlite, now)).toBe(
+      Date.parse(`${addIsoDays(s.today, 5)}T06:00:00Z`),
+    );
+    await s.step(addIsoDays(s.today, 4));
+    expect(s.inv(i.sourceId).lines).toHaveLength(1);
+    await s.step(addIsoDays(s.today, 5));
+    expect(s.inv(i.sourceId).lines).toHaveLength(2);
+    // Moving it again doesn't add a second fee.
+    updateTypedResource(s.t.db, "invoices", i.sourceId, {
+      lateFee: { enabled: true, type: "flat", value: "25", days: 26 },
+    });
+    await s.step(addIsoDays(s.today, 6));
+    expect(s.inv(i.sourceId).lines).toHaveLength(2);
+  });
+});
+
+describe("who reminders go to (FreshBooks: whoever the invoice was sent to)", () => {
+  it("sends scheduled and manual reminders to the invoice's last To and Cc", async () => {
+    const s = setup();
+    const i = s.invoice({ lateReminders: [ON(1)] });
+    await sendEmail(s.t.db, {
+      entityType: "invoice",
+      entitySourceId: i.sourceId,
+      clientSourceId: s.client.sourceId,
+      toEmail: "accounts@example.com",
+      ccEmail: "manager@example.com",
+      attachPdf: false,
+    });
+    await s.step(addIsoDays(s.today, 1));
+    expect(s.sends[1]).toMatchObject({
+      to: ["accounts@example.com"],
+      cc: ["manager@example.com"],
+    });
+    await sendReminderNow(s.deps, i.sourceId);
+    expect(s.sends[2]).toMatchObject({
+      to: ["accounts@example.com"],
+      cc: ["manager@example.com"],
+    });
+    // An address typed for this send wins.
+    await sendReminderNow(s.deps, i.sourceId, { toEmail: "other@example.com" });
+    expect(s.sends[3].to).toEqual(["other@example.com"]);
+    expect(s.sends[3].cc ?? []).toEqual([]);
+  });
+
+  it("falls back to the client's primary email for an invoice never emailed from here", async () => {
+    const s = setup();
+    const i = s.invoice();
+    await sendReminderNow(s.deps, i.sourceId);
+    expect(s.sends[0].to).toEqual(["jane@example.com"]);
+  });
+});
+
+describe("late-fee taxes from Settings → Taxes (FreshBooks: up to two, compound)", () => {
+  const saved = lateFeeTaxOptions([
+    { name: "GST", amount: "10", compound: false, rawJson: {} },
+    { name: "PST", amount: "5", compound: true, rawJson: {} },
+    { name: "GST", amount: "10", compound: false, rawJson: {} },
+  ]);
+
+  it("offers each saved tax once", () => {
+    expect(saved).toEqual([
+      { name: "GST", percent: "10", compound: false },
+      { name: "PST", percent: "5", compound: true },
+    ]);
+  });
+
+  it("puts a compound tax second, on the fee plus the primary tax", () => {
+    const base = normalizeLateFee({ enabled: true, type: "flat", value: "25" })!;
+    const fee = setLateFeeTaxes(
+      base,
+      { name: "PST", percent: "5" },
+      { name: "GST", percent: "10" },
+      saved,
+    );
+    expect(fee).toMatchObject({
+      first_tax_name: "GST",
+      first_tax_percent: "10",
+      second_tax_name: "PST",
+      second_tax_percent: "5",
+      compounded_taxes: true,
+    });
+    // One tax, or clearing the first: nothing to compound on.
+    const one = setLateFeeTaxes(fee, null, { name: "PST", percent: "5" }, saved);
+    expect(one).toMatchObject({
+      first_tax_name: "PST",
+      second_tax_name: null,
+      second_tax_percent: "0",
+      compounded_taxes: false,
+    });
+  });
+
+  it("charges GST 10% + PST 5% compound on a $25 fee as $28.88", async () => {
+    const s = setup();
+    const lateFee = setLateFeeTaxes(
+      normalizeLateFee({ enabled: true, type: "flat", value: "25", days: 0 })!,
+      { name: "GST", percent: "10" },
+      { name: "PST", percent: "5" },
+      saved,
+    );
+    const i = s.invoice({ lateFee });
+    await s.step(s.today);
+    expect(s.inv(i.sourceId).amount).toBe("1028.88");
+  });
+});
+
+describe("personal messages per reminder (Settings → Reminders)", () => {
+  it("sends each reminder's own message", async () => {
+    const s = setup();
+    writeSettingsSection(
+      s.t.db,
+      "reminders",
+      normalizeRemindersSettings({
+        reminders: [
+          { ...ON(1), body: "A friendly nudge." },
+          { ...ON(5), body: "Second notice: please pay." },
+        ],
+      }),
+    );
+    s.invoice();
+    await s.step(addIsoDays(s.today, 1));
+    await s.step(addIsoDays(s.today, 5));
+    expect(s.sends[0].text).toContain("A friendly nudge.");
+    expect(s.sends[1].text).toContain("Second notice: please pay.");
+    expect(s.sends[1].text).not.toContain("A friendly nudge.");
+  });
+});
+
 describe("sending reminders", () => {
+  // Many reminders: slow while the whole suite runs in parallel.
+  it(
+    "sends a batch per alarm run when many are due, and the rest in the next runs",
+    { timeout: 30_000 },
+    async () => {
+      const s = setup();
+      const due = addIsoDays(s.today, -1);
+      const count = REMINDER_INVOICES_PER_RUN + 5;
+      for (let i = 0; i < count; i += 1) s.invoice({ dueDate: due, lateReminders: [ON(1)] });
+      // Invoices with nothing switched on are never looked at.
+      s.invoice({ dueDate: due });
+
+      const next = await s.step(s.today);
+      expect(s.sends).toHaveLength(REMINDER_INVOICES_PER_RUN);
+      expect(next).not.toBeNull();
+      expect(next!).toBeLessThanOrEqual(Date.now() + 2_000);
+
+      await s.step(s.today);
+      expect(s.sends).toHaveLength(count);
+      await s.step(s.today);
+      expect(s.sends).toHaveLength(count);
+      expect(s.runs().filter((r) => r.status === "sent")).toHaveLength(count);
+    },
+  );
+
   it("sends each reminder once, on its day, never twice across alarm runs", async () => {
     const s = setup();
     const due = addIsoDays(s.today, 5);
@@ -334,6 +567,23 @@ describe("sending reminders", () => {
     expect(s.sends).toHaveLength(0);
     expect(s.runs()).toHaveLength(0);
     expect(remindersPendingAt(s.t.db, s.t.sqlite)).toBeNull();
+  });
+
+  it("sends nothing for a never-sent draft with a partial payment (#427, reported by tommyent)", async () => {
+    const s = setup();
+    const draft = s.invoice({ lateReminders: [ON(0)], status: "draft" });
+    createTypedResource(s.t.db, "payments", {
+      invoiceSourceId: draft.sourceId,
+      amount: "300.00",
+      date: s.today,
+    });
+    // It shows as sent (and overdue) only because of the payment.
+    expect(s.inv(draft.sourceId).rawJson.draft_until_paid).toBe(true);
+    await s.step(s.today);
+    await s.step(addIsoDays(s.today, 5));
+    expect(s.sends).toHaveLength(0);
+    await expect(sendReminderNow(s.deps, draft.sourceId)).rejects.toThrow(/draft/);
+    expect(s.sends).toHaveLength(0);
   });
 
   it("reminds a partly paid invoice for what's left", async () => {
@@ -582,6 +832,7 @@ describe("late fees", () => {
   it(`doesn't back-date a fee more than ${GRACE_DAYS} days late`, async () => {
     const s = setup();
     const i = s.invoice({
+      createDate: addIsoDays(s.today, -90),
       dueDate: addIsoDays(s.today, -60),
       lateFee: { enabled: true, type: "flat", value: "25", days: 30 },
     });
@@ -605,7 +856,6 @@ describe("Send Reminder action and settings API", () => {
   it("sends a one-off reminder for a sent invoice and refuses drafts", async () => {
     const t = createTestApp();
     apps.push(t);
-    resetRateLimit("setup-ip:unknown");
     expect(
       (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
         .status,
@@ -861,5 +1111,89 @@ describe("deposits and late fees", () => {
     ]);
     expect(preview.total).toBe(1050);
     expect(preview.depositBase).toBe(1000);
+  });
+});
+
+describe("which invoices are read after every change (#530)", () => {
+  it("plans the same steps whatever shape the stored settings have, and skips the rest in SQL", () => {
+    const s = setup();
+    const now = Date.now();
+    const soon = now + 2_000;
+    // Nothing switched on: nothing planned.
+    const off = s.invoice();
+    expect(remindersPendingAt(s.t.db, s.t.sqlite, now)).toBeNull();
+    const set = (column: "late_reminders_json" | "late_fee_json", value: string | null) => {
+      s.t.sqlite
+        .prepare(
+          "UPDATE invoices SET late_reminders_json = NULL, late_fee_json = NULL WHERE source_id = ?",
+        )
+        .run(off.sourceId);
+      s.t.sqlite
+        .prepare(`UPDATE invoices SET ${column} = ? WHERE source_id = ?`)
+        .run(value, off.sourceId);
+      return remindersPendingAt(s.t.db, s.t.sqlite, now);
+    };
+    const reminder = (enabled: unknown) => JSON.stringify([{ enabled, delay: 0 }]);
+    const fee = (enabled: unknown) =>
+      JSON.stringify({ enabled, type: "flat", value: "10", days: 0 });
+    // Switched on, as written by the app, by an import, or as a JSON string of the list.
+    expect(set("late_reminders_json", reminder(true))).toBe(soon);
+    expect(set("late_reminders_json", reminder("true"))).toBe(soon);
+    expect(set("late_reminders_json", reminder(1))).toBe(soon);
+    expect(set("late_reminders_json", JSON.stringify(reminder(true)))).toBe(soon);
+    expect(
+      set("late_reminders_json", JSON.stringify([{ enabled: false }, { enabled: true }])),
+    ).toBe(soon);
+    expect(set("late_fee_json", fee(true))).toBe(soon);
+    expect(set("late_fee_json", fee("1"))).toBe(soon);
+    expect(set("late_fee_json", JSON.stringify(fee(true)))).toBe(soon);
+    // Off, empty or unreadable.
+    for (const value of [reminder(false), reminder(null), reminder("false"), "[]", "{", null])
+      expect(set("late_reminders_json", value), String(value)).toBeNull();
+    for (const value of [fee(false), fee(0), "{}", "[]", "nope", null])
+      expect(set("late_fee_json", value), String(value)).toBeNull();
+    expect(
+      set("late_fee_json", JSON.stringify({ enabled: true, type: "flat", value: "0", days: 0 })),
+    ).toBeNull();
+    // Past the three items the index looks at (#534): the first three objects are the reminders.
+    expect(set("late_reminders_json", JSON.stringify([1, "x", null, { enabled: true }]))).toBe(
+      soon,
+    );
+    expect(set("late_reminders_json", JSON.stringify([7, { enabled: true }]))).toBe(soon);
+    const offThrice = [{ enabled: false }, { enabled: false }, { enabled: false }];
+    expect(
+      set("late_reminders_json", JSON.stringify([...offThrice, { enabled: true }])),
+    ).toBeNull();
+  });
+
+  it("reads them from a partial index, not every invoice (#534)", () => {
+    const s = setup();
+    s.invoice();
+    const plan = (
+      s.t.sqlite
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT "source_id", "late_reminders_json" FROM "invoices" WHERE ${INVOICE_REMINDERS_WHERE_SQL}`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(plan.join("\n")).toContain("invoices_reminders_idx");
+    const indexed = () =>
+      s.t.sqlite
+        .prepare(
+          `SELECT count(*) AS n FROM invoices INDEXED BY invoices_reminders_idx WHERE ${INVOICE_REMINDERS_WHERE_SQL}`,
+        )
+        .get() as { n: number };
+    expect(indexed().n).toBe(0);
+    s.invoice({ lateReminders: [ON(0)] });
+    expect(indexed().n).toBe(1);
+  });
+});
+
+describe("the late fee summary (#601)", () => {
+  it("writes a flat fee in the currency's decimals", () => {
+    const fee = { enabled: true, type: "flat", value: "1.005", days: 30 } as never;
+    expect(summarizeLateFee(fee, "KWD")).toBe("KWD 1.005, 30 days after the due date");
+    const usd = { enabled: true, type: "flat", value: "15", days: 1 } as never;
+    expect(summarizeLateFee(usd, "USD")).toBe("USD 15.00, 1 day after the due date");
   });
 });

@@ -6,9 +6,9 @@
  * kind of change it was and every accounting field that changed, with its old and new value. A
  * save that changed nothing has no changes, so it can be told apart from a correction.
  *
- * Only the fields named below are kept: amounts, dates, taxes, accounts, client, vendor, status and
- * the record's lines. Never notes, raw JSON, contact details or anything credential-like, so the
- * events hold only what an accountant needs to rebuild the record's figures. The events live in
+ * Only the fields named below are kept: amounts, dates, taxes, accounts, client, vendor, status,
+ * notes and terms (a client-visible note change is worth a before and after), and the record's
+ * lines. Never raw JSON, contact details or anything credential-like. The events live in
  * `app_events`, so backups and restores include them; routine pruning skips them (they are kept
  * at least FINANCIAL_AUDIT_RETENTION_DAYS, see src/server/services/auth-store.ts).
  */
@@ -21,9 +21,9 @@ import type {
   AuditValue,
   RecordAudit,
 } from "../../shared/audit-changes";
-import { formatMinor } from "../../shared/money";
+import { formatCurrencyMinor } from "../../shared/money";
 import { localDateTimeISO } from "../../shared/business";
-import { billTaxes } from "../repositories/bill-tax";
+import { billAuditLines, billTaxes } from "../repositories/bill-tax";
 import { loadReportBusinessInfo } from "../repositories/business-info";
 import { eventActor, userNames } from "../repositories/reports";
 import { getResource, isTypedResource } from "../repositories/resources";
@@ -85,6 +85,8 @@ const SPECS: Record<string, Spec> = {
       "depositAmount",
       "status",
       "visibilityState",
+      "notes",
+      "terms",
     ],
     lists: { lines: lines(DOCUMENT_LINE_FIELDS) },
   },
@@ -104,6 +106,8 @@ const SPECS: Record<string, Spec> = {
       "accepted",
       "invoiced",
       "visibilityState",
+      "notes",
+      "terms",
     ],
     lists: { lines: lines(DOCUMENT_LINE_FIELDS) },
   },
@@ -118,6 +122,7 @@ const SPECS: Record<string, Spec> = {
       "amount",
       "type",
       "visibilityState",
+      "note",
     ],
   },
   creditNotes: {
@@ -132,6 +137,8 @@ const SPECS: Record<string, Spec> = {
       "remainingAmount",
       "status",
       "visibilityState",
+      "notes",
+      "terms",
     ],
     lists: { lines: lines(DOCUMENT_LINE_FIELDS) },
   },
@@ -155,6 +162,7 @@ const SPECS: Record<string, Spec> = {
       "isCogs",
       "status",
       "visibilityState",
+      "notes",
     ],
     lists: { taxes: lines(["taxName", "taxPercent", "taxAmount"], "taxes") },
   },
@@ -164,13 +172,21 @@ const SPECS: Record<string, Spec> = {
       const bill = getResource(db, "bills", id) as Row | undefined;
       if (!bill) return undefined;
       const raw = (parseJson(bill.rawJson) ?? {}) as Row;
+      const stored = billAuditLines(bill.rawJson);
+      const billCurrency =
+        (typeof bill.currencyCode === "string" && bill.currencyCode) ||
+        (typeof raw.currency_code === "string" && raw.currency_code) ||
+        null;
       return {
         ...bill,
         category: raw.category ?? null,
-        taxes: billTaxes(bill.rawJson).map((t) => ({
+        // Prefer the lines the ledger posts (#278). Older bills can have only bill_lines rows.
+        lines: stored.length ? stored : bill.lines,
+        taxes: billTaxes(bill.rawJson, billCurrency).map((t) => ({
           taxName: t.name,
           taxPercent: t.percent,
-          taxAmount: formatMinor(t.amountMinor),
+          // billTaxes counts in the bill currency's minor units (fils for KWD, #460).
+          taxAmount: formatCurrencyMinor(t.amountMinor, billCurrency),
         })),
       };
     },
@@ -184,9 +200,14 @@ const SPECS: Record<string, Spec> = {
       "category",
       "status",
       "visibilityState",
+      "notes",
     ],
     lists: {
-      lines: lines(["description", "amount"]),
+      lines: lines([
+        "category",
+        "categorySourceId",
+        ...DOCUMENT_LINE_FIELDS.filter((f) => f !== "name"),
+      ]),
       taxes: lines(["taxName", "taxPercent", "taxAmount"], "taxes"),
     },
   },
@@ -200,6 +221,7 @@ const SPECS: Record<string, Spec> = {
       "amount",
       "type",
       "visibilityState",
+      "note",
     ],
   },
   manualJournalEntries: {
@@ -214,7 +236,7 @@ const SPECS: Record<string, Spec> = {
     lists: {
       lines: {
         from: (row) => parseJson(row.linesJson),
-        fields: ["accountSourceId", "subAccountSourceId", "debit", "credit"],
+        fields: ["accountSourceId", "subAccountSourceId", "debit", "credit", "description"],
       },
     },
   },
@@ -230,6 +252,7 @@ const SPECS: Record<string, Spec> = {
       "currencyCode",
       "amount",
       "visibilityState",
+      "note",
     ],
     lists: {
       taxes: {
@@ -237,6 +260,42 @@ const SPECS: Record<string, Spec> = {
         fields: ["name", "taxName", "percent", "taxPercent", "amount", "taxAmount"],
       },
     },
+  },
+  recurringProfiles: {
+    // A recurring template's lines are stored as JSON in the document-math shape (qty, unitCost,
+    // lineSubtotal); named like an invoice's so the history reads the same.
+    load: (db, id) => {
+      const profile = getResource(db, "recurringProfiles", id) as Row | undefined;
+      if (!profile) return undefined;
+      const items = parseJson(profile.linesJson);
+      return {
+        ...profile,
+        lines: (Array.isArray(items) ? items : []).map((l: Row) => ({
+          ...l,
+          quantity: l.quantity ?? l.qty,
+          unitCostAmount: l.unitCostAmount ?? l.unitCost,
+          amount: l.amount ?? l.lineSubtotal,
+        })),
+      };
+    },
+    fields: [
+      "profileNumber",
+      "clientSourceId",
+      "createDate",
+      "nextDate",
+      "frequency",
+      "occurrences",
+      "currencyCode",
+      "amount",
+      "discountValue",
+      "discountTotal",
+      "autoBill",
+      "status",
+      "visibilityState",
+      "notes",
+      "terms",
+    ],
+    lists: { lines: lines(DOCUMENT_LINE_FIELDS) },
   },
   taxPayments: {
     load: (db, id) => {
@@ -246,7 +305,16 @@ const SPECS: Record<string, Spec> = {
         return undefined;
       }
     },
-    fields: ["taxName", "date", "currencyCode", "amount", "periodStart", "periodEnd", "reference"],
+    fields: [
+      "taxName",
+      "date",
+      "currencyCode",
+      "amount",
+      "periodStart",
+      "periodEnd",
+      "reference",
+      "notes",
+    ],
   },
   timeEntries: {
     fields: [
@@ -260,6 +328,7 @@ const SPECS: Record<string, Spec> = {
       "billable",
       "billed",
       "invoiceSourceId",
+      "note",
     ],
   },
 };

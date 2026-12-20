@@ -1,22 +1,35 @@
 /**
- * Settings → API & MCP (`/settings/mcp`).
+ * Settings → AI Assistants & MCP (`/settings/mcp`).
  *
- * Lets the signed-in user create and revoke Personal Access Tokens (`fbos_...`), see and disconnect
- * apps connected with OAuth sign-in (Claude on the web, desktop and mobile), and copy ready-to-paste
- * MCP client configurations for Claude Code, Cursor, etc.
- * Every member may use it (the API lets every role manage their own tokens); members without
- * the Settings module reach it from the account menu.
+ * Shows how to connect common AI assistants (Claude, Claude Code, ChatGPT, Codex, Cursor, VS Code)
+ * to this install's MCP endpoint, example prompts to try, apps connected with OAuth sign-in, and
+ * Personal Access Tokens (`fbos_...`) for clients without sign-in.
+ * Every member may use it (the API lets every role manage their own tokens), so the sidebar links
+ * to it for everyone.
  */
+import { formatDate as formatBusinessDay } from "../lib/format";
 import { useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, KeyRound, Link2, Plus, Trash2 } from "lucide-react";
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  KeyRound,
+  Link2,
+  MessageSquareText,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
+import { MCP_EXAMPLE_PROMPTS, TOKEN_PLACEHOLDER, mcpClientGuides } from "../../shared/mcp-connect";
+import type { McpClientGuide } from "../../shared/mcp-connect";
 import { apiGet, apiSend, errorMessage } from "../lib/api";
-import { Loading } from "../components/ui";
+import { Loading, onTabListKeyDown } from "../components/ui";
 import { useToast } from "../components/toast";
 import { useSession } from "../lib/session";
+import { DecimalInput } from "../components/decimal-input";
 
 type ApiTokenRecord = {
   id: string;
@@ -57,13 +70,14 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
 
   if (multiline) {
     return (
-      <div style={{ position: "relative" }}>
+      <div style={{ position: "relative", minWidth: 0, maxWidth: "100%" }}>
         <pre
           style={{
             margin: 0,
+            maxWidth: "100%",
             padding: "12px 14px",
-            background: "var(--surface-subtle, #f6f8fa)",
-            border: "1px solid var(--border, #d8dee4)",
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
             borderRadius: 8,
             fontSize: 12.5,
             overflowX: "auto",
@@ -91,8 +105,8 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
           flex: 1,
           minWidth: 0,
           padding: "8px 10px",
-          background: "var(--surface-subtle, #f6f8fa)",
-          border: "1px solid var(--border, #d8dee4)",
+          background: "var(--surface-subtle)",
+          border: "1px solid var(--border)",
           borderRadius: 6,
           fontSize: 13,
           wordBreak: "break-all",
@@ -108,11 +122,7 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
 }
 
 function formatDate(iso: string | null): string {
-  if (!iso) return "Never";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime())
-    ? iso
-    : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  return iso ? formatBusinessDay(iso) : "Never";
 }
 
 export function McpSettingsPage() {
@@ -134,7 +144,10 @@ export function McpSettingsPage() {
 
   const tokensQuery = useQuery({
     queryKey: TOKENS_KEY,
-    queryFn: () => apiGet<{ data: ApiTokenRecord[] }>("/api/auth/tokens"),
+    queryFn: () =>
+      apiGet<{ data: ApiTokenRecord[]; mcpUrl?: string | null; mcpPath?: string }>(
+        "/api/auth/tokens",
+      ),
   });
 
   const appsQuery = useQuery({
@@ -157,22 +170,11 @@ export function McpSettingsPage() {
     }
   };
 
-  const mcpUrl = `${window.location.origin}/api/mcp`;
-  const tokenPlaceholder = newToken?.token ?? "fbos_YOUR_TOKEN_HERE";
-  const mcpConfigSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        freshbos: {
-          url: mcpUrl,
-          headers: {
-            Authorization: `Bearer ${tokenPlaceholder}`,
-          },
-        },
-      },
-    },
-    null,
-    2,
-  );
+  // APP_URL when the server has one, else the address this page was opened at.
+  const mcpUrl =
+    tokensQuery.data?.mcpUrl ||
+    `${window.location.origin}${tokensQuery.data?.mcpPath ?? "/api/mcp"}`;
+  const guides = mcpClientGuides(mcpUrl, newToken?.token ?? TOKEN_PLACEHOLDER);
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -251,10 +253,10 @@ export function McpSettingsPage() {
           </Link>
         ) : null}
         <div style={{ minWidth: 0 }}>
-          <h1 style={{ margin: 0, fontSize: 22 }}>API &amp; MCP Server</h1>
+          <h1 style={{ margin: 0, fontSize: 22 }}>AI Assistants &amp; MCP</h1>
           <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Connect AI assistants (Claude, Claude Code, Cursor) to your {APP_NAME} books over
-            Streamable HTTP MCP.
+            Connect an AI assistant to your {APP_NAME} books to ask questions, run reports and draft
+            invoices.
           </p>
         </div>
       </div>
@@ -269,13 +271,16 @@ export function McpSettingsPage() {
         className="card"
         style={{ padding: 20, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}
       >
-        <h2 style={{ margin: 0, fontSize: 16 }}>MCP Endpoint</h2>
+        <h2 style={{ margin: 0, fontSize: 16 }}>Connect your AI assistant</h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          Streamable HTTP (JSON-RPC 2.0) endpoint. Tokens inherit your role's permissions and
-          respect read-only mode.
+          Your MCP server URL. The assistant acts as you, with your role's permissions, and you can
+          make a connection read-only.
         </p>
         <CopyBox value={mcpUrl} />
+        <ConnectGuides guides={guides} />
       </section>
+
+      <ExamplePrompts />
 
       <section
         className="card"
@@ -283,11 +288,8 @@ export function McpSettingsPage() {
       >
         <h2 style={{ margin: 0, fontSize: 16 }}>Connected apps</h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          To add {APP_NAME} to Claude (web, desktop and mobile), go to{" "}
-          <strong>Customize → Connectors</strong> on claude.ai, choose{" "}
-          <strong>Add → Add custom connector</strong>, paste the endpoint above, then click{" "}
-          <strong>Connect</strong>. You sign in here and choose read-only or full access; there is
-          no token to copy. Apps you connect this way are listed below.
+          Assistants that sign in to {APP_NAME} (Claude, ChatGPT, Codex, Cursor and others) are
+          listed here. Disconnect one to stop its access right away.
         </p>
         {apps.length === 0 ? (
           <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
@@ -305,7 +307,7 @@ export function McpSettingsPage() {
                   justifyContent: "space-between",
                   gap: 12,
                   padding: "10px 12px",
-                  border: "1px solid var(--border, #d8dee4)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                 }}
               >
@@ -377,14 +379,13 @@ export function McpSettingsPage() {
             </label>
             <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
               <span>Expires in (days)</span>
-              <input
-                type="number"
+              <DecimalInput
                 className="input"
                 placeholder="Never"
-                min={1}
-                max={3650}
+                maxDecimals={0}
+                maxIntegerDigits={4}
                 value={expiresInDays}
-                onChange={(e) => setExpiresInDays(e.target.value)}
+                onValueChange={(_, text) => setExpiresInDays(text)}
               />
             </label>
           </div>
@@ -421,7 +422,8 @@ export function McpSettingsPage() {
 
         {tokens.length === 0 ? (
           <p className="muted" style={{ margin: "4px 0 0", fontSize: 13.5 }}>
-            No active tokens yet. Create one above to connect an MCP client.
+            No active tokens yet. Create one for clients that can't sign in, then send it as an{" "}
+            <code>Authorization: Bearer</code> header.
           </p>
         ) : (
           <div style={{ display: "grid", gap: 8, marginTop: 4 }}>
@@ -435,7 +437,7 @@ export function McpSettingsPage() {
                   justifyContent: "space-between",
                   gap: 12,
                   padding: "10px 12px",
-                  border: "1px solid var(--border, #d8dee4)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                 }}
               >
@@ -456,6 +458,7 @@ export function McpSettingsPage() {
                   className="btn btn-secondary"
                   onClick={() => handleRevoke(t)}
                   disabled={revokingId === t.id}
+                  aria-label={`Revoke ${t.name}`}
                   style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
                 >
                   <Trash2 size={13} /> {revokingId === t.id ? "Revoking..." : "Revoke"}
@@ -465,18 +468,161 @@ export function McpSettingsPage() {
           </div>
         )}
       </section>
-
-      <section
-        className="card"
-        style={{ padding: 20, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}
-      >
-        <h2 style={{ margin: 0, fontSize: 16 }}>Client Configuration</h2>
-        <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          For clients without sign-in, add this to the MCP client configuration (Cursor, Claude
-          Code, etc.) with a personal access token:
-        </p>
-        <CopyBox value={mcpConfigSnippet} multiline />
-      </section>
     </div>
+  );
+}
+
+/** Renders `**bold**` and `` `code` `` in guide steps. */
+function StepText({ text }: { text: string }) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.startsWith("**") ? (
+          <strong key={i}>{part.slice(2, -2)}</strong>
+        ) : part.startsWith("`") ? (
+          <code key={i}>{part.slice(1, -1)}</code>
+        ) : (
+          part
+        ),
+      )}
+    </>
+  );
+}
+
+function ConnectGuides({ guides }: { guides: McpClientGuide[] }) {
+  const [activeId, setActiveId] = useState(guides[0]?.id ?? "");
+  const active = guides.find((g) => g.id === activeId) ?? guides[0];
+  if (!active) return null;
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12, minWidth: 0 }}>
+      <div
+        className="tabs"
+        role="tablist"
+        aria-label="AI assistant"
+        onKeyDown={onTabListKeyDown}
+        style={{ flexWrap: "wrap", marginBottom: 0 }}
+      >
+        {guides.map((g) => (
+          <button
+            key={g.id}
+            type="button"
+            role="tab"
+            id={`mcp-tab-${g.id}`}
+            aria-selected={g.id === active.id}
+            tabIndex={g.id === active.id ? 0 : -1}
+            aria-controls="mcp-tab-panel"
+            className={`tab ${g.id === active.id ? "active" : ""}`}
+            style={{ padding: "8px 12px" }}
+            onClick={() => setActiveId(g.id)}
+          >
+            {g.label}
+          </button>
+        ))}
+      </div>
+      <div
+        role="tabpanel"
+        id="mcp-tab-panel"
+        aria-labelledby={`mcp-tab-${active.id}`}
+        style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 10, minWidth: 0 }}
+      >
+        <ol
+          style={{
+            margin: 0,
+            paddingLeft: 20,
+            display: "grid",
+            gap: 6,
+            fontSize: 13.5,
+            minWidth: 0,
+            overflowWrap: "anywhere",
+          }}
+        >
+          {active.steps.map((step) => (
+            <li key={step}>
+              <StepText text={step} />
+            </li>
+          ))}
+        </ol>
+        {active.snippet ? <CopyBox value={active.snippet.value} multiline /> : null}
+        {active.oauth ? (
+          <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+            Sign-in uses OAuth, so there's no token to copy. Your {APP_NAME} must be reachable over
+            HTTPS.
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function CopyPromptButton({ prompt }: { prompt: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+  return (
+    <button
+      type="button"
+      className="btn btn-secondary"
+      onClick={copy}
+      aria-label={`Copy prompt: ${prompt}`}
+      style={{ padding: "4px 10px", fontSize: 12, flexShrink: 0 }}
+    >
+      {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+function ExamplePrompts() {
+  return (
+    <section
+      className="card"
+      style={{ padding: 20, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}
+    >
+      <h2 style={{ margin: 0, fontSize: 16 }}>Things to try</h2>
+      <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
+        Once connected, ask your assistant in plain language. Prompts marked "Write" need a
+        connection with write access.
+      </p>
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 300px), 1fr))",
+          gap: 8,
+        }}
+      >
+        {MCP_EXAMPLE_PROMPTS.map((example) => (
+          <div
+            key={example.prompt}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              padding: "10px 12px",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              minWidth: 0,
+            }}
+          >
+            <MessageSquareText size={15} style={{ flexShrink: 0, opacity: 0.7 }} />
+            <span style={{ flex: 1, minWidth: 0, fontSize: 13.5 }}>
+              {example.prompt}
+              {example.writes ? (
+                <span className="badge" style={{ marginLeft: 6 }}>
+                  Write
+                </span>
+              ) : null}
+            </span>
+            <CopyPromptButton prompt={example.prompt} />
+          </div>
+        ))}
+      </div>
+    </section>
   );
 }

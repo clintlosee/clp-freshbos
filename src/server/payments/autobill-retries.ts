@@ -18,18 +18,25 @@
  */
 import { and, asc, eq, lte } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
-import { autobillRetries, invoices } from "../../db/schema";
+import { autobillRetries, clients, invoices } from "../../db/schema";
 import { parseMinor } from "../../shared/money";
 import { isRecord, stringOrNull } from "../app-helpers";
 import {
   cancelStripePaymentIntent,
   expireStripeCheckoutSession,
-  getStripeCheckoutSession,
   getStripePaymentIntent,
 } from "../stripe";
 import type { StripeConfig } from "../stripe";
-import { autoBillInvoice, autoBillStateOf, setAutoBillState } from "./saved-cards";
+import { oneAtATime } from "./charge-lock";
+import { settlePriorCheckout } from "./checkout-reconcile";
+import {
+  autoBillInvoice,
+  autoBillStateOf,
+  isSavedChargePending,
+  setAutoBillState,
+} from "./saved-cards";
 import type { AutoBillResult } from "./saved-cards";
+import { settleTypedCharge } from "./virtual-terminal";
 
 type RecordEvent = (type: string, source: string, payload: Record<string, unknown>) => void;
 export type RetryDeps = {
@@ -101,8 +108,8 @@ function claim(db: DatabaseClient, invoiceSourceId: string, attempt: number): bo
         eq(autobillRetries.status, "scheduled"),
       ),
     )
-    .run() as { changes?: number };
-  return (res.changes ?? 0) > 0;
+    .run();
+  return res.changes > 0;
 }
 
 /** Runs the retries that are due. Returns when to run next (epoch ms) or null. Never throws. */
@@ -199,8 +206,8 @@ export async function retryAutoBillNow(
       updatedAt: nowIso,
     })
     .onConflictDoNothing()
-    .run() as { changes?: number };
-  if ((inserted.changes ?? 0) === 0) {
+    .run();
+  if (inserted.changes === 0) {
     const existing = deps.db
       .select()
       .from(autobillRetries)
@@ -211,10 +218,18 @@ export async function retryAutoBillNow(
         ),
       )
       .get();
-    // A canceled scheduled row for this attempt (just above) can be taken over; anything else is
-    // already running or ran.
-    if (!existing || existing.status !== "canceled")
-      throw new RetryError(409, "This payment is already being retried.");
+    // This attempt never took the invoice's state past it, so no charge for it failed or went
+    // through: a canceled scheduled row (just above) or a skipped one (Stripe wasn't set up, or an
+    // earlier run stopped before charging) can be taken over, and so can one cut off while running.
+    // Charging again under the same attempt reuses its Stripe idempotency key, so a charge that did
+    // reach Stripe isn't made twice. Only an attempt running right now is refused.
+    const stale = new Date(Date.now() - STUCK_RUNNING_MS).toISOString();
+    const takeable =
+      existing &&
+      (existing.status === "canceled" ||
+        existing.status === "skipped" ||
+        (existing.status === "running" && existing.updatedAt <= stale));
+    if (!existing || !takeable) throw new RetryError(409, "This payment is already being retried.");
     const res = deps.db
       .update(autobillRetries)
       .set({ status: "running", trigger: "manual", detail: null, updatedAt: nowIso })
@@ -222,12 +237,12 @@ export async function retryAutoBillNow(
         and(
           eq(autobillRetries.invoiceSourceId, invoiceSourceId),
           eq(autobillRetries.attempt, attempt),
-          eq(autobillRetries.status, "canceled"),
+          eq(autobillRetries.status, existing.status),
+          eq(autobillRetries.updatedAt, existing.updatedAt),
         ),
       )
-      .run() as { changes?: number };
-    if ((res.changes ?? 0) === 0)
-      throw new RetryError(409, "This payment is already being retried.");
+      .run();
+    if (res.changes === 0) throw new RetryError(409, "This payment is already being retried.");
   }
   try {
     return await runClaimedAttempt(deps, invoiceSourceId, attempt);
@@ -252,8 +267,20 @@ export class RetryError extends Error {
   }
 }
 
-/** One claimed attempt: the checks that keep it from charging twice, then the charge. */
-async function runClaimedAttempt(
+/**
+ * One claimed attempt: the checks that keep it from charging twice, then the charge. The invoice is
+ * held throughout (./charge-lock.ts), so the client's portal, Checkout or staff's Charge Card can't
+ * start a charge while this one awaits Stripe (#597).
+ */
+function runClaimedAttempt(
+  deps: RetryDeps,
+  invoiceSourceId: string,
+  attempt: number,
+): Promise<RetryOutcome> {
+  return oneAtATime(deps.db, invoiceSourceId, () => runHeldAttempt(deps, invoiceSourceId, attempt));
+}
+
+async function runHeldAttempt(
   deps: RetryDeps,
   invoiceSourceId: string,
   attempt: number,
@@ -264,12 +291,24 @@ async function runClaimedAttempt(
     return { status: "skipped", reason };
   };
   const inv = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
-  if (!inv || (inv.visibilityState ?? 0) !== 0) return skip("The invoice was deleted.");
+  // Archived invoices are still owed (#217) and keep being retried; deleted ones stop (#342).
+  if (!inv || inv.visibilityState === 1) return skip("The invoice was deleted.");
+  // A deleted client is charged nothing more, retries already scheduled included (#342).
+  if (
+    inv.clientSourceId &&
+    db
+      .select({ v: clients.visibilityState })
+      .from(clients)
+      .where(eq(clients.sourceId, inv.clientSourceId))
+      .get()?.v === 1
+  )
+    return skip("The client was deleted.");
   const outstanding =
     inv.outstanding !== null && inv.outstanding !== "" ? inv.outstanding : inv.amount;
-  if (parseMinor(outstanding ?? 0) <= 0) return skip("The invoice is paid.");
+  // In thousandths: a KWD 0.004 balance is still owed (#460).
+  if (parseMinor(outstanding ?? 0, 3) <= 0) return skip("The invoice is paid.");
   const state = autoBillStateOf(inv);
-  if (state?.status === "paid" || state?.status === "pending")
+  if (state?.status === "paid" || isSavedChargePending(inv))
     return skip("A payment for the invoice is already going through.");
   if (!stripe) return skip("Stripe isn't set up in Settings → Payments.");
 
@@ -277,26 +316,36 @@ async function runClaimedAttempt(
   const raw = isRecord(inv.rawJson) ? inv.rawJson : {};
   const checkoutId = isRecord(raw.stripe_checkout) ? stringOrNull(raw.stripe_checkout.id) : null;
   if (checkoutId) {
-    const recorded = deps.sqlite
-      .prepare("SELECT 1 AS x FROM stripe_events WHERE id = ?")
-      .get(`session:${checkoutId}`);
-    if (!recorded) {
-      const session = await getStripeCheckoutSession(stripe, checkoutId);
-      const failed =
-        session?.paymentStatus !== "paid" &&
-        (session?.paymentIntentStatus === "requires_payment_method" ||
-          session?.paymentIntentStatus === "canceled");
-      if (session?.status === "complete" && !failed)
+    // One paid while its webhook was missed is recorded now (checkout-reconcile.ts).
+    const recorder = {
+      db: deps.db,
+      sqlite: deps.sqlite,
+      services: { recordEvent: deps.recordEvent ?? (() => {}) },
+    };
+    const settled = await settlePriorCheckout(recorder, stripe, checkoutId);
+    if (settled.state === "recorded")
+      return skip("The client paid online; the payment was recorded.");
+    if (settled.state === "clearing")
+      return skip("The client paid online; the payment is being recorded.");
+    if (settled.state === "open") {
+      // The client could pay it while the retry charges: close it first.
+      await expireStripeCheckoutSession(stripe, checkoutId);
+      const after = await settlePriorCheckout(recorder, stripe, checkoutId);
+      if (after.state === "recorded")
+        return skip("The client paid online; the payment was recorded.");
+      if (after.state === "clearing")
         return skip("The client paid online; the payment is being recorded.");
-      if (session?.status === "open") {
-        // The client could pay it while the retry charges: close it first.
-        await expireStripeCheckoutSession(stripe, checkoutId);
-        const after = await getStripeCheckoutSession(stripe, checkoutId);
-        if (after?.status === "complete")
-          return skip("The client paid online; the payment is being recorded.");
-      }
     }
   }
+
+  // A Charge Card PaymentIntent staff left open for a typed card: canceled, so it can't be paid too.
+  const typed = await settleTypedCharge(
+    { db, sqlite: deps.sqlite, recordEvent: deps.recordEvent ?? (() => {}), stripe },
+    invoiceSourceId,
+  );
+  if (typed === "recorded")
+    return skip("A card charged with Charge Card paid it; it was recorded.");
+  if (typed === "clearing") return skip("A card charged with Charge Card is going through.");
 
   // The previous attempt's PaymentIntent: never let it go through alongside the new one.
   if (state?.paymentIntentId) {

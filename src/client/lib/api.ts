@@ -1,6 +1,9 @@
 // Typed API client + React Query hooks for the Freshbos UI.
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CLIENT_REQUEST_ID_KEY, EXPECTED_VERSION_KEY } from "../../shared/record-version";
 import { useCanRead } from "./can";
+import { assertNoRefusedAmount } from "./refused-amount";
 
 export type Raw = Record<string, unknown>;
 
@@ -55,6 +58,8 @@ export async function apiGet<T>(path: string): Promise<T> {
 }
 
 export async function apiSend<T>(path: string, method: string, body?: unknown): Promise<T> {
+  // Nothing is saved while a number field in the same form refuses its text (#717).
+  if (method.toUpperCase() !== "GET") assertNoRefusedAmount();
   const res = await ensureOk(
     await fetch(path, {
       method,
@@ -76,7 +81,8 @@ export function errorMessage(err: unknown, fallback = "Something went wrong"): s
 // ---- Response/record types ----
 
 export type ListResponse<T> = { data: T[] };
-export type DetailResponse<T> = { data: T; raw?: Raw | null };
+/** `version`: sent back as `expectedVersion` by edit forms (src/shared/record-version.ts). */
+export type DetailResponse<T> = { data: T; raw?: Raw | null; version?: string };
 
 export type DashboardSummary = {
   clients?: { count: number };
@@ -109,6 +115,8 @@ export type InvoiceRow = {
   id: number;
   sourceId: string;
   clientSourceId: string | null;
+  /** The recurring template that made it (lists only; src/server/repositories/resources.ts). */
+  recurringProfileSourceId?: string | null;
   invoiceNumber: string | null;
   status: string | null;
   paymentStatus: string | null;
@@ -163,6 +171,9 @@ export type PaymentRow = {
   currencyCode: string | null;
   amount: string | null;
   date: string | null;
+  /** Stripe, PayPal…: the payment was taken online (only refunds give it back). */
+  gateway?: string | null;
+  fromCredit?: boolean | number | null;
   rawJson?: Raw;
 };
 
@@ -186,6 +197,8 @@ export type ExpenseRow = {
   billable?: number | boolean | null;
   status?: number | null;
   storage_status?: string | null;
+  /** SHA-256 of the receipt file (duplicate detection, #301). */
+  receipt_sha256?: string | null;
   visibility_state?: number | null;
   rawJson?: Raw;
 };
@@ -232,6 +245,67 @@ export function useDashboard() {
   });
 }
 
+/** GET /api/dashboard/widgets (src/server/ops/domain-dashboard-widgets.ts). */
+export type DashboardWidgets = {
+  today: string;
+  currencies: string[];
+  years: string[];
+  empty: boolean;
+  outstanding: {
+    currency: string;
+    total: number;
+    overdue: number;
+    notYetOverdue: number;
+    aging: Record<"1-30" | "31-60" | "61-90" | "91+", number>;
+    /** The invoices behind each bar and aging range, largest first (a few, and the count, #568). */
+    invoices?: Record<
+      string,
+      {
+        count: number;
+        top: Array<{
+          sourceId: string;
+          invoiceNumber: string;
+          clientName: string;
+          amount: number;
+          daysOverdue: number;
+        }>;
+      }
+    >;
+  };
+  spending: {
+    currency: string;
+    period: string;
+    total: number;
+    /** By parent category (#566); `id` is the parent's ("" for Uncategorized Expenses). */
+    categories: Array<{ id?: string; name: string; amount: number }>;
+  };
+};
+
+/** The dashboard page's widgets, for a currency (empty: the business's) and spending period. */
+export function useDashboardWidgets(params: {
+  outstandingCurrency?: string;
+  spendingCurrency?: string;
+  spendingPeriod?: string;
+  spendingStart?: string;
+  spendingEnd?: string;
+}) {
+  const canRead = useCanRead();
+  const qs = new URLSearchParams();
+  if (params.outstandingCurrency) qs.set("outstandingCurrency", params.outstandingCurrency);
+  if (params.spendingCurrency) qs.set("spendingCurrency", params.spendingCurrency);
+  if (params.spendingPeriod) qs.set("spendingPeriod", params.spendingPeriod);
+  if (params.spendingStart) qs.set("spendingStart", params.spendingStart);
+  if (params.spendingEnd) qs.set("spendingEnd", params.spendingEnd);
+  const url = `/api/dashboard/widgets${qs.size ? `?${qs.toString()}` : ""}`;
+  return useQuery({
+    enabled: canRead("/api/dashboard"),
+    // Under ["dashboard"], so whatever refreshes the dashboard refreshes these too.
+    queryKey: ["dashboard", "widgets", params],
+    queryFn: () => apiGet<{ data: DashboardWidgets }>(url).then((r) => r.data),
+    placeholderData: (previous) => previous,
+  });
+}
+
 /** Server-side filters for GET /api/resources/:resource (archived/deleted rows are excluded by default). */
 export type ResourceListOptions = {
   includeArchived?: boolean;
@@ -241,7 +315,11 @@ export type ResourceListOptions = {
   clientSourceId?: string;
   projectSourceId?: string;
   invoiceSourceId?: string;
+  /** Only the rows about one record: an invoice's or estimate's sent emails and audit entries. */
+  entitySourceId?: string;
   currencyCode?: string;
+  /** Page size (the server reads only that page). Omit for every matching row. */
+  limit?: number;
 };
 
 export function resourceListUrl(
@@ -258,7 +336,9 @@ export function resourceListUrl(
   if (list?.clientSourceId) qs.set("clientSourceId", list.clientSourceId);
   if (list?.projectSourceId) qs.set("projectSourceId", list.projectSourceId);
   if (list?.invoiceSourceId) qs.set("invoiceSourceId", list.invoiceSourceId);
+  if (list?.entitySourceId) qs.set("entitySourceId", list.entitySourceId);
   if (list?.currencyCode) qs.set("currency", list.currencyCode);
+  if (list?.limit !== undefined) qs.set("limit", String(list.limit));
   const search = qs.toString();
   return `/api/resources/${encodeURIComponent(resource)}${search ? `?${search}` : ""}`;
 }
@@ -294,15 +374,30 @@ export function useResource<T = GenericRow>(resource: string, sourceId: string |
 }
 
 export function useExpenses(
-  params?: { vendor?: string; category?: string; receipt?: string; includeArchived?: boolean },
+  params?: {
+    vendor?: string;
+    category?: string;
+    receipt?: string;
+    includeArchived?: boolean;
+    /** Search vendor, notes or category. */
+    q?: string;
+    /** One client's or one project's expenses only. */
+    clientSourceId?: string;
+    projectSourceId?: string;
+    limit?: number;
+  },
   opts?: { enabled?: boolean },
 ) {
   const qs = new URLSearchParams();
+  if (params?.q) qs.set("q", params.q);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
   // Archived (vis_state 2) and deleted (1) expenses too, for the "View Archived / deleted" lists.
   if (params?.includeArchived) qs.set("includeArchived", "true");
   if (params?.vendor) qs.set("vendor", params.vendor);
   if (params?.category) qs.set("category", params.category);
   if (params?.receipt) qs.set("receipt", params.receipt);
+  if (params?.clientSourceId) qs.set("clientSourceId", params.clientSourceId);
+  if (params?.projectSourceId) qs.set("projectSourceId", params.projectSourceId);
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   const canRead = useCanRead();
   return useQuery({
@@ -321,10 +416,17 @@ const LINKED_RESOURCES: Record<string, string[]> = {
   payments: ["invoices", "creditNotes", "clients"],
   invoices: ["creditNotes", "clients"],
   creditNotes: ["clients"],
+  // A project's header and list show its logged and unbilled time and amount (#763).
+  timeEntries: ["projects"],
 };
 
+/** The resources whose lists and records go stale when `resource` is written. */
+export function resourcesChangedBy(resource: string): string[] {
+  return [resource, ...(LINKED_RESOURCES[resource] ?? [])];
+}
+
 function invalidateResource(qc: ReturnType<typeof useQueryClient>, resource: string) {
-  for (const r of [resource, ...(LINKED_RESOURCES[resource] ?? [])]) {
+  for (const r of resourcesChangedBy(resource)) {
     qc.invalidateQueries({ queryKey: ["resources", r] });
     qc.invalidateQueries({ queryKey: ["resource", r] });
   }
@@ -344,22 +446,87 @@ export function useDeleteResource(resource: string) {
   });
 }
 
-export function useCreateResource<T = unknown>(resource: string) {
+/**
+ * Creates a record. A form for one new document passes `idempotent: true`: every create from it
+ * carries the same client request id, so Save clicked several times makes one record (the server
+ * answers repeats with the first one, src/server/ops/domain-resources.ts).
+ */
+export function useCreateResource<T = unknown>(
+  resource: string,
+  options: { idempotent?: boolean } = {},
+) {
   const qc = useQueryClient();
+  const [requestId] = useState(() => (options.idempotent ? newRequestId() : null));
   return useMutation({
     mutationFn: (body: Record<string, unknown>) =>
-      apiSend<{ ok: boolean; data: T }>(`/api/resources/${resource}`, "POST", body),
+      apiSend<{ ok: boolean; data: T }>(
+        `/api/resources/${resource}`,
+        "POST",
+        requestId ? { ...body, [CLIENT_REQUEST_ID_KEY]: requestId } : body,
+      ),
     onSuccess: () => invalidateResource(qc, resource),
   });
 }
 
+export function newRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    return crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Saves a record. Edit forms pass `expectedVersion`, the version they loaded (useLoadedVersion):
+ * the server answers 409 instead of overwriting a change made since in another tab.
+ */
 export function useUpdateResource<T = unknown>(resource: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ sourceId, body }: { sourceId: string; body: Record<string, unknown> }) =>
-      apiSend<{ ok: boolean; data: T }>(`/api/resources/${resource}/${sourceId}`, "PUT", body),
+    mutationFn: ({
+      sourceId,
+      body,
+      expectedVersion,
+    }: {
+      sourceId: string;
+      body: Record<string, unknown>;
+      expectedVersion?: string | null;
+    }) =>
+      apiSend<{ ok: boolean; data: T; version?: string }>(
+        `/api/resources/${resource}/${sourceId}`,
+        "PUT",
+        expectedVersion ? { ...body, [EXPECTED_VERSION_KEY]: expectedVersion } : body,
+      ),
     onSuccess: () => invalidateResource(qc, resource),
   });
+}
+
+/**
+ * The version of a record as an edit form first loaded it, kept while the form is open (a later
+ * refetch must not make a stale form look current).
+ */
+export function useLoadedVersion(version: string | undefined) {
+  const [loaded, setLoaded] = useState<string | undefined>(version || undefined);
+  if (loaded === undefined && version) setLoaded(version);
+  return { current: loaded };
+}
+
+/**
+ * The version of a record when a form for it opens, for forms filled from a list row rather than
+ * from the record itself (bill and recurring template modals). Fetched fresh, never from cache.
+ */
+export function useOpenedVersion(resource: string, sourceId: string | null | undefined) {
+  const canRead = useCanRead();
+  const query = useQuery({
+    enabled: Boolean(sourceId) && canRead(`/api/resources/${resource}/_`),
+    queryKey: ["resource-version", resource, sourceId],
+    queryFn: () =>
+      apiGet<DetailResponse<unknown>>(
+        `/api/resources/${encodeURIComponent(resource)}/${encodeURIComponent(sourceId ?? "")}`,
+      ).then((r) => r.version ?? ""),
+    staleTime: 0,
+    gcTime: 0,
+    meta: { silentError: true },
+  });
+  return useLoadedVersion(query.data || undefined);
 }
 
 export function useSettingsSection<T = Record<string, unknown>>(section: string) {

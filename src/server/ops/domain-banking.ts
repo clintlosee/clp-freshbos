@@ -2,7 +2,10 @@
  * Banking (/api/banking/*) and the expense categorizer app (/api/apps/expense-categorizer/*).
  * Business logic lives in services/banking-service.ts.
  */
+import { eq } from "drizzle-orm";
 import { z } from "zod";
+import { bankConnections } from "../../db/schema";
+import { AMOUNT_SIGNS } from "../services/bank-statement-csv";
 import { ROLE_DEFINITIONS } from "../services/auth-service";
 import {
   categorizeTransaction,
@@ -11,13 +14,31 @@ import {
   connectSimpleFin,
   createPlaidLinkToken,
   exchangePlaidPublicToken,
+  addPlaidItemAccounts,
+  listPlaidItemAccounts,
+  refreshPlaidItemAccounts,
   getExpenseCategorizerStats,
   parseAndImportBankStatement,
   parseStatementRaw,
+  relinkPlaidConnection,
   runExpenseCategorizer,
 } from "../services/banking-service";
 import { syncAndTrackHealth } from "../banking/bank-refresh";
-import { asClientError, PathId, sessionOf, stringOrNull } from "./domain-shared";
+import { createBankLedgerAccount } from "../banking/ledger-account";
+import {
+  disconnectBankConnection,
+  isFeedConnection,
+  planBankConnectionRemoval,
+  removeBankConnection,
+} from "../banking/connection-removal";
+import {
+  asClientError,
+  isoDateField,
+  PathId,
+  requirePermission,
+  sessionOf,
+  stringOrNull,
+} from "./domain-shared";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -34,13 +55,24 @@ function requireLiveBankingAccess(ctx: OpContext) {
   bankingEnv(ctx);
 }
 
-export const SyncInput = z.object({ sourceId: PathId });
+/** "Start importing from" (#286): a YYYY-MM-DD date, or null for everything the bank sends. */
+const ImportFrom = isoDateField("Use a YYYY-MM-DD date").nullable().optional();
+
+export const SyncBody = z.object({
+  /** After Plaid Link update mode: put a Disconnected account back on its login first. */
+  reconnect: z.boolean().optional(),
+  /** With `reconnect`: the start date chosen on Reconnect, for every account on the login. */
+  importFrom: ImportFrom,
+});
+export const SyncInput = SyncBody.extend({ sourceId: PathId });
 
 export const sync = defineOp({
   access: "session",
   input: SyncInput,
-  run: async (ctx, { sourceId }) => {
+  run: async (ctx, { sourceId, reconnect, importFrom }) => {
     requireLiveBankingAccess(ctx);
+    if (reconnect)
+      await asClientError(() => relinkPlaidConnection(ctx.db, sourceId, { importFrom }));
     // A connection that needs reconnecting is marked Disconnected and the owner is told once.
     const result = await asClientError(() =>
       syncAndTrackHealth(
@@ -57,6 +89,84 @@ export const sync = defineOp({
   },
 });
 
+export const ConnectionInput = z.object({ sourceId: PathId });
+
+/** Disconnect a Plaid or SimpleFIN feed: it stops syncing and its credentials are revoked; history stays. */
+export const disconnect = defineOp({
+  access: "session",
+  input: ConnectionInput,
+  run: async (ctx, { sourceId }) => {
+    requireLiveBankingAccess(ctx);
+    const result = await asClientError(() => disconnectBankConnection(ctx.db, sourceId));
+    ctx.services.recordEvent("banking.disconnect", "banking-service", {
+      sourceId,
+      userSourceId: ctx.session?.userSourceId ?? null,
+      providerRevoked: result.revocation.providerRevoked,
+    });
+    return { ok: true as const, data: result.connection, ...result.revocation };
+  },
+});
+
+/** Adds an account for a bank account or credit card to the chart of accounts, and posts it there. */
+export const createLedgerAccount = defineOp({
+  access: "session",
+  input: ConnectionInput,
+  run: async (ctx, { sourceId }) => {
+    requirePermission(ctx, "POST", "/api/resources/journalEntryAccounts");
+    const connection = await asClientError(() => createBankLedgerAccount(ctx.db, sourceId));
+    ctx.services.recordEvent("banking.create_ledger_account", "banking-service", {
+      sourceId,
+      userSourceId: ctx.session?.userSourceId ?? null,
+    });
+    return { ok: true as const, data: connection };
+  },
+});
+
+/** What removing a bank account would delete and keep (for the confirmation). */
+export const removalPreview = defineOp({
+  access: "session",
+  input: ConnectionInput,
+  run: async (ctx, { sourceId }) => {
+    const plan = await asClientError(() => planBankConnectionRemoval(ctx.db, sourceId));
+    return { ok: true as const, data: plan, ...plan };
+  },
+});
+
+/**
+ * Removes a bank account, its imported transactions and the expenses created from them that were
+ * never changed (src/server/banking/connection-removal.ts). Feeds: owners and admins only.
+ */
+export async function removeConnectionFor(ctx: OpContext, sourceId: string) {
+  const conn = ctx.db
+    .select()
+    .from(bankConnections)
+    .where(eq(bankConnections.sourceId, sourceId))
+    .get();
+  if (!conn) throw new OpError(404, "Bank account not found");
+  if (isFeedConnection(conn)) requireLiveBankingAccess(ctx);
+  else bankingEnv(ctx);
+  const result = await asClientError(() => removeBankConnection(ctx.db, sourceId));
+  ctx.services.recordEvent("banking.remove_connection", "banking-service", {
+    sourceId,
+    userSourceId: ctx.session?.userSourceId ?? null,
+    institutionName: conn.institutionName,
+    accountName: conn.accountName,
+    transactions: result.transactions,
+    expensesDeleted: result.expensesDeleted,
+    expensesKept: result.expensesKept,
+  });
+  return result;
+}
+
+export const removeConnection = defineOp({
+  access: "session",
+  input: ConnectionInput,
+  run: async (ctx, { sourceId }) => {
+    const result = await removeConnectionFor(ctx, sourceId);
+    return { ok: true as const, data: result, ...result };
+  },
+});
+
 /** A bank statement, already read from the multipart form or the JSON body by the route. */
 export const StatementInput = z.object({
   content: z.string(),
@@ -67,6 +177,10 @@ export const StatementInput = z.object({
   accountName: z.string().max(200).optional(),
   defaultCurrency: z.string().max(10).optional(),
   autoConvertExpenses: z.boolean().optional(),
+  /** How to read a CSV's single signed Amount column; "auto" detects it. */
+  amountSign: z.enum(AMOUNT_SIGNS).optional(),
+  /** Skip rows before this date; null imports all; omitted uses the account's start date. */
+  importFrom: ImportFrom,
 });
 export type StatementInput = z.infer<typeof StatementInput>;
 
@@ -110,6 +224,7 @@ export const importStatement = defineOp({
 export const SimpleFinConnectInput = z.object({
   setupToken: z.string().max(4000).optional(),
   accessUrl: z.string().max(4000).optional(),
+  importFrom: ImportFrom,
 });
 
 export const simplefinConnect = defineOp({
@@ -130,11 +245,79 @@ export const simplefinConnect = defineOp({
  * Plaid credentials come only from the server (PLAID_* vars or the write-only Settings fields, read
  * by the banking service). Credentials in request bodies are ignored and never returned.
  */
+export const PlaidLinkTokenInput = z.object({
+  /** Reconnect this account's login (Plaid Link update mode) instead of connecting a new one. */
+  connectionSourceId: z.string().max(300).optional(),
+  /** A new login asks Plaid for enough history to reach this date. */
+  importFrom: ImportFrom,
+  /** Update mode with account selection, to share new accounts (#340). */
+  accountSelection: z.boolean().optional(),
+});
+
 export const plaidLinkToken = defineOp({
   access: "session",
-  run: async (ctx) => {
+  input: PlaidLinkTokenInput,
+  run: async (ctx, body) => {
     requireLiveBankingAccess(ctx);
-    return asClientError(() => createPlaidLinkToken(ctx.db));
+    return asClientError(() =>
+      createPlaidLinkToken(ctx.db, {
+        connectionSourceId: body?.connectionSourceId,
+        importFrom: body?.importFrom,
+        accountSelection: body?.accountSelection,
+      }),
+    );
+  },
+});
+
+/** The accounts on a Plaid connection's login, and which are imported ("Choose accounts"). */
+export const plaidItemAccounts = defineOp({
+  access: "session",
+  input: ConnectionInput,
+  run: async (ctx, { sourceId }) => {
+    requireLiveBankingAccess(ctx);
+    const data = await asClientError(() => listPlaidItemAccounts(ctx.db, sourceId));
+    return { ok: true as const, data, ...data };
+  },
+});
+
+export const NewPlaidAccountsBody = z.object({
+  /** Only hide the notice, without fetching the accounts. */
+  dismiss: z.boolean().optional(),
+});
+
+/**
+ * After Plaid's NEW_ACCOUNTS_AVAILABLE (#340): fetches the login's accounts again (after Link
+ * update mode with account selection) and clears "New accounts available", or only dismisses it.
+ */
+export const newPlaidAccounts = defineOp({
+  access: "session",
+  input: z.object({ sourceId: PathId, body: NewPlaidAccountsBody }),
+  run: async (ctx, { sourceId, body }) => {
+    requireLiveBankingAccess(ctx);
+    const data = await asClientError(() =>
+      refreshPlaidItemAccounts(ctx.db, sourceId, { dismiss: body.dismiss }),
+    );
+    return { ok: true as const, data, ...data };
+  },
+});
+
+export const AddPlaidAccountsInput = z.object({
+  sourceId: PathId,
+  accountIds: z.array(z.string().max(300)).max(100),
+});
+
+/** Imports more accounts of a Plaid login (ones left out when it was connected). */
+export const addPlaidAccounts = defineOp({
+  access: "session",
+  input: AddPlaidAccountsInput,
+  run: async (ctx, { sourceId, accountIds }) => {
+    requireLiveBankingAccess(ctx);
+    const result = await asClientError(() => addPlaidItemAccounts(ctx.db, sourceId, accountIds));
+    ctx.services.recordEvent("banking.plaid.add_accounts", "banking-service", {
+      sourceId,
+      added: result.added,
+    });
+    return result;
   },
 });
 
@@ -142,6 +325,9 @@ export const PlaidExchangeInput = z.object({
   publicToken: z.unknown().optional(),
   public_token: z.unknown().optional(),
   institutionName: z.unknown().optional(),
+  /** Plaid account ids to import (default: bank and credit card accounts). */
+  accountIds: z.array(z.string().max(300)).max(100).optional(),
+  importFrom: ImportFrom,
 });
 
 export const plaidExchange = defineOp({
@@ -155,6 +341,8 @@ export const plaidExchange = defineOp({
       exchangePlaidPublicToken(ctx.db, {
         publicToken,
         institutionName: stringOrNull(body.institutionName) ?? undefined,
+        accountIds: body.accountIds,
+        importFrom: body.importFrom,
       }),
     );
     ctx.services.recordEvent("banking.plaid.exchange", "banking-service", {
@@ -167,6 +355,7 @@ export const plaidExchange = defineOp({
 export const PlaidSandboxInput = z.object({
   institutionId: z.unknown().optional(),
   institutionName: z.unknown().optional(),
+  importFrom: ImportFrom,
 });
 
 export const plaidSandboxConnect = defineOp({
@@ -178,6 +367,7 @@ export const plaidSandboxConnect = defineOp({
       connectPlaidSandbox(ctx.db, {
         institutionId: stringOrNull(body.institutionId) ?? undefined,
         institutionName: stringOrNull(body.institutionName) ?? undefined,
+        importFrom: body.importFrom,
       }),
     );
     ctx.services.recordEvent("banking.plaid.sandbox_connect", "banking-service", {

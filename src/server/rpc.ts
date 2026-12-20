@@ -9,12 +9,21 @@
 import { env, exports } from "cloudflare:workers";
 import type { ZodType } from "zod";
 import { MAX_UPLOAD_BYTES } from "./file-storage";
+import { LIST_PAGE_ROWS } from "./list-paging";
 import type { OpInput, OpName, OpOutput } from "./ops";
 import type { OpResult, RequestMeta } from "./ops/types";
+import type { StreamedOpResult } from "./streamed-result";
 import type { RestoreCarry } from "./backups/restore-points";
 import type { FreshbosDatabaseDO } from "./runtime/database-do";
 import { loadRuntimeConfig } from "./runtime/env";
 import { safeEqual } from "./security/passwords";
+import { routePattern } from "../shared/error-scrub";
+import { tagErrors } from "./observability/sentry";
+import { BodyTooLargeError, readLimitedText } from "./request-body";
+import { businessTarget, personsBusiness } from "./business-routing";
+import type { BusinessTarget } from "./business-routing";
+import { BUSINESS_COOKIE, CLEAR_BUSINESS_COOKIE, NOT_MEMBER_HEADER } from "./business-id";
+import { PRIMARY_DO_NAME } from "./directory/identity";
 
 /** Default JSON body limit; uploads use `UPLOAD_BODY_LIMIT`. */
 export const JSON_BODY_LIMIT = 1024 * 1024;
@@ -31,11 +40,99 @@ export class ApiError extends Error {
   }
 }
 
-/** The one database Durable Object (single tenant: one deployment = one business). */
-export function databaseStub(): DurableObjectStub<FreshbosDatabaseDO> {
+/**
+ * A business's database Durable Object, by name: "primary" (business #1) unless the request named
+ * another business (src/server/business-routing.ts).
+ */
+export function databaseStub(doName = PRIMARY_DO_NAME): DurableObjectStub<FreshbosDatabaseDO> {
   const namespace = exports.FreshbosDatabaseDO;
-  return namespace.get(namespace.idFromName("primary"));
+  return namespace.get(namespace.idFromName(doName));
 }
+
+/** The request's business object and id, or null (answer 404) when it names no such business. */
+export async function requestStub(request: Request): Promise<{
+  stub: DurableObjectStub<FreshbosDatabaseDO>;
+  businessId: string | null;
+  doName: string;
+} | null> {
+  const target = await businessTarget(request);
+  return target
+    ? { stub: databaseStub(target.doName), businessId: target.businessId, doName: target.doName }
+    : null;
+}
+
+/** Ops that must answer whatever business a tab names (#693). */
+const ALWAYS_REACHABLE = new Set<string>([
+  "auth.session",
+  "auth.logout",
+  "auth.login",
+  "business.list",
+]);
+
+/** Tells the tab which business it was moved to ("" for business #1), see tab-business.ts. */
+export const BUSINESS_SWITCHED_HEADER = "X-Freshbos-Business-Switched";
+
+const primaryTarget = (): BusinessTarget => ({ businessId: null, doName: PRIMARY_DO_NAME });
+
+/** How to call the object: `call` (one result) or `callStreamed` (a list as a stream, #898). */
+type CallMethod = "call" | "callStreamed";
+
+async function callAt<K extends OpName>(
+  request: Request,
+  target: BusinessTarget,
+  op: K,
+  input?: OpInput<K>,
+  method: CallMethod = "call",
+): Promise<StreamedOpResult<OpOutput<K>>> {
+  const meta = { ...requestMeta(request), businessId: target.businessId, doName: target.doName };
+  const stub = databaseStub(target.doName);
+  const result =
+    method === "callStreamed"
+      ? await stub.callStreamed(op, input, meta)
+      : await stub.call(op, input, meta);
+  return result as StreamedOpResult<OpOutput<K>>;
+}
+
+/**
+ * Runs the op in a business the signed-in person belongs to (the one they used last, else
+ * business #1), remembering it in the cookie and telling the tab (BUSINESS_SWITCHED_HEADER).
+ */
+async function fallBack<K extends OpName>(
+  request: Request,
+  exclude: string | null,
+  op: K,
+  input?: OpInput<K>,
+  method: CallMethod = "call",
+): Promise<StreamedOpResult<OpOutput<K>>> {
+  const target = (await personsBusiness(request, exclude).catch(() => null)) ?? primaryTarget();
+  const result = await callAt(request, target, op, input, method);
+  const id = target.doName === PRIMARY_DO_NAME ? null : target.businessId;
+  return {
+    ...result,
+    headers: [
+      ...result.headers,
+      [
+        "Set-Cookie",
+        id
+          ? `${BUSINESS_COOKIE}=${id}; Path=/; SameSite=Lax; Max-Age=31536000`
+          : CLEAR_BUSINESS_COOKIE,
+      ],
+      [BUSINESS_SWITCHED_HEADER, id ?? ""],
+    ],
+  };
+}
+
+/** The result, with the stale remembered business (`freshbos_business` cookie) cleared. */
+function withClearedCookie<T>(result: OpResult<T>): OpResult<T> {
+  return { ...result, headers: [...result.headers, ["Set-Cookie", CLEAR_BUSINESS_COOKIE]] };
+}
+
+const UNKNOWN_BUSINESS: OpResult<never> = {
+  ok: false,
+  status: 404,
+  error: "Unknown business",
+  headers: [],
+};
 
 export function requestMeta(request: Request): RequestMeta {
   return {
@@ -55,8 +152,31 @@ export async function callOp<K extends OpName>(
   op: K,
   input?: OpInput<K>,
 ): Promise<OpResult<OpOutput<K>>> {
-  const result = await databaseStub().call(op, input, requestMeta(request));
-  return result as OpResult<OpOutput<K>>;
+  return (await routedCall(request, op, input, "call")) as OpResult<OpOutput<K>>;
+}
+
+async function routedCall<K extends OpName>(
+  request: Request,
+  op: K,
+  input: OpInput<K> | undefined,
+  method: CallMethod,
+): Promise<StreamedOpResult<OpOutput<K>>> {
+  const target = await businessTarget(request);
+  const reachable = ALWAYS_REACHABLE.has(op);
+  // Signing in, checking the session, signing out and the business list always work (#693, #748):
+  // a tab or cookie naming a business that's gone moves to one the person belongs to.
+  if (!target) return reachable ? fallBack(request, null, op, input, method) : UNKNOWN_BUSINESS;
+  if (target.staleCookie) return fallBack(request, null, op, input, method);
+  const result = await callAt(request, target, op, input, method);
+  // A business the person no longer belongs to: forget it and use one they do.
+  const denied =
+    (!result.ok && result.status === 403 && result.details?.business === "denied") ||
+    result.headers.some(([name]) => name === NOT_MEMBER_HEADER);
+  if (denied && (target.source === "cookie" || reachable)) {
+    await result.body?.cancel();
+    return fallBack(request, target.businessId, op, input, method);
+  }
+  return result;
 }
 
 /**
@@ -64,24 +184,30 @@ export async function callOp<K extends OpName>(
  * then hands the restarted object what the restore rolled back (the restore points list) and the
  * activity log entry. Never throws: the restore happens whatever the follow-up does.
  */
-export async function restartWithRestore(carry: RestoreCarry | null): Promise<void> {
+export async function restartWithRestore(
+  request: Request,
+  carry: RestoreCarry | null,
+): Promise<void> {
+  const target = await requestStub(request);
+  if (!target) return;
   try {
-    await databaseStub().restart();
+    await target.stub.restart();
   } catch {
     // Expected: ctx.abort() ends the call.
   }
   if (!carry) return;
   try {
-    await databaseStub().afterRestore(carry);
+    await target.stub.afterRestore(carry);
   } catch (err) {
     console.error("Recording the restore on the restarted database failed", err);
   }
 }
 
 /** Turns an op result into an HTTP response: JSON data, or `{ ok: false, error, ...details }` with the op's status. */
-export function opResponse(result: OpResult): Response {
+export function opResponse(result: StreamedOpResult): Response {
   const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
   for (const [name, value] of result.headers) headers.append(name, value);
+  if (result.body) return new Response(result.body, { status: result.status, headers });
   const body = result.ok
     ? result.data
     : { ...(result.details ?? {}), ok: false, error: result.error };
@@ -98,6 +224,116 @@ export async function callDb<K extends OpName>(
   input?: OpInput<K>,
 ): Promise<Response> {
   return opResponse(await callOp(request, op, input));
+}
+
+/**
+ * A list page op (`{ rows, total, ... }`): with `all` (every matching row: "Select all N matching",
+ * CSV exports), the Durable Object runs it once and streams the answer (#898), so it can pass the
+ * 32 MiB one call may return; otherwise one call.
+ */
+export async function callDbPage<K extends OpName>(
+  request: Request,
+  op: K,
+  input: OpInput<K> & { all?: boolean },
+): Promise<Response> {
+  if (!input.all) return callDb(request, op, input);
+  return opResponse(await routedCall(request, op, input, "callStreamed"));
+}
+
+/**
+ * A list op (`{ data: rows }`, with `limit`/`offset`) as one JSON response. With a `limit` the op
+ * answers in one call. Without one the whole list is read a page at a time and streamed: a large
+ * list (tens of thousands of invoices) is more than one Durable Object call may return (32 MiB) or
+ * hold. Rows that move between pages while it streams (a record added meanwhile) aren't repeated.
+ * An op whose pages can be short (rows it filters out after paging) answers `nextOffset` (null on
+ * the last page); otherwise a short page is the last. `rowKey` names a row (its `sourceId` by
+ * default) for that check: a list whose rows share source ids (client contacts: every imported
+ * primary contact is `primary`, #898) passes its own.
+ */
+export async function callDbList<K extends OpName>(
+  request: Request,
+  op: K,
+  input: OpInput<K> & { limit?: number; offset?: number },
+  pageRows = LIST_PAGE_ROWS,
+  rowKey: (row: Record<string, unknown>) => unknown = defaultRowKey,
+): Promise<Response> {
+  if (input.limit !== undefined) return callDb(request, op, input);
+  const startOffset = input.offset ?? 0;
+  const nextAfter = (data: unknown, rows: unknown[], from: number): number | null => {
+    if (data && typeof data === "object" && "nextOffset" in data) {
+      const next = (data as { nextOffset?: unknown }).nextOffset;
+      return typeof next === "number" && next > from ? next : null;
+    }
+    return rows.length < pageRows ? null : from + rows.length;
+  };
+  const firstResult = await callOp(request, op, { ...input, limit: pageRows, offset: startOffset });
+  const firstRows = firstResult.ok ? (firstResult.data as { data?: unknown } | null)?.data : null;
+  if (!firstResult.ok || !Array.isArray(firstRows)) return opResponse(firstResult);
+  let nextOffset = nextAfter(firstResult.ok ? firstResult.data : null, firstRows, startOffset);
+  if (nextOffset === null) return opResponse(firstResult);
+
+  const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
+  for (const [name, value] of firstResult.headers) headers.append(name, value);
+  const encoder = new TextEncoder();
+  const seen = new Set<string>();
+  const keyOf = (row: unknown): string | null => {
+    if (!row || typeof row !== "object") return null;
+    const key = rowKey(row as Record<string, unknown>);
+    return key === undefined || key === null ? null : String(key);
+  };
+  let page: unknown[] | null = firstRows;
+  let opened = false;
+  let wroteRow = false;
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (!page) {
+        const from = nextOffset!;
+        const next = await callOp(request, op, { ...input, limit: pageRows, offset: from });
+        const rows = next.ok ? (next.data as { data?: unknown } | null)?.data : null;
+        if (!Array.isArray(rows)) {
+          controller.error(new Error(next.ok ? "List page has no rows" : next.error));
+          return;
+        }
+        page = rows;
+        nextOffset = nextAfter(next.ok ? next.data : null, rows, from);
+      }
+      let text = opened ? "" : '{"data":[';
+      opened = true;
+      for (const row of page) {
+        const key = keyOf(row);
+        if (key !== null) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+        }
+        text += (wroteRow ? "," : "") + JSON.stringify(row);
+        wroteRow = true;
+      }
+      const last = nextOffset === null;
+      page = null;
+      if (last) text += "]}";
+      controller.enqueue(encoder.encode(text));
+      if (last) controller.close();
+    },
+  });
+  return new Response(body, { status: firstResult.status, headers });
+}
+
+/** A streamed row's identity: its source id (an expense is listed once per attachment). */
+function defaultRowKey(r: Record<string, unknown>): string | null {
+  const id = r.sourceId ?? r.source_id ?? r.id;
+  if (id === undefined || id === null) return null;
+  return `${String(id)}\u0000${String(r.attachment_source_id ?? "")}`;
+}
+
+/**
+ * A client contact's identity in a streamed list: its row id. Source ids repeat across clients
+ * (an imported primary contact is `primary` on every client), so they can't tell contacts apart.
+ */
+export function clientContactRowKey(r: Record<string, unknown>): string | null {
+  if (r.id !== undefined && r.id !== null) return `id\u0000${String(r.id)}`;
+  const id = r.sourceId ?? r.source_id;
+  if (id === undefined || id === null) return null;
+  return `${String(r.clientSourceId ?? r.client_source_id ?? "")}\u0000${String(id)}`;
 }
 
 export function jsonResponse(data: unknown, init: ResponseInit = {}): Response {
@@ -119,10 +355,8 @@ export async function readJson<T = unknown>(
   schema?: ZodType<T, any>,
   maxBytes = JSON_BODY_LIMIT,
 ): Promise<T> {
-  const declared = Number(request.headers.get("content-length") ?? "0");
-  if (declared > maxBytes) throw new ApiError(413, "Request body is too large");
-  const text = await request.text();
-  if (text.length > maxBytes) throw new ApiError(413, "Request body is too large");
+  // Bounded while reading, so a chunked body without Content-Length can't be buffered whole.
+  const text = await readLimitedText(request, maxBytes);
   let body: unknown = {};
   if (text.trim()) {
     try {
@@ -246,9 +480,20 @@ function finalize(
   const origin = request.headers.get("origin");
   if (isOpenOAuthPath(request)) {
     res.headers.set("Access-Control-Allow-Origin", "*");
+    if (request.method === "OPTIONS") {
+      res.headers.set("Access-Control-Allow-Methods", "POST");
+      res.headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    }
   } else if (policy.corsEnabled && origin && policy.allowed.has(origin)) {
     res.headers.set("Access-Control-Allow-Origin", origin);
     res.headers.set("Access-Control-Allow-Credentials", "true");
+    if (request.method === "OPTIONS") {
+      res.headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE");
+      res.headers.set(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-Freshbos-Business",
+      );
+    }
     res.headers.append("Vary", "Origin");
   }
   return res;
@@ -276,9 +521,13 @@ export function apiHandlers(handlers: Partial<Record<Method, Handler>>) {
       if (csrfBlocked(request, policy))
         return finalize(errorResponse(403, "Cross-origin request blocked"), request, policy);
       try {
+        // Errors reported from this request carry the route pattern, never the full URL.
+        tagErrors({
+          route: `${request.method} ${routePattern(new URL(request.url).pathname, ctx.params)}`,
+        });
         return finalize(await handler(ctx), request, policy);
       } catch (err) {
-        if (err instanceof ApiError)
+        if (err instanceof ApiError || err instanceof BodyTooLargeError)
           return finalize(errorResponse(err.status, err.message), request, policy);
         console.error(err);
         return finalize(
@@ -304,22 +553,9 @@ export function apiHandlers(handlers: Partial<Record<Method, Handler>>) {
     // Unhandled methods get a JSON 405 instead of falling through to the HTML app shell.
     out[method] = wrap(h ?? notAllowed);
   }
-  out.OPTIONS = ({ request }) => {
-    const policy = originPolicy();
-    const origin = request.headers.get("origin");
-    const headers = new Headers({ Allow: [...allowed, "OPTIONS"].join(", ") });
-    if (isOpenOAuthPath(request)) {
-      headers.set("Access-Control-Allow-Origin", "*");
-      headers.set("Access-Control-Allow-Methods", "POST");
-      headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    } else if (policy.corsEnabled && origin && policy.allowed.has(origin)) {
-      headers.set("Access-Control-Allow-Origin", origin);
-      headers.set("Access-Control-Allow-Credentials", "true");
-      headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE");
-      headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
-      headers.set("Vary", "Origin");
-    }
-    return new Response(null, { status: 204, headers });
-  };
+  out.OPTIONS = wrap(
+    () =>
+      new Response(null, { status: 204, headers: { Allow: [...allowed, "OPTIONS"].join(", ") } }),
+  );
   return out;
 }

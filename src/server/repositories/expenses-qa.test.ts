@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { ExpenseWriteSchema } from "../ops/domain-expenses";
+import { splitExpenseTotal } from "../../shared/expense-tax";
 import { createTestApp } from "../test-utils";
 import { deleteFileRecord } from "./files";
 import {
@@ -123,7 +124,9 @@ describe("expense subtotal and taxes", () => {
     expect([e.amount, e.subtotalAmount, e.taxes.length]).toEqual(["200.00", "200.00", 0]);
   });
 
-  it("a drawer edit of the total keeps the taxes", () => {
+  // Was a bug: an update that sent only a new total kept the old tax (121 at 10% stored tax 10.00
+  // on a 111.00 subtotal). The server now works the taxes out again from their rates.
+  it("an API edit of only the total recalculates the taxes from their rates", () => {
     const db = setup();
     const created = any(
       createTypedResource(
@@ -136,8 +139,87 @@ describe("expense subtotal and taxes", () => {
     const e = any(getResource(db, "expenses", created.sourceId));
     expect([e.amount, e.subtotalAmount, e.taxes[0].taxAmount]).toEqual([
       "121.00",
-      "111.00",
-      "10.00",
+      "110.00",
+      "11.00",
+    ]);
+  });
+
+  it("an API edit of only the total: 217 with Sales Tax 8.5% gives 200.00 + 17.00", () => {
+    const db = setup();
+    const created = any(
+      createTypedResource(
+        db,
+        "expenses",
+        formPayload(100, { name: "Sales Tax", percent: 8.5, amount: 8.5 }),
+      ),
+    );
+    updateTypedResource(db, "expenses", created.sourceId, { amount: "217" });
+    const e = any(getResource(db, "expenses", created.sourceId));
+    expect([e.amount, e.subtotalAmount, e.taxes[0].taxAmount, e.taxes[0].taxPercent]).toEqual([
+      "217.00",
+      "200.00",
+      "17.00",
+      "8.5",
+    ]);
+  });
+
+  it("an API edit of only the total keeps a fixed tax amount, and explicit taxes win", () => {
+    const db = setup();
+    const created = any(
+      createTypedResource(db, "expenses", {
+        ...formPayload(100, null),
+        amount: "105.00",
+        taxName1: "Levy",
+        taxAmount1: "5.00",
+      }),
+    );
+    updateTypedResource(db, "expenses", created.sourceId, { amount: "205" });
+    let e = any(getResource(db, "expenses", created.sourceId));
+    expect([e.amount, e.subtotalAmount, e.taxes[0].taxAmount]).toEqual([
+      "205.00",
+      "200.00",
+      "5.00",
+    ]);
+    // Taxes sent with the amount are kept as sent.
+    updateTypedResource(db, "expenses", created.sourceId, {
+      amount: "217",
+      taxInclusive: true,
+      taxName1: "Sales Tax",
+      taxPercent1: "8.5",
+      taxAmount1: "8.47",
+    });
+    e = any(getResource(db, "expenses", created.sourceId));
+    expect([e.amount, e.subtotalAmount, e.taxes[0].taxAmount]).toEqual([
+      "217.00",
+      "208.53",
+      "8.47",
+    ]);
+  });
+
+  // Was a bug: the quick-edit drawer sent only the new total, so 217 at 8.5% kept the old 8.50 tax.
+  // It now backs the taxes out of the total (splitExpenseTotal) and sends them.
+  it("a drawer edit of the total with its recalculated taxes stores the right split", () => {
+    const db = setup();
+    const created = any(
+      createTypedResource(
+        db,
+        "expenses",
+        formPayload(100, { name: "Sales Tax", percent: 8.5, amount: 8.5 }),
+      ),
+    );
+    const split = splitExpenseTotal("217", [{ name: "Sales Tax", percent: "8.5", amount: "8.50" }]);
+    updateTypedResource(db, "expenses", created.sourceId, {
+      amount: "217.00",
+      taxInclusive: true,
+      taxName1: split.taxes[0].name,
+      taxPercent1: split.taxes[0].percent,
+      taxAmount1: split.taxes[0].amount,
+    });
+    const e = any(getResource(db, "expenses", created.sourceId));
+    expect([e.amount, e.subtotalAmount, e.taxes[0].taxAmount]).toEqual([
+      "217.00",
+      "200.00",
+      "17.00",
     ]);
   });
 
@@ -165,6 +247,8 @@ describe("expense receipts", () => {
       }),
     );
     expect(created.hasReceipt).toBe(true);
+    // The raw JSON (FreshBooks' has_receipt) agrees with the column.
+    expect(any(getResource(db, "expenses", created.sourceId)).rawJson.has_receipt).toBe(true);
     expect(created.attachments.map((a: any) => a.fileSourceId)).toEqual(["local-file:a"]);
 
     updateTypedResource(db, "expenses", created.sourceId, { receiptFileSourceId: "local-file:b" });
@@ -179,6 +263,7 @@ describe("expense receipts", () => {
     e = any(getResource(db, "expenses", created.sourceId));
     expect(e.attachments).toHaveLength(0);
     expect(e.hasReceipt).toBe(false);
+    expect(e.rawJson.has_receipt).toBe(false);
   });
 
   // Was a bug: uploaded files could never be deleted.
@@ -223,7 +308,11 @@ describe("expense validation", () => {
     );
     expect(() =>
       createTypedResource(db, "expenses", { vendor: "X", amount: "99999999999999" }),
-    ).toThrow(/too large/);
+    ).toThrow(/too large|at most/);
+    // More decimals than the currency keeps are refused, not rounded (#717).
+    expect(() => createTypedResource(db, "expenses", { vendor: "X", amount: "77.777" })).toThrow(
+      /2 decimal places/,
+    );
     expect(() =>
       createTypedResource(db, "expenses", { vendor: "X", amount: 5, categorySourceId: "9999" }),
     ).toThrow(/category not found/i);
@@ -240,6 +329,26 @@ describe("expense validation", () => {
 });
 
 describe("expense categories", () => {
+  it("refuses a second Uncategorized category under another spelling (#687)", () => {
+    const db = setup();
+    const canon = any(
+      createTypedResource(db, "expenseCategories", { category: "Uncategorized Expenses" }),
+    );
+    for (const name of ["uncategorised", "UNCATEGORIZED", "Uncategorized expense"])
+      expect(() => createTypedResource(db, "expenseCategories", { category: name })).toThrow(
+        /"Uncategorized Expenses" already exists/,
+      );
+    const other = any(createTypedResource(db, "expenseCategories", { category: "Travel" }));
+    expect(() =>
+      updateTypedResource(db, "expenseCategories", other.sourceId, { category: "Uncategorised" }),
+    ).toThrow(/already exists/);
+    // Renaming the one Uncategorized category itself is fine.
+    updateTypedResource(db, "expenseCategories", canon.sourceId, { category: "Uncategorized" });
+    expect(any(getResource(db, "expenseCategories", canon.sourceId)).category).toBe(
+      "Uncategorized",
+    );
+  });
+
   // Was a bug: categories could not be renamed, hidden or deleted.
   it("renames, hides and shows a category", () => {
     const db = setup();
