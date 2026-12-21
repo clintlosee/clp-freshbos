@@ -6,7 +6,13 @@ import { useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Landmark, Printer, RotateCcw } from "lucide-react";
-import { apiGet, apiSend, errorMessage, useResourceList } from "../../lib/api";
+import {
+  apiGet,
+  apiSend,
+  errorMessage,
+  invalidateFinancialViews,
+  useResourceList,
+} from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
 import { isUncategorizedName, UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
 import { PageHeader, StatusBadge } from "../../components/ui";
@@ -418,19 +424,35 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
   const [matchTx, setMatchTx] = useState<Tx | null>(null);
   const [form, setForm] = useState<Record<string, string> | null>(null);
 
-  const run = async (fn: () => Promise<Detail | unknown>, success?: string) => {
+  const run = async (fn: () => Promise<Detail>, success?: string) => {
     setBusy(true);
     try {
-      const res = await fn();
-      if (res && typeof res === "object" && "reconciliation" in res) qc.setQueryData(key, res);
-      else await qc.invalidateQueries({ queryKey: key });
+      qc.setQueryData(key, await fn());
       await qc.invalidateQueries({ queryKey: ["reconciliations"] });
+      await invalidateFinancialViews(qc);
       if (success) toast(success, "success");
       return true;
     } catch (err) {
       toast(errorMessage(err), "error");
       return false;
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async () => {
+    if (!window.confirm("Delete this reconciliation in progress?")) return;
+    const page = window.location.pathname;
+    setBusy(true);
+    try {
+      await apiSend(url, "DELETE");
+      await qc.invalidateQueries({ queryKey: ["reconciliations"] });
+      // Leave first: refreshing or dropping its query while this page is open fetches it again (404).
+      // Someone who went elsewhere during a slow delete stays there.
+      if (window.location.pathname === page) await navigate({ to: "/banking/reconcile" });
+      qc.removeQueries({ queryKey: key });
+    } catch (err) {
+      toast(errorMessage(err), "error");
       setBusy(false);
     }
   };
@@ -500,16 +522,7 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
             </>
           ) : editable ? (
             <>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={async () => {
-                  if (!window.confirm("Delete this reconciliation in progress?")) return;
-                  if (await run(() => apiSend(url, "DELETE")))
-                    navigate({ to: "/banking/reconcile" });
-                }}
-              >
+              <button type="button" className="btn" disabled={busy} onClick={remove}>
                 Delete
               </button>
               <button
@@ -706,6 +719,7 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
             await qc.invalidateQueries({ queryKey: ["resources", "bankTransactions"] });
             await qc.invalidateQueries({ queryKey: ["expenses"] });
             await qc.invalidateQueries({ queryKey: ["bank-tx-candidates"] });
+            await invalidateFinancialViews(qc);
             toast(message, "success");
           }}
         />

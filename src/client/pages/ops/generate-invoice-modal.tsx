@@ -15,8 +15,9 @@ import { useClientSearch, usePickedClient } from "../../lib/client-picker";
 import { useDebouncedValue } from "../../lib/use-debounced-value";
 import { useToday } from "../../lib/business";
 import { useSession } from "../../lib/session";
+import { invalidateFinancialViews } from "../../lib/api";
 import { money, unitPrice } from "../../lib/format";
-import { hourlyRateProblem } from "../../../shared/money";
+import { hourlyRateProblem, shownQty } from "../../../shared/money";
 import { addMoney } from "../../../shared/business";
 import { RATE_SOURCE_LABEL } from "../../../shared/time-rates";
 import type { RateSource } from "../../../shared/time-rates";
@@ -568,8 +569,8 @@ export function GenerateInvoiceModal({
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["resources"] }),
       qc.invalidateQueries({ queryKey: ["expenses"] }),
-      qc.invalidateQueries({ queryKey: ["dashboard"] }),
       qc.invalidateQueries({ queryKey: ["unbilled-summary"] }),
+      invalidateFinancialViews(qc),
     ]);
     const n = preview?.entriesCount ?? 0;
     const x = res.expensesAdded ?? 0;
@@ -780,7 +781,7 @@ function PreviewLines({
                 ? "flat rate"
                 : l.rateSource === "blended"
                   ? "blended rate"
-                  : `${l.qty} h × ${unitPrice(l.unitCost, currency)}, ${RATE_SOURCE_LABEL[l.rateSource as RateSource] ?? l.rateSource}`}
+                  : `${shownQty(l.qty)} h × ${unitPrice(l.unitCost, currency)}, ${RATE_SOURCE_LABEL[l.rateSource as RateSource] ?? l.rateSource}`}
               )
             </span>
           </span>

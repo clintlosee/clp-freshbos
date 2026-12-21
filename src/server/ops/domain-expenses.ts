@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   createTypedResource,
   deleteTypedResource,
+  getResource,
   inTransaction,
   previewExpenseTotal,
   updateTypedResource,
@@ -20,7 +21,14 @@ import { fromThousandths, toThousandths } from "../../shared/money";
 import { auditSnapshot, recordAudit } from "../audit/record-changes";
 import { REVIEW_FLAG } from "../receipts/types";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
-import { actorOf, asClientError, FlagField, isoDateField, PathId } from "./domain-shared";
+import {
+  actorOf,
+  asClientError,
+  FlagField,
+  isoDateField,
+  PathId,
+  requirePermission,
+} from "./domain-shared";
 import {
   assertClientRefsVisible,
   assertMayDelete,
@@ -69,6 +77,7 @@ export const ExpenseWriteSchema = z.object({
   receiptFileSourceId: idField,
   hasReceipt: FlagField.optional(),
   isDuplicate: FlagField.optional(),
+  isPersonal: FlagField.optional(),
   status: z.number().int().optional(),
   visibilityState: z.number().int().min(0).max(2).optional(),
 });
@@ -291,18 +300,28 @@ export const list = defineOp({
     }
     if (receipt === "true") clauses.push("e.has_receipt = 1");
     if (receipt === "false") clauses.push("(e.has_receipt IS NULL OR e.has_receipt = 0)");
-    if (q) {
+    const orderParams: unknown[] = [];
+    let orderPrefix = "";
+    const trimmedQ = q?.trim();
+    if (trimmedQ) {
       clauses.push("(e.vendor LIKE ? OR e.notes LIKE ? OR c.category LIKE ? OR e.amount LIKE ?)");
-      params.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+      params.push(`%${trimmedQ}%`, `%${trimmedQ}%`, `%${trimmedQ}%`, `%${trimmedQ}%`);
+      const lowerQ = trimmedQ.toLowerCase();
+      orderPrefix = `CASE
+        WHEN LOWER(COALESCE(e.vendor, '')) = ? OR LOWER(COALESCE(c.category, '')) = ? THEN 0
+        WHEN INSTR(LOWER(COALESCE(e.vendor, '')), ?) = 1 OR INSTR(LOWER(COALESCE(c.category, '')), ?) = 1 THEN 1
+        ELSE 2
+      END ASC, `;
+      orderParams.push(lowerQ, lowerQ, lowerQ, lowerQ);
     }
     const rows = sqlite
       .prepare(
         `${EXPENSE_LIST_SELECT}
         ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-        ORDER BY e.date DESC, e.updated_at DESC, e.id DESC
+        ORDER BY ${orderPrefix}e.date DESC, e.updated_at DESC, e.id DESC
         ${limit !== undefined ? "LIMIT ? OFFSET ?" : ""}`,
       )
-      .all(...params, ...(limit !== undefined ? [limit, offset ?? 0] : []));
+      .all(...params, ...orderParams, ...(limit !== undefined ? [limit, offset ?? 0] : []));
     return { data: rows };
   },
 });
@@ -423,6 +442,12 @@ export const update = defineOp({
   input: UpdateExpenseInput,
   run: async (ctx, { sourceId, body }) => {
     findExpense(ctx, sourceId);
+    // An update that sets the deleted state (1) is a delete: same permission and guards as DELETE.
+    if (body.visibilityState === 1) {
+      requirePermission(ctx, "DELETE", `/api/expenses/${encodeURIComponent(sourceId)}`);
+      removeExpense(ctx, sourceId);
+      return { ok: true as const, data: getResource(ctx.db, "expenses", sourceId) };
+    }
     assertClientRefsVisible(ctx, body);
     assertReceiptAllowed(ctx, body);
     assertTransactionUnlocked(ctx.db, "expenses", sourceId);
@@ -448,19 +473,21 @@ export const update = defineOp({
 export const remove = defineOp({
   access: "session",
   input: ExpenseRefInput,
-  run: (ctx, { sourceId }) => {
-    assertMayDelete(ctx, "expenses", findExpense(ctx, sourceId));
-    assertTransactionUnlocked(ctx.db, "expenses", sourceId);
-    const before = auditSnapshot(ctx.db, "expenses", sourceId);
-    deleteTypedResource(ctx.db, "expenses", sourceId);
-    ctx.services.recordEvent("expenses.delete", "domain-api", {
-      userSourceId: ctx.session?.userSourceId ?? null,
-      sourceId,
-      ...recordAudit(ctx.db, "expenses", sourceId, before, "delete"),
-    });
-    return { ok: true as const };
-  },
+  run: (ctx, { sourceId }) => removeExpense(ctx, sourceId),
 });
+
+function removeExpense(ctx: OpContext, sourceId: string) {
+  assertMayDelete(ctx, "expenses", findExpense(ctx, sourceId));
+  assertTransactionUnlocked(ctx.db, "expenses", sourceId);
+  const before = auditSnapshot(ctx.db, "expenses", sourceId);
+  deleteTypedResource(ctx.db, "expenses", sourceId);
+  ctx.services.recordEvent("expenses.delete", "domain-api", {
+    userSourceId: ctx.session?.userSourceId ?? null,
+    sourceId,
+    ...recordAudit(ctx.db, "expenses", sourceId, before, "delete"),
+  });
+  return { ok: true as const };
+}
 
 /** Most expenses changed by one bulk edit, like FreshBooks' 50 at a time. */
 export const MAX_BULK_EXPENSES = 50;
@@ -478,6 +505,7 @@ export const BulkExpenseChanges = z
     clientSourceId: idField,
     projectSourceId: idField,
     billable: z.boolean().optional(),
+    isPersonal: z.boolean().optional(),
     taxName1: textField(100),
     taxPercent1: moneyField.nullable().optional(),
     taxName2: textField(100),

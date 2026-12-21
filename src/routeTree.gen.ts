@@ -26,6 +26,7 @@ import { Route as appItemsRouteImport } from "./routes/app/items"
 import { Route as appJournalEntriesRouteImport } from "./routes/app/journal-entries"
 import { Route as appLoginRouteImport } from "./routes/app/login"
 import { Route as appMileageRouteImport } from "./routes/app/mileage"
+import { Route as appNotificationsRouteImport } from "./routes/app/notifications"
 import { Route as appOnlinePaymentsRouteImport } from "./routes/app/online-payments"
 import { Route as appPaymentsRouteImport } from "./routes/app/payments"
 import { Route as appPortalRouteImport } from "./routes/app/portal"
@@ -62,6 +63,7 @@ import { Route as ApiSettingsRouteImport } from "./routes/api/settings"
 import { Route as ApiSetupRouteImport } from "./routes/api/setup"
 import { Route as ApiTaxPaymentsRouteImport } from "./routes/api/tax-payments"
 import { Route as ApiTeamMembersRouteImport } from "./routes/api/team-members"
+import { Route as ApiTimerRouteImport } from "./routes/api/timer"
 import { Route as appBankingDotreconcileRouteImport } from "./routes/app/banking.reconcile"
 import { Route as appBillsDotnewRouteImport } from "./routes/app/bills.new"
 import { Route as appCDotslugRouteImport } from "./routes/app/c.$slug"
@@ -159,6 +161,7 @@ import { Route as ApiInvoicesListRouteImport } from "./routes/api/invoices/list"
 import { Route as ApiInvoicesNextNumberRouteImport } from "./routes/api/invoices/next-number"
 import { Route as ApiInvoicesPrintRouteImport } from "./routes/api/invoices/print"
 import { Route as ApiMcpBusinessIdRouteImport } from "./routes/api/mcp/$businessId"
+import { Route as ApiNotificationsIdRouteImport } from "./routes/api/notifications/$id"
 import { Route as ApiNotificationsMarkReadRouteImport } from "./routes/api/notifications/mark-read"
 import { Route as ApiNotificationsPreferencesRouteImport } from "./routes/api/notifications/preferences"
 import { Route as ApiNotificationsSeenRouteImport } from "./routes/api/notifications/seen"
@@ -210,6 +213,8 @@ import { Route as ApiAgreementsSourceIdCountersignRouteImport } from "./routes/a
 import { Route as ApiAgreementsSourceIdDuplicateRouteImport } from "./routes/api/agreements/$sourceId/duplicate"
 import { Route as ApiAgreementsSourceIdPdfRouteImport } from "./routes/api/agreements/$sourceId/pdf"
 import { Route as ApiAgreementsSourceIdRemindRouteImport } from "./routes/api/agreements/$sourceId/remind"
+import { Route as ApiAgreementsSourceIdResendCompletionRouteImport } from "./routes/api/agreements/$sourceId/resend-completion"
+import { Route as ApiAgreementsSourceIdRestoreRouteImport } from "./routes/api/agreements/$sourceId/restore"
 import { Route as ApiAgreementsSourceIdSendRouteImport } from "./routes/api/agreements/$sourceId/send"
 import { Route as ApiAgreementsSourceIdVoidRouteImport } from "./routes/api/agreements/$sourceId/void"
 import { Route as ApiAgreementsTemplatesTemplateIdRouteImport } from "./routes/api/agreements/templates/$templateId"
@@ -222,6 +227,8 @@ import { Route as ApiAuthPushTestRouteImport } from "./routes/api/auth/push/test
 import { Route as ApiAuthTokensTokenIdRouteImport } from "./routes/api/auth/tokens/$tokenId"
 import { Route as ApiAuthVerifyEmailSendRouteImport } from "./routes/api/auth/verify-email/send"
 import { Route as ApiBackupsOffsiteHealthRouteImport } from "./routes/api/backups/offsite/health"
+import { Route as ApiBackupsOffsiteListRouteImport } from "./routes/api/backups/offsite/list"
+import { Route as ApiBackupsOffsiteRestoreRouteImport } from "./routes/api/backups/offsite/restore"
 import { Route as ApiBackupsOffsiteRunRouteImport } from "./routes/api/backups/offsite/run"
 import { Route as ApiBackupsOffsiteTestRouteImport } from "./routes/api/backups/offsite/test"
 import { Route as ApiBackupsRestorePointsRestoreRouteImport } from "./routes/api/backups/restore-points/restore"
@@ -239,6 +246,7 @@ import { Route as ApiBusinessesBusinessIdDeclineRouteImport } from "./routes/api
 import { Route as ApiBusinessesBusinessIdLeaveRouteImport } from "./routes/api/businesses/$businessId/leave"
 import { Route as ApiCheckoutLinksSourceIdShareLinkRouteImport } from "./routes/api/checkout-links/$sourceId/share-link"
 import { Route as ApiClientsSourceIdCardRequestRouteImport } from "./routes/api/clients/$sourceId/card-request"
+import { Route as ApiClientsSourceIdDismissDuplicatesRouteImport } from "./routes/api/clients/$sourceId/dismiss-duplicates"
 import { Route as ApiClientsSourceIdMergeRouteImport } from "./routes/api/clients/$sourceId/merge"
 import { Route as ApiClientsSourceIdPortalInviteRouteImport } from "./routes/api/clients/$sourceId/portal-invite"
 import { Route as ApiClientsSourceIdPortalTeamRouteImport } from "./routes/api/clients/$sourceId/portal-team"
@@ -286,10 +294,13 @@ import { Route as ApiPublicAgreementsTokenRouteImport } from "./routes/api/publi
 import { Route as ApiPublicCheckoutLinksSlugRouteImport } from "./routes/api/public/checkout-links/$slug"
 import { Route as ApiPublicEstimatesTokenRouteImport } from "./routes/api/public/estimates/$token"
 import { Route as ApiPublicInvoicesTokenRouteImport } from "./routes/api/public/invoices/$token"
+import { Route as ApiReportsTypeSendRouteImport } from "./routes/api/reports/$type/send"
 import { Route as ApiResourcesResourceSourceIdRouteImport } from "./routes/api/resources/$resource/$sourceId"
 import { Route as ApiSettingsPaymentOptionsFeeExpensesPreviewRouteImport } from "./routes/api/settings/payment-options/fee-expenses-preview"
 import { Route as ApiSettingsStripeSavedCardsApplyRouteImport } from "./routes/api/settings/stripe-saved-cards/apply"
 import { Route as ApiSettingsStripeSavedCardsPreviewRouteImport } from "./routes/api/settings/stripe-saved-cards/preview"
+import { Route as ApiSetupOffsiteListRouteImport } from "./routes/api/setup/offsite/list"
+import { Route as ApiSetupOffsiteRestoreRouteImport } from "./routes/api/setup/offsite/restore"
 import { Route as ApiTaxPaymentsSourceIdHistoryRouteImport } from "./routes/api/tax-payments/$sourceId/history"
 import { Route as ApiTeamMembersSourceIdInviteRouteImport } from "./routes/api/team-members/$sourceId/invite"
 import { Route as ApiTeamMembersSourceIdPermissionsRouteImport } from "./routes/api/team-members/$sourceId/permissions"
@@ -297,6 +308,10 @@ import { Route as ApiTeamMembersSourceIdResetPasswordRouteImport } from "./route
 import { Route as ApiWebhooksPaypalBusinessIdRouteImport } from "./routes/api/webhooks/paypal/$businessId"
 import { Route as ApiWebhooksPlaidBusinessIdRouteImport } from "./routes/api/webhooks/plaid/$businessId"
 import { Route as ApiWebhooksStripeBusinessIdRouteImport } from "./routes/api/webhooks/stripe/$businessId"
+import { Route as ApiAgreementsTemplatesTemplateIdRestoreRouteImport } from "./routes/api/agreements/templates/$templateId/restore"
+import { Route as ApiBackupsOffsiteGoogleCallbackRouteImport } from "./routes/api/backups/offsite/google/callback"
+import { Route as ApiBackupsOffsiteGoogleConnectRouteImport } from "./routes/api/backups/offsite/google/connect"
+import { Route as ApiBackupsOffsiteGoogleDisconnectRouteImport } from "./routes/api/backups/offsite/google/disconnect"
 import { Route as ApiBankingConnectionsSourceIdAccountsRouteImport } from "./routes/api/banking/connections/$sourceId/accounts"
 import { Route as ApiBankingConnectionsSourceIdDisconnectRouteImport } from "./routes/api/banking/connections/$sourceId/disconnect"
 import { Route as ApiBankingConnectionsSourceIdLedgerAccountRouteImport } from "./routes/api/banking/connections/$sourceId/ledger-account"
@@ -440,6 +455,11 @@ const appLoginRoute = appLoginRouteImport.update({
 const appMileageRoute = appMileageRouteImport.update({
   id: "/mileage",
   path: "/mileage",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const appNotificationsRoute = appNotificationsRouteImport.update({
+  id: "/notifications",
+  path: "/notifications",
   getParentRoute: () => rootRouteImport,
 } as any)
 const appOnlinePaymentsRoute = appOnlinePaymentsRouteImport.update({
@@ -621,6 +641,11 @@ const ApiTaxPaymentsRoute = ApiTaxPaymentsRouteImport.update({
 const ApiTeamMembersRoute = ApiTeamMembersRouteImport.update({
   id: "/api/team-members",
   path: "/api/team-members",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiTimerRoute = ApiTimerRouteImport.update({
+  id: "/api/timer",
+  path: "/api/timer",
   getParentRoute: () => rootRouteImport,
 } as any)
 const appBankingDotreconcileRoute = appBankingDotreconcileRouteImport.update({
@@ -1119,6 +1144,11 @@ const ApiMcpBusinessIdRoute = ApiMcpBusinessIdRouteImport.update({
   path: "/$businessId",
   getParentRoute: () => ApiMcpRoute,
 } as any)
+const ApiNotificationsIdRoute = ApiNotificationsIdRouteImport.update({
+  id: "/$id",
+  path: "/$id",
+  getParentRoute: () => ApiNotificationsRoute,
+} as any)
 const ApiNotificationsMarkReadRoute =
   ApiNotificationsMarkReadRouteImport.update({
     id: "/mark-read",
@@ -1393,6 +1423,18 @@ const ApiAgreementsSourceIdRemindRoute =
     path: "/remind",
     getParentRoute: () => ApiAgreementsSourceIdRoute,
   } as any)
+const ApiAgreementsSourceIdResendCompletionRoute =
+  ApiAgreementsSourceIdResendCompletionRouteImport.update({
+    id: "/resend-completion",
+    path: "/resend-completion",
+    getParentRoute: () => ApiAgreementsSourceIdRoute,
+  } as any)
+const ApiAgreementsSourceIdRestoreRoute =
+  ApiAgreementsSourceIdRestoreRouteImport.update({
+    id: "/restore",
+    path: "/restore",
+    getParentRoute: () => ApiAgreementsSourceIdRoute,
+  } as any)
 const ApiAgreementsSourceIdSendRoute =
   ApiAgreementsSourceIdSendRouteImport.update({
     id: "/send",
@@ -1461,6 +1503,17 @@ const ApiBackupsOffsiteHealthRoute = ApiBackupsOffsiteHealthRouteImport.update({
   path: "/health",
   getParentRoute: () => ApiBackupsOffsiteRoute,
 } as any)
+const ApiBackupsOffsiteListRoute = ApiBackupsOffsiteListRouteImport.update({
+  id: "/list",
+  path: "/list",
+  getParentRoute: () => ApiBackupsOffsiteRoute,
+} as any)
+const ApiBackupsOffsiteRestoreRoute =
+  ApiBackupsOffsiteRestoreRouteImport.update({
+    id: "/restore",
+    path: "/restore",
+    getParentRoute: () => ApiBackupsOffsiteRoute,
+  } as any)
 const ApiBackupsOffsiteRunRoute = ApiBackupsOffsiteRunRouteImport.update({
   id: "/run",
   path: "/run",
@@ -1557,6 +1610,12 @@ const ApiClientsSourceIdCardRequestRoute =
   ApiClientsSourceIdCardRequestRouteImport.update({
     id: "/api/clients/$sourceId/card-request",
     path: "/api/clients/$sourceId/card-request",
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiClientsSourceIdDismissDuplicatesRoute =
+  ApiClientsSourceIdDismissDuplicatesRouteImport.update({
+    id: "/api/clients/$sourceId/dismiss-duplicates",
+    path: "/api/clients/$sourceId/dismiss-duplicates",
     getParentRoute: () => rootRouteImport,
   } as any)
 const ApiClientsSourceIdMergeRoute = ApiClientsSourceIdMergeRouteImport.update({
@@ -1829,6 +1888,11 @@ const ApiPublicInvoicesTokenRoute = ApiPublicInvoicesTokenRouteImport.update({
   path: "/api/public/invoices/$token",
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiReportsTypeSendRoute = ApiReportsTypeSendRouteImport.update({
+  id: "/send",
+  path: "/send",
+  getParentRoute: () => ApiReportsTypeRoute,
+} as any)
 const ApiResourcesResourceSourceIdRoute =
   ApiResourcesResourceSourceIdRouteImport.update({
     id: "/$sourceId",
@@ -1853,6 +1917,16 @@ const ApiSettingsStripeSavedCardsPreviewRoute =
     path: "/stripe-saved-cards/preview",
     getParentRoute: () => ApiSettingsRoute,
   } as any)
+const ApiSetupOffsiteListRoute = ApiSetupOffsiteListRouteImport.update({
+  id: "/offsite/list",
+  path: "/offsite/list",
+  getParentRoute: () => ApiSetupRoute,
+} as any)
+const ApiSetupOffsiteRestoreRoute = ApiSetupOffsiteRestoreRouteImport.update({
+  id: "/offsite/restore",
+  path: "/offsite/restore",
+  getParentRoute: () => ApiSetupRoute,
+} as any)
 const ApiTaxPaymentsSourceIdHistoryRoute =
   ApiTaxPaymentsSourceIdHistoryRouteImport.update({
     id: "/history",
@@ -1894,6 +1968,30 @@ const ApiWebhooksStripeBusinessIdRoute =
     id: "/$businessId",
     path: "/$businessId",
     getParentRoute: () => ApiWebhooksStripeRoute,
+  } as any)
+const ApiAgreementsTemplatesTemplateIdRestoreRoute =
+  ApiAgreementsTemplatesTemplateIdRestoreRouteImport.update({
+    id: "/restore",
+    path: "/restore",
+    getParentRoute: () => ApiAgreementsTemplatesTemplateIdRoute,
+  } as any)
+const ApiBackupsOffsiteGoogleCallbackRoute =
+  ApiBackupsOffsiteGoogleCallbackRouteImport.update({
+    id: "/google/callback",
+    path: "/google/callback",
+    getParentRoute: () => ApiBackupsOffsiteRoute,
+  } as any)
+const ApiBackupsOffsiteGoogleConnectRoute =
+  ApiBackupsOffsiteGoogleConnectRouteImport.update({
+    id: "/google/connect",
+    path: "/google/connect",
+    getParentRoute: () => ApiBackupsOffsiteRoute,
+  } as any)
+const ApiBackupsOffsiteGoogleDisconnectRoute =
+  ApiBackupsOffsiteGoogleDisconnectRouteImport.update({
+    id: "/google/disconnect",
+    path: "/google/disconnect",
+    getParentRoute: () => ApiBackupsOffsiteRoute,
   } as any)
 const ApiBankingConnectionsSourceIdAccountsRoute =
   ApiBankingConnectionsSourceIdAccountsRouteImport.update({
@@ -2268,6 +2366,7 @@ export interface FileRoutesByFullPath {
   "/journal-entries": typeof appJournalEntriesRoute
   "/login": typeof appLoginRoute
   "/mileage": typeof appMileageRoute
+  "/notifications": typeof appNotificationsRoute
   "/online-payments": typeof appOnlinePaymentsRoute
   "/payments": typeof appPaymentsRoute
   "/portal": typeof appPortalRoute
@@ -2304,6 +2403,7 @@ export interface FileRoutesByFullPath {
   "/api/setup": typeof ApiSetupRouteWithChildren
   "/api/tax-payments": typeof ApiTaxPaymentsRouteWithChildren
   "/api/team-members": typeof ApiTeamMembersRouteWithChildren
+  "/api/timer": typeof ApiTimerRoute
   "/banking/reconcile": typeof appBankingDotreconcileRoute
   "/bills/new": typeof appBillsDotnewRoute
   "/c/$slug": typeof appCDotslugRoute
@@ -2401,6 +2501,7 @@ export interface FileRoutesByFullPath {
   "/api/invoices/next-number": typeof ApiInvoicesNextNumberRoute
   "/api/invoices/print": typeof ApiInvoicesPrintRoute
   "/api/mcp/$businessId": typeof ApiMcpBusinessIdRoute
+  "/api/notifications/$id": typeof ApiNotificationsIdRoute
   "/api/notifications/mark-read": typeof ApiNotificationsMarkReadRoute
   "/api/notifications/preferences": typeof ApiNotificationsPreferencesRoute
   "/api/notifications/seen": typeof ApiNotificationsSeenRoute
@@ -2421,7 +2522,7 @@ export interface FileRoutesByFullPath {
   "/api/portal/team": typeof ApiPortalTeamRouteWithChildren
   "/api/portal/verify": typeof ApiPortalVerifyRoute
   "/api/public/logo": typeof ApiPublicLogoRoute
-  "/api/reports/$type": typeof ApiReportsTypeRoute
+  "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
   "/api/setup/status": typeof ApiSetupStatusRoute
@@ -2452,9 +2553,11 @@ export interface FileRoutesByFullPath {
   "/api/agreements/$sourceId/duplicate": typeof ApiAgreementsSourceIdDuplicateRoute
   "/api/agreements/$sourceId/pdf": typeof ApiAgreementsSourceIdPdfRoute
   "/api/agreements/$sourceId/remind": typeof ApiAgreementsSourceIdRemindRoute
+  "/api/agreements/$sourceId/resend-completion": typeof ApiAgreementsSourceIdResendCompletionRoute
+  "/api/agreements/$sourceId/restore": typeof ApiAgreementsSourceIdRestoreRoute
   "/api/agreements/$sourceId/send": typeof ApiAgreementsSourceIdSendRoute
   "/api/agreements/$sourceId/void": typeof ApiAgreementsSourceIdVoidRoute
-  "/api/agreements/templates/$templateId": typeof ApiAgreementsTemplatesTemplateIdRoute
+  "/api/agreements/templates/$templateId": typeof ApiAgreementsTemplatesTemplateIdRouteWithChildren
   "/api/apps/expense-categorizer/run": typeof ApiAppsExpenseCategorizerRunRoute
   "/api/apps/expense-categorizer/stats": typeof ApiAppsExpenseCategorizerStatsRoute
   "/api/apps/expense-categorizer/test": typeof ApiAppsExpenseCategorizerTestRoute
@@ -2464,6 +2567,8 @@ export interface FileRoutesByFullPath {
   "/api/auth/tokens/$tokenId": typeof ApiAuthTokensTokenIdRoute
   "/api/auth/verify-email/send": typeof ApiAuthVerifyEmailSendRoute
   "/api/backups/offsite/health": typeof ApiBackupsOffsiteHealthRoute
+  "/api/backups/offsite/list": typeof ApiBackupsOffsiteListRoute
+  "/api/backups/offsite/restore": typeof ApiBackupsOffsiteRestoreRoute
   "/api/backups/offsite/run": typeof ApiBackupsOffsiteRunRoute
   "/api/backups/offsite/test": typeof ApiBackupsOffsiteTestRoute
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
@@ -2481,6 +2586,7 @@ export interface FileRoutesByFullPath {
   "/api/businesses/$businessId/leave": typeof ApiBusinessesBusinessIdLeaveRoute
   "/api/checkout-links/$sourceId/share-link": typeof ApiCheckoutLinksSourceIdShareLinkRoute
   "/api/clients/$sourceId/card-request": typeof ApiClientsSourceIdCardRequestRoute
+  "/api/clients/$sourceId/dismiss-duplicates": typeof ApiClientsSourceIdDismissDuplicatesRoute
   "/api/clients/$sourceId/merge": typeof ApiClientsSourceIdMergeRoute
   "/api/clients/$sourceId/portal-invite": typeof ApiClientsSourceIdPortalInviteRoute
   "/api/clients/$sourceId/portal-team": typeof ApiClientsSourceIdPortalTeamRouteWithChildren
@@ -2528,10 +2634,13 @@ export interface FileRoutesByFullPath {
   "/api/public/checkout-links/$slug": typeof ApiPublicCheckoutLinksSlugRouteWithChildren
   "/api/public/estimates/$token": typeof ApiPublicEstimatesTokenRouteWithChildren
   "/api/public/invoices/$token": typeof ApiPublicInvoicesTokenRouteWithChildren
+  "/api/reports/$type/send": typeof ApiReportsTypeSendRoute
   "/api/resources/$resource/$sourceId": typeof ApiResourcesResourceSourceIdRouteWithChildren
   "/api/settings/payment-options/fee-expenses-preview": typeof ApiSettingsPaymentOptionsFeeExpensesPreviewRoute
   "/api/settings/stripe-saved-cards/apply": typeof ApiSettingsStripeSavedCardsApplyRoute
   "/api/settings/stripe-saved-cards/preview": typeof ApiSettingsStripeSavedCardsPreviewRoute
+  "/api/setup/offsite/list": typeof ApiSetupOffsiteListRoute
+  "/api/setup/offsite/restore": typeof ApiSetupOffsiteRestoreRoute
   "/api/tax-payments/$sourceId/history": typeof ApiTaxPaymentsSourceIdHistoryRoute
   "/api/team-members/$sourceId/invite": typeof ApiTeamMembersSourceIdInviteRoute
   "/api/team-members/$sourceId/permissions": typeof ApiTeamMembersSourceIdPermissionsRoute
@@ -2539,6 +2648,10 @@ export interface FileRoutesByFullPath {
   "/api/webhooks/paypal/$businessId": typeof ApiWebhooksPaypalBusinessIdRoute
   "/api/webhooks/plaid/$businessId": typeof ApiWebhooksPlaidBusinessIdRoute
   "/api/webhooks/stripe/$businessId": typeof ApiWebhooksStripeBusinessIdRoute
+  "/api/agreements/templates/$templateId/restore": typeof ApiAgreementsTemplatesTemplateIdRestoreRoute
+  "/api/backups/offsite/google/callback": typeof ApiBackupsOffsiteGoogleCallbackRoute
+  "/api/backups/offsite/google/connect": typeof ApiBackupsOffsiteGoogleConnectRoute
+  "/api/backups/offsite/google/disconnect": typeof ApiBackupsOffsiteGoogleDisconnectRoute
   "/api/banking/connections/$sourceId/accounts": typeof ApiBankingConnectionsSourceIdAccountsRoute
   "/api/banking/connections/$sourceId/disconnect": typeof ApiBankingConnectionsSourceIdDisconnectRoute
   "/api/banking/connections/$sourceId/ledger-account": typeof ApiBankingConnectionsSourceIdLedgerAccountRoute
@@ -2617,6 +2730,7 @@ export interface FileRoutesByTo {
   "/journal-entries": typeof appJournalEntriesRoute
   "/login": typeof appLoginRoute
   "/mileage": typeof appMileageRoute
+  "/notifications": typeof appNotificationsRoute
   "/online-payments": typeof appOnlinePaymentsRoute
   "/payments": typeof appPaymentsRoute
   "/portal": typeof appPortalRoute
@@ -2653,6 +2767,7 @@ export interface FileRoutesByTo {
   "/api/setup": typeof ApiSetupRouteWithChildren
   "/api/tax-payments": typeof ApiTaxPaymentsRouteWithChildren
   "/api/team-members": typeof ApiTeamMembersRouteWithChildren
+  "/api/timer": typeof ApiTimerRoute
   "/banking/reconcile": typeof appBankingDotreconcileRoute
   "/bills/new": typeof appBillsDotnewRoute
   "/c/$slug": typeof appCDotslugRoute
@@ -2750,6 +2865,7 @@ export interface FileRoutesByTo {
   "/api/invoices/next-number": typeof ApiInvoicesNextNumberRoute
   "/api/invoices/print": typeof ApiInvoicesPrintRoute
   "/api/mcp/$businessId": typeof ApiMcpBusinessIdRoute
+  "/api/notifications/$id": typeof ApiNotificationsIdRoute
   "/api/notifications/mark-read": typeof ApiNotificationsMarkReadRoute
   "/api/notifications/preferences": typeof ApiNotificationsPreferencesRoute
   "/api/notifications/seen": typeof ApiNotificationsSeenRoute
@@ -2770,7 +2886,7 @@ export interface FileRoutesByTo {
   "/api/portal/team": typeof ApiPortalTeamRouteWithChildren
   "/api/portal/verify": typeof ApiPortalVerifyRoute
   "/api/public/logo": typeof ApiPublicLogoRoute
-  "/api/reports/$type": typeof ApiReportsTypeRoute
+  "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
   "/api/setup/status": typeof ApiSetupStatusRoute
@@ -2801,9 +2917,11 @@ export interface FileRoutesByTo {
   "/api/agreements/$sourceId/duplicate": typeof ApiAgreementsSourceIdDuplicateRoute
   "/api/agreements/$sourceId/pdf": typeof ApiAgreementsSourceIdPdfRoute
   "/api/agreements/$sourceId/remind": typeof ApiAgreementsSourceIdRemindRoute
+  "/api/agreements/$sourceId/resend-completion": typeof ApiAgreementsSourceIdResendCompletionRoute
+  "/api/agreements/$sourceId/restore": typeof ApiAgreementsSourceIdRestoreRoute
   "/api/agreements/$sourceId/send": typeof ApiAgreementsSourceIdSendRoute
   "/api/agreements/$sourceId/void": typeof ApiAgreementsSourceIdVoidRoute
-  "/api/agreements/templates/$templateId": typeof ApiAgreementsTemplatesTemplateIdRoute
+  "/api/agreements/templates/$templateId": typeof ApiAgreementsTemplatesTemplateIdRouteWithChildren
   "/api/apps/expense-categorizer/run": typeof ApiAppsExpenseCategorizerRunRoute
   "/api/apps/expense-categorizer/stats": typeof ApiAppsExpenseCategorizerStatsRoute
   "/api/apps/expense-categorizer/test": typeof ApiAppsExpenseCategorizerTestRoute
@@ -2813,6 +2931,8 @@ export interface FileRoutesByTo {
   "/api/auth/tokens/$tokenId": typeof ApiAuthTokensTokenIdRoute
   "/api/auth/verify-email/send": typeof ApiAuthVerifyEmailSendRoute
   "/api/backups/offsite/health": typeof ApiBackupsOffsiteHealthRoute
+  "/api/backups/offsite/list": typeof ApiBackupsOffsiteListRoute
+  "/api/backups/offsite/restore": typeof ApiBackupsOffsiteRestoreRoute
   "/api/backups/offsite/run": typeof ApiBackupsOffsiteRunRoute
   "/api/backups/offsite/test": typeof ApiBackupsOffsiteTestRoute
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
@@ -2830,6 +2950,7 @@ export interface FileRoutesByTo {
   "/api/businesses/$businessId/leave": typeof ApiBusinessesBusinessIdLeaveRoute
   "/api/checkout-links/$sourceId/share-link": typeof ApiCheckoutLinksSourceIdShareLinkRoute
   "/api/clients/$sourceId/card-request": typeof ApiClientsSourceIdCardRequestRoute
+  "/api/clients/$sourceId/dismiss-duplicates": typeof ApiClientsSourceIdDismissDuplicatesRoute
   "/api/clients/$sourceId/merge": typeof ApiClientsSourceIdMergeRoute
   "/api/clients/$sourceId/portal-invite": typeof ApiClientsSourceIdPortalInviteRoute
   "/api/clients/$sourceId/portal-team": typeof ApiClientsSourceIdPortalTeamRouteWithChildren
@@ -2877,10 +2998,13 @@ export interface FileRoutesByTo {
   "/api/public/checkout-links/$slug": typeof ApiPublicCheckoutLinksSlugRouteWithChildren
   "/api/public/estimates/$token": typeof ApiPublicEstimatesTokenRouteWithChildren
   "/api/public/invoices/$token": typeof ApiPublicInvoicesTokenRouteWithChildren
+  "/api/reports/$type/send": typeof ApiReportsTypeSendRoute
   "/api/resources/$resource/$sourceId": typeof ApiResourcesResourceSourceIdRouteWithChildren
   "/api/settings/payment-options/fee-expenses-preview": typeof ApiSettingsPaymentOptionsFeeExpensesPreviewRoute
   "/api/settings/stripe-saved-cards/apply": typeof ApiSettingsStripeSavedCardsApplyRoute
   "/api/settings/stripe-saved-cards/preview": typeof ApiSettingsStripeSavedCardsPreviewRoute
+  "/api/setup/offsite/list": typeof ApiSetupOffsiteListRoute
+  "/api/setup/offsite/restore": typeof ApiSetupOffsiteRestoreRoute
   "/api/tax-payments/$sourceId/history": typeof ApiTaxPaymentsSourceIdHistoryRoute
   "/api/team-members/$sourceId/invite": typeof ApiTeamMembersSourceIdInviteRoute
   "/api/team-members/$sourceId/permissions": typeof ApiTeamMembersSourceIdPermissionsRoute
@@ -2888,6 +3012,10 @@ export interface FileRoutesByTo {
   "/api/webhooks/paypal/$businessId": typeof ApiWebhooksPaypalBusinessIdRoute
   "/api/webhooks/plaid/$businessId": typeof ApiWebhooksPlaidBusinessIdRoute
   "/api/webhooks/stripe/$businessId": typeof ApiWebhooksStripeBusinessIdRoute
+  "/api/agreements/templates/$templateId/restore": typeof ApiAgreementsTemplatesTemplateIdRestoreRoute
+  "/api/backups/offsite/google/callback": typeof ApiBackupsOffsiteGoogleCallbackRoute
+  "/api/backups/offsite/google/connect": typeof ApiBackupsOffsiteGoogleConnectRoute
+  "/api/backups/offsite/google/disconnect": typeof ApiBackupsOffsiteGoogleDisconnectRoute
   "/api/banking/connections/$sourceId/accounts": typeof ApiBankingConnectionsSourceIdAccountsRoute
   "/api/banking/connections/$sourceId/disconnect": typeof ApiBankingConnectionsSourceIdDisconnectRoute
   "/api/banking/connections/$sourceId/ledger-account": typeof ApiBankingConnectionsSourceIdLedgerAccountRoute
@@ -2967,6 +3095,7 @@ export interface FileRoutesById {
   "/journal-entries": typeof appJournalEntriesRoute
   "/login": typeof appLoginRoute
   "/mileage": typeof appMileageRoute
+  "/notifications": typeof appNotificationsRoute
   "/online-payments": typeof appOnlinePaymentsRoute
   "/payments": typeof appPaymentsRoute
   "/portal": typeof appPortalRoute
@@ -3003,6 +3132,7 @@ export interface FileRoutesById {
   "/api/setup": typeof ApiSetupRouteWithChildren
   "/api/tax-payments": typeof ApiTaxPaymentsRouteWithChildren
   "/api/team-members": typeof ApiTeamMembersRouteWithChildren
+  "/api/timer": typeof ApiTimerRoute
   "/banking/reconcile": typeof appBankingDotreconcileRoute
   "/bills/new": typeof appBillsDotnewRoute
   "/c/$slug": typeof appCDotslugRoute
@@ -3100,6 +3230,7 @@ export interface FileRoutesById {
   "/api/invoices/next-number": typeof ApiInvoicesNextNumberRoute
   "/api/invoices/print": typeof ApiInvoicesPrintRoute
   "/api/mcp/$businessId": typeof ApiMcpBusinessIdRoute
+  "/api/notifications/$id": typeof ApiNotificationsIdRoute
   "/api/notifications/mark-read": typeof ApiNotificationsMarkReadRoute
   "/api/notifications/preferences": typeof ApiNotificationsPreferencesRoute
   "/api/notifications/seen": typeof ApiNotificationsSeenRoute
@@ -3120,7 +3251,7 @@ export interface FileRoutesById {
   "/api/portal/team": typeof ApiPortalTeamRouteWithChildren
   "/api/portal/verify": typeof ApiPortalVerifyRoute
   "/api/public/logo": typeof ApiPublicLogoRoute
-  "/api/reports/$type": typeof ApiReportsTypeRoute
+  "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
   "/api/setup/status": typeof ApiSetupStatusRoute
@@ -3151,9 +3282,11 @@ export interface FileRoutesById {
   "/api/agreements/$sourceId/duplicate": typeof ApiAgreementsSourceIdDuplicateRoute
   "/api/agreements/$sourceId/pdf": typeof ApiAgreementsSourceIdPdfRoute
   "/api/agreements/$sourceId/remind": typeof ApiAgreementsSourceIdRemindRoute
+  "/api/agreements/$sourceId/resend-completion": typeof ApiAgreementsSourceIdResendCompletionRoute
+  "/api/agreements/$sourceId/restore": typeof ApiAgreementsSourceIdRestoreRoute
   "/api/agreements/$sourceId/send": typeof ApiAgreementsSourceIdSendRoute
   "/api/agreements/$sourceId/void": typeof ApiAgreementsSourceIdVoidRoute
-  "/api/agreements/templates/$templateId": typeof ApiAgreementsTemplatesTemplateIdRoute
+  "/api/agreements/templates/$templateId": typeof ApiAgreementsTemplatesTemplateIdRouteWithChildren
   "/api/apps/expense-categorizer/run": typeof ApiAppsExpenseCategorizerRunRoute
   "/api/apps/expense-categorizer/stats": typeof ApiAppsExpenseCategorizerStatsRoute
   "/api/apps/expense-categorizer/test": typeof ApiAppsExpenseCategorizerTestRoute
@@ -3163,6 +3296,8 @@ export interface FileRoutesById {
   "/api/auth/tokens/$tokenId": typeof ApiAuthTokensTokenIdRoute
   "/api/auth/verify-email/send": typeof ApiAuthVerifyEmailSendRoute
   "/api/backups/offsite/health": typeof ApiBackupsOffsiteHealthRoute
+  "/api/backups/offsite/list": typeof ApiBackupsOffsiteListRoute
+  "/api/backups/offsite/restore": typeof ApiBackupsOffsiteRestoreRoute
   "/api/backups/offsite/run": typeof ApiBackupsOffsiteRunRoute
   "/api/backups/offsite/test": typeof ApiBackupsOffsiteTestRoute
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
@@ -3180,6 +3315,7 @@ export interface FileRoutesById {
   "/api/businesses/$businessId/leave": typeof ApiBusinessesBusinessIdLeaveRoute
   "/api/checkout-links/$sourceId/share-link": typeof ApiCheckoutLinksSourceIdShareLinkRoute
   "/api/clients/$sourceId/card-request": typeof ApiClientsSourceIdCardRequestRoute
+  "/api/clients/$sourceId/dismiss-duplicates": typeof ApiClientsSourceIdDismissDuplicatesRoute
   "/api/clients/$sourceId/merge": typeof ApiClientsSourceIdMergeRoute
   "/api/clients/$sourceId/portal-invite": typeof ApiClientsSourceIdPortalInviteRoute
   "/api/clients/$sourceId/portal-team": typeof ApiClientsSourceIdPortalTeamRouteWithChildren
@@ -3227,10 +3363,13 @@ export interface FileRoutesById {
   "/api/public/checkout-links/$slug": typeof ApiPublicCheckoutLinksSlugRouteWithChildren
   "/api/public/estimates/$token": typeof ApiPublicEstimatesTokenRouteWithChildren
   "/api/public/invoices/$token": typeof ApiPublicInvoicesTokenRouteWithChildren
+  "/api/reports/$type/send": typeof ApiReportsTypeSendRoute
   "/api/resources/$resource/$sourceId": typeof ApiResourcesResourceSourceIdRouteWithChildren
   "/api/settings/payment-options/fee-expenses-preview": typeof ApiSettingsPaymentOptionsFeeExpensesPreviewRoute
   "/api/settings/stripe-saved-cards/apply": typeof ApiSettingsStripeSavedCardsApplyRoute
   "/api/settings/stripe-saved-cards/preview": typeof ApiSettingsStripeSavedCardsPreviewRoute
+  "/api/setup/offsite/list": typeof ApiSetupOffsiteListRoute
+  "/api/setup/offsite/restore": typeof ApiSetupOffsiteRestoreRoute
   "/api/tax-payments/$sourceId/history": typeof ApiTaxPaymentsSourceIdHistoryRoute
   "/api/team-members/$sourceId/invite": typeof ApiTeamMembersSourceIdInviteRoute
   "/api/team-members/$sourceId/permissions": typeof ApiTeamMembersSourceIdPermissionsRoute
@@ -3238,6 +3377,10 @@ export interface FileRoutesById {
   "/api/webhooks/paypal/$businessId": typeof ApiWebhooksPaypalBusinessIdRoute
   "/api/webhooks/plaid/$businessId": typeof ApiWebhooksPlaidBusinessIdRoute
   "/api/webhooks/stripe/$businessId": typeof ApiWebhooksStripeBusinessIdRoute
+  "/api/agreements/templates/$templateId/restore": typeof ApiAgreementsTemplatesTemplateIdRestoreRoute
+  "/api/backups/offsite/google/callback": typeof ApiBackupsOffsiteGoogleCallbackRoute
+  "/api/backups/offsite/google/connect": typeof ApiBackupsOffsiteGoogleConnectRoute
+  "/api/backups/offsite/google/disconnect": typeof ApiBackupsOffsiteGoogleDisconnectRoute
   "/api/banking/connections/$sourceId/accounts": typeof ApiBankingConnectionsSourceIdAccountsRoute
   "/api/banking/connections/$sourceId/disconnect": typeof ApiBankingConnectionsSourceIdDisconnectRoute
   "/api/banking/connections/$sourceId/ledger-account": typeof ApiBankingConnectionsSourceIdLedgerAccountRoute
@@ -3318,6 +3461,7 @@ export interface FileRouteTypes {
     | "/journal-entries"
     | "/login"
     | "/mileage"
+    | "/notifications"
     | "/online-payments"
     | "/payments"
     | "/portal"
@@ -3354,6 +3498,7 @@ export interface FileRouteTypes {
     | "/api/setup"
     | "/api/tax-payments"
     | "/api/team-members"
+    | "/api/timer"
     | "/banking/reconcile"
     | "/bills/new"
     | "/c/$slug"
@@ -3451,6 +3596,7 @@ export interface FileRouteTypes {
     | "/api/invoices/next-number"
     | "/api/invoices/print"
     | "/api/mcp/$businessId"
+    | "/api/notifications/$id"
     | "/api/notifications/mark-read"
     | "/api/notifications/preferences"
     | "/api/notifications/seen"
@@ -3502,6 +3648,8 @@ export interface FileRouteTypes {
     | "/api/agreements/$sourceId/duplicate"
     | "/api/agreements/$sourceId/pdf"
     | "/api/agreements/$sourceId/remind"
+    | "/api/agreements/$sourceId/resend-completion"
+    | "/api/agreements/$sourceId/restore"
     | "/api/agreements/$sourceId/send"
     | "/api/agreements/$sourceId/void"
     | "/api/agreements/templates/$templateId"
@@ -3514,6 +3662,8 @@ export interface FileRouteTypes {
     | "/api/auth/tokens/$tokenId"
     | "/api/auth/verify-email/send"
     | "/api/backups/offsite/health"
+    | "/api/backups/offsite/list"
+    | "/api/backups/offsite/restore"
     | "/api/backups/offsite/run"
     | "/api/backups/offsite/test"
     | "/api/backups/restore-points/restore"
@@ -3531,6 +3681,7 @@ export interface FileRouteTypes {
     | "/api/businesses/$businessId/leave"
     | "/api/checkout-links/$sourceId/share-link"
     | "/api/clients/$sourceId/card-request"
+    | "/api/clients/$sourceId/dismiss-duplicates"
     | "/api/clients/$sourceId/merge"
     | "/api/clients/$sourceId/portal-invite"
     | "/api/clients/$sourceId/portal-team"
@@ -3578,10 +3729,13 @@ export interface FileRouteTypes {
     | "/api/public/checkout-links/$slug"
     | "/api/public/estimates/$token"
     | "/api/public/invoices/$token"
+    | "/api/reports/$type/send"
     | "/api/resources/$resource/$sourceId"
     | "/api/settings/payment-options/fee-expenses-preview"
     | "/api/settings/stripe-saved-cards/apply"
     | "/api/settings/stripe-saved-cards/preview"
+    | "/api/setup/offsite/list"
+    | "/api/setup/offsite/restore"
     | "/api/tax-payments/$sourceId/history"
     | "/api/team-members/$sourceId/invite"
     | "/api/team-members/$sourceId/permissions"
@@ -3589,6 +3743,10 @@ export interface FileRouteTypes {
     | "/api/webhooks/paypal/$businessId"
     | "/api/webhooks/plaid/$businessId"
     | "/api/webhooks/stripe/$businessId"
+    | "/api/agreements/templates/$templateId/restore"
+    | "/api/backups/offsite/google/callback"
+    | "/api/backups/offsite/google/connect"
+    | "/api/backups/offsite/google/disconnect"
     | "/api/banking/connections/$sourceId/accounts"
     | "/api/banking/connections/$sourceId/disconnect"
     | "/api/banking/connections/$sourceId/ledger-account"
@@ -3667,6 +3825,7 @@ export interface FileRouteTypes {
     | "/journal-entries"
     | "/login"
     | "/mileage"
+    | "/notifications"
     | "/online-payments"
     | "/payments"
     | "/portal"
@@ -3703,6 +3862,7 @@ export interface FileRouteTypes {
     | "/api/setup"
     | "/api/tax-payments"
     | "/api/team-members"
+    | "/api/timer"
     | "/banking/reconcile"
     | "/bills/new"
     | "/c/$slug"
@@ -3800,6 +3960,7 @@ export interface FileRouteTypes {
     | "/api/invoices/next-number"
     | "/api/invoices/print"
     | "/api/mcp/$businessId"
+    | "/api/notifications/$id"
     | "/api/notifications/mark-read"
     | "/api/notifications/preferences"
     | "/api/notifications/seen"
@@ -3851,6 +4012,8 @@ export interface FileRouteTypes {
     | "/api/agreements/$sourceId/duplicate"
     | "/api/agreements/$sourceId/pdf"
     | "/api/agreements/$sourceId/remind"
+    | "/api/agreements/$sourceId/resend-completion"
+    | "/api/agreements/$sourceId/restore"
     | "/api/agreements/$sourceId/send"
     | "/api/agreements/$sourceId/void"
     | "/api/agreements/templates/$templateId"
@@ -3863,6 +4026,8 @@ export interface FileRouteTypes {
     | "/api/auth/tokens/$tokenId"
     | "/api/auth/verify-email/send"
     | "/api/backups/offsite/health"
+    | "/api/backups/offsite/list"
+    | "/api/backups/offsite/restore"
     | "/api/backups/offsite/run"
     | "/api/backups/offsite/test"
     | "/api/backups/restore-points/restore"
@@ -3880,6 +4045,7 @@ export interface FileRouteTypes {
     | "/api/businesses/$businessId/leave"
     | "/api/checkout-links/$sourceId/share-link"
     | "/api/clients/$sourceId/card-request"
+    | "/api/clients/$sourceId/dismiss-duplicates"
     | "/api/clients/$sourceId/merge"
     | "/api/clients/$sourceId/portal-invite"
     | "/api/clients/$sourceId/portal-team"
@@ -3927,10 +4093,13 @@ export interface FileRouteTypes {
     | "/api/public/checkout-links/$slug"
     | "/api/public/estimates/$token"
     | "/api/public/invoices/$token"
+    | "/api/reports/$type/send"
     | "/api/resources/$resource/$sourceId"
     | "/api/settings/payment-options/fee-expenses-preview"
     | "/api/settings/stripe-saved-cards/apply"
     | "/api/settings/stripe-saved-cards/preview"
+    | "/api/setup/offsite/list"
+    | "/api/setup/offsite/restore"
     | "/api/tax-payments/$sourceId/history"
     | "/api/team-members/$sourceId/invite"
     | "/api/team-members/$sourceId/permissions"
@@ -3938,6 +4107,10 @@ export interface FileRouteTypes {
     | "/api/webhooks/paypal/$businessId"
     | "/api/webhooks/plaid/$businessId"
     | "/api/webhooks/stripe/$businessId"
+    | "/api/agreements/templates/$templateId/restore"
+    | "/api/backups/offsite/google/callback"
+    | "/api/backups/offsite/google/connect"
+    | "/api/backups/offsite/google/disconnect"
     | "/api/banking/connections/$sourceId/accounts"
     | "/api/banking/connections/$sourceId/disconnect"
     | "/api/banking/connections/$sourceId/ledger-account"
@@ -4016,6 +4189,7 @@ export interface FileRouteTypes {
     | "/journal-entries"
     | "/login"
     | "/mileage"
+    | "/notifications"
     | "/online-payments"
     | "/payments"
     | "/portal"
@@ -4052,6 +4226,7 @@ export interface FileRouteTypes {
     | "/api/setup"
     | "/api/tax-payments"
     | "/api/team-members"
+    | "/api/timer"
     | "/banking/reconcile"
     | "/bills/new"
     | "/c/$slug"
@@ -4149,6 +4324,7 @@ export interface FileRouteTypes {
     | "/api/invoices/next-number"
     | "/api/invoices/print"
     | "/api/mcp/$businessId"
+    | "/api/notifications/$id"
     | "/api/notifications/mark-read"
     | "/api/notifications/preferences"
     | "/api/notifications/seen"
@@ -4200,6 +4376,8 @@ export interface FileRouteTypes {
     | "/api/agreements/$sourceId/duplicate"
     | "/api/agreements/$sourceId/pdf"
     | "/api/agreements/$sourceId/remind"
+    | "/api/agreements/$sourceId/resend-completion"
+    | "/api/agreements/$sourceId/restore"
     | "/api/agreements/$sourceId/send"
     | "/api/agreements/$sourceId/void"
     | "/api/agreements/templates/$templateId"
@@ -4212,6 +4390,8 @@ export interface FileRouteTypes {
     | "/api/auth/tokens/$tokenId"
     | "/api/auth/verify-email/send"
     | "/api/backups/offsite/health"
+    | "/api/backups/offsite/list"
+    | "/api/backups/offsite/restore"
     | "/api/backups/offsite/run"
     | "/api/backups/offsite/test"
     | "/api/backups/restore-points/restore"
@@ -4229,6 +4409,7 @@ export interface FileRouteTypes {
     | "/api/businesses/$businessId/leave"
     | "/api/checkout-links/$sourceId/share-link"
     | "/api/clients/$sourceId/card-request"
+    | "/api/clients/$sourceId/dismiss-duplicates"
     | "/api/clients/$sourceId/merge"
     | "/api/clients/$sourceId/portal-invite"
     | "/api/clients/$sourceId/portal-team"
@@ -4276,10 +4457,13 @@ export interface FileRouteTypes {
     | "/api/public/checkout-links/$slug"
     | "/api/public/estimates/$token"
     | "/api/public/invoices/$token"
+    | "/api/reports/$type/send"
     | "/api/resources/$resource/$sourceId"
     | "/api/settings/payment-options/fee-expenses-preview"
     | "/api/settings/stripe-saved-cards/apply"
     | "/api/settings/stripe-saved-cards/preview"
+    | "/api/setup/offsite/list"
+    | "/api/setup/offsite/restore"
     | "/api/tax-payments/$sourceId/history"
     | "/api/team-members/$sourceId/invite"
     | "/api/team-members/$sourceId/permissions"
@@ -4287,6 +4471,10 @@ export interface FileRouteTypes {
     | "/api/webhooks/paypal/$businessId"
     | "/api/webhooks/plaid/$businessId"
     | "/api/webhooks/stripe/$businessId"
+    | "/api/agreements/templates/$templateId/restore"
+    | "/api/backups/offsite/google/callback"
+    | "/api/backups/offsite/google/connect"
+    | "/api/backups/offsite/google/disconnect"
     | "/api/banking/connections/$sourceId/accounts"
     | "/api/banking/connections/$sourceId/disconnect"
     | "/api/banking/connections/$sourceId/ledger-account"
@@ -4366,6 +4554,7 @@ export interface RootRouteChildren {
   appJournalEntriesRoute: typeof appJournalEntriesRoute
   appLoginRoute: typeof appLoginRoute
   appMileageRoute: typeof appMileageRoute
+  appNotificationsRoute: typeof appNotificationsRoute
   appOnlinePaymentsRoute: typeof appOnlinePaymentsRoute
   appPaymentsRoute: typeof appPaymentsRoute
   appPortalRoute: typeof appPortalRoute
@@ -4402,6 +4591,7 @@ export interface RootRouteChildren {
   ApiSetupRoute: typeof ApiSetupRouteWithChildren
   ApiTaxPaymentsRoute: typeof ApiTaxPaymentsRouteWithChildren
   ApiTeamMembersRoute: typeof ApiTeamMembersRouteWithChildren
+  ApiTimerRoute: typeof ApiTimerRoute
   appBankingDotreconcileRoute: typeof appBankingDotreconcileRoute
   appBillsDotnewRoute: typeof appBillsDotnewRoute
   appCDotslugRoute: typeof appCDotslugRoute
@@ -4489,7 +4679,7 @@ export interface RootRouteChildren {
   ApiPortalTeamRoute: typeof ApiPortalTeamRouteWithChildren
   ApiPortalVerifyRoute: typeof ApiPortalVerifyRoute
   ApiPublicLogoRoute: typeof ApiPublicLogoRoute
-  ApiReportsTypeRoute: typeof ApiReportsTypeRoute
+  ApiReportsTypeRoute: typeof ApiReportsTypeRouteWithChildren
   ApiResourcesResourceRoute: typeof ApiResourcesResourceRouteWithChildren
   ApiSystemErrorTrackingTestRoute: typeof ApiSystemErrorTrackingTestRoute
   ApiSystemRunAlarmRoute: typeof ApiSystemRunAlarmRoute
@@ -4524,6 +4714,7 @@ export interface RootRouteChildren {
   ApiBillsSourceIdFilesRoute: typeof ApiBillsSourceIdFilesRouteWithChildren
   ApiCheckoutLinksSourceIdShareLinkRoute: typeof ApiCheckoutLinksSourceIdShareLinkRoute
   ApiClientsSourceIdCardRequestRoute: typeof ApiClientsSourceIdCardRequestRoute
+  ApiClientsSourceIdDismissDuplicatesRoute: typeof ApiClientsSourceIdDismissDuplicatesRoute
   ApiClientsSourceIdMergeRoute: typeof ApiClientsSourceIdMergeRoute
   ApiClientsSourceIdPortalInviteRoute: typeof ApiClientsSourceIdPortalInviteRoute
   ApiClientsSourceIdPortalTeamRoute: typeof ApiClientsSourceIdPortalTeamRouteWithChildren
@@ -4679,6 +4870,13 @@ declare module "@tanstack/react-router" {
       path: "/mileage"
       fullPath: "/mileage"
       preLoaderRoute: typeof appMileageRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/notifications": {
+      id: "/notifications"
+      path: "/notifications"
+      fullPath: "/notifications"
+      preLoaderRoute: typeof appNotificationsRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/online-payments": {
@@ -4931,6 +5129,13 @@ declare module "@tanstack/react-router" {
       path: "/api/team-members"
       fullPath: "/api/team-members"
       preLoaderRoute: typeof ApiTeamMembersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/api/timer": {
+      id: "/api/timer"
+      path: "/api/timer"
+      fullPath: "/api/timer"
+      preLoaderRoute: typeof ApiTimerRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/banking/reconcile": {
@@ -5612,6 +5817,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiMcpBusinessIdRouteImport
       parentRoute: typeof ApiMcpRoute
     }
+    "/api/notifications/$id": {
+      id: "/api/notifications/$id"
+      path: "/$id"
+      fullPath: "/api/notifications/$id"
+      preLoaderRoute: typeof ApiNotificationsIdRouteImport
+      parentRoute: typeof ApiNotificationsRoute
+    }
     "/api/notifications/mark-read": {
       id: "/api/notifications/mark-read"
       path: "/mark-read"
@@ -5969,6 +6181,20 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiAgreementsSourceIdRemindRouteImport
       parentRoute: typeof ApiAgreementsSourceIdRoute
     }
+    "/api/agreements/$sourceId/resend-completion": {
+      id: "/api/agreements/$sourceId/resend-completion"
+      path: "/resend-completion"
+      fullPath: "/api/agreements/$sourceId/resend-completion"
+      preLoaderRoute: typeof ApiAgreementsSourceIdResendCompletionRouteImport
+      parentRoute: typeof ApiAgreementsSourceIdRoute
+    }
+    "/api/agreements/$sourceId/restore": {
+      id: "/api/agreements/$sourceId/restore"
+      path: "/restore"
+      fullPath: "/api/agreements/$sourceId/restore"
+      preLoaderRoute: typeof ApiAgreementsSourceIdRestoreRouteImport
+      parentRoute: typeof ApiAgreementsSourceIdRoute
+    }
     "/api/agreements/$sourceId/send": {
       id: "/api/agreements/$sourceId/send"
       path: "/send"
@@ -6051,6 +6277,20 @@ declare module "@tanstack/react-router" {
       path: "/health"
       fullPath: "/api/backups/offsite/health"
       preLoaderRoute: typeof ApiBackupsOffsiteHealthRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
+    }
+    "/api/backups/offsite/list": {
+      id: "/api/backups/offsite/list"
+      path: "/list"
+      fullPath: "/api/backups/offsite/list"
+      preLoaderRoute: typeof ApiBackupsOffsiteListRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
+    }
+    "/api/backups/offsite/restore": {
+      id: "/api/backups/offsite/restore"
+      path: "/restore"
+      fullPath: "/api/backups/offsite/restore"
+      preLoaderRoute: typeof ApiBackupsOffsiteRestoreRouteImport
       parentRoute: typeof ApiBackupsOffsiteRoute
     }
     "/api/backups/offsite/run": {
@@ -6170,6 +6410,13 @@ declare module "@tanstack/react-router" {
       path: "/api/clients/$sourceId/card-request"
       fullPath: "/api/clients/$sourceId/card-request"
       preLoaderRoute: typeof ApiClientsSourceIdCardRequestRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/api/clients/$sourceId/dismiss-duplicates": {
+      id: "/api/clients/$sourceId/dismiss-duplicates"
+      path: "/api/clients/$sourceId/dismiss-duplicates"
+      fullPath: "/api/clients/$sourceId/dismiss-duplicates"
+      preLoaderRoute: typeof ApiClientsSourceIdDismissDuplicatesRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/api/clients/$sourceId/merge": {
@@ -6501,6 +6748,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiPublicInvoicesTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/api/reports/$type/send": {
+      id: "/api/reports/$type/send"
+      path: "/send"
+      fullPath: "/api/reports/$type/send"
+      preLoaderRoute: typeof ApiReportsTypeSendRouteImport
+      parentRoute: typeof ApiReportsTypeRoute
+    }
     "/api/resources/$resource/$sourceId": {
       id: "/api/resources/$resource/$sourceId"
       path: "/$sourceId"
@@ -6528,6 +6782,20 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/settings/stripe-saved-cards/preview"
       preLoaderRoute: typeof ApiSettingsStripeSavedCardsPreviewRouteImport
       parentRoute: typeof ApiSettingsRoute
+    }
+    "/api/setup/offsite/list": {
+      id: "/api/setup/offsite/list"
+      path: "/offsite/list"
+      fullPath: "/api/setup/offsite/list"
+      preLoaderRoute: typeof ApiSetupOffsiteListRouteImport
+      parentRoute: typeof ApiSetupRoute
+    }
+    "/api/setup/offsite/restore": {
+      id: "/api/setup/offsite/restore"
+      path: "/offsite/restore"
+      fullPath: "/api/setup/offsite/restore"
+      preLoaderRoute: typeof ApiSetupOffsiteRestoreRouteImport
+      parentRoute: typeof ApiSetupRoute
     }
     "/api/tax-payments/$sourceId/history": {
       id: "/api/tax-payments/$sourceId/history"
@@ -6577,6 +6845,34 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/webhooks/stripe/$businessId"
       preLoaderRoute: typeof ApiWebhooksStripeBusinessIdRouteImport
       parentRoute: typeof ApiWebhooksStripeRoute
+    }
+    "/api/agreements/templates/$templateId/restore": {
+      id: "/api/agreements/templates/$templateId/restore"
+      path: "/restore"
+      fullPath: "/api/agreements/templates/$templateId/restore"
+      preLoaderRoute: typeof ApiAgreementsTemplatesTemplateIdRestoreRouteImport
+      parentRoute: typeof ApiAgreementsTemplatesTemplateIdRoute
+    }
+    "/api/backups/offsite/google/callback": {
+      id: "/api/backups/offsite/google/callback"
+      path: "/google/callback"
+      fullPath: "/api/backups/offsite/google/callback"
+      preLoaderRoute: typeof ApiBackupsOffsiteGoogleCallbackRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
+    }
+    "/api/backups/offsite/google/connect": {
+      id: "/api/backups/offsite/google/connect"
+      path: "/google/connect"
+      fullPath: "/api/backups/offsite/google/connect"
+      preLoaderRoute: typeof ApiBackupsOffsiteGoogleConnectRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
+    }
+    "/api/backups/offsite/google/disconnect": {
+      id: "/api/backups/offsite/google/disconnect"
+      path: "/google/disconnect"
+      fullPath: "/api/backups/offsite/google/disconnect"
+      preLoaderRoute: typeof ApiBackupsOffsiteGoogleDisconnectRouteImport
+      parentRoute: typeof ApiBackupsOffsiteRoute
     }
     "/api/banking/connections/$sourceId/accounts": {
       id: "/api/banking/connections/$sourceId/accounts"
@@ -6999,6 +7295,8 @@ interface ApiAgreementsSourceIdRouteChildren {
   ApiAgreementsSourceIdDuplicateRoute: typeof ApiAgreementsSourceIdDuplicateRoute
   ApiAgreementsSourceIdPdfRoute: typeof ApiAgreementsSourceIdPdfRoute
   ApiAgreementsSourceIdRemindRoute: typeof ApiAgreementsSourceIdRemindRoute
+  ApiAgreementsSourceIdResendCompletionRoute: typeof ApiAgreementsSourceIdResendCompletionRoute
+  ApiAgreementsSourceIdRestoreRoute: typeof ApiAgreementsSourceIdRestoreRoute
   ApiAgreementsSourceIdSendRoute: typeof ApiAgreementsSourceIdSendRoute
   ApiAgreementsSourceIdVoidRoute: typeof ApiAgreementsSourceIdVoidRoute
 }
@@ -7008,6 +7306,9 @@ const ApiAgreementsSourceIdRouteChildren: ApiAgreementsSourceIdRouteChildren = {
   ApiAgreementsSourceIdDuplicateRoute: ApiAgreementsSourceIdDuplicateRoute,
   ApiAgreementsSourceIdPdfRoute: ApiAgreementsSourceIdPdfRoute,
   ApiAgreementsSourceIdRemindRoute: ApiAgreementsSourceIdRemindRoute,
+  ApiAgreementsSourceIdResendCompletionRoute:
+    ApiAgreementsSourceIdResendCompletionRoute,
+  ApiAgreementsSourceIdRestoreRoute: ApiAgreementsSourceIdRestoreRoute,
   ApiAgreementsSourceIdSendRoute: ApiAgreementsSourceIdSendRoute,
   ApiAgreementsSourceIdVoidRoute: ApiAgreementsSourceIdVoidRoute,
 }
@@ -7017,14 +7318,29 @@ const ApiAgreementsSourceIdRouteWithChildren =
     ApiAgreementsSourceIdRouteChildren,
   )
 
+interface ApiAgreementsTemplatesTemplateIdRouteChildren {
+  ApiAgreementsTemplatesTemplateIdRestoreRoute: typeof ApiAgreementsTemplatesTemplateIdRestoreRoute
+}
+
+const ApiAgreementsTemplatesTemplateIdRouteChildren: ApiAgreementsTemplatesTemplateIdRouteChildren =
+  {
+    ApiAgreementsTemplatesTemplateIdRestoreRoute:
+      ApiAgreementsTemplatesTemplateIdRestoreRoute,
+  }
+
+const ApiAgreementsTemplatesTemplateIdRouteWithChildren =
+  ApiAgreementsTemplatesTemplateIdRoute._addFileChildren(
+    ApiAgreementsTemplatesTemplateIdRouteChildren,
+  )
+
 interface ApiAgreementsTemplatesRouteChildren {
-  ApiAgreementsTemplatesTemplateIdRoute: typeof ApiAgreementsTemplatesTemplateIdRoute
+  ApiAgreementsTemplatesTemplateIdRoute: typeof ApiAgreementsTemplatesTemplateIdRouteWithChildren
 }
 
 const ApiAgreementsTemplatesRouteChildren: ApiAgreementsTemplatesRouteChildren =
   {
     ApiAgreementsTemplatesTemplateIdRoute:
-      ApiAgreementsTemplatesTemplateIdRoute,
+      ApiAgreementsTemplatesTemplateIdRouteWithChildren,
   }
 
 const ApiAgreementsTemplatesRouteWithChildren =
@@ -7050,14 +7366,25 @@ const ApiAgreementsRouteWithChildren = ApiAgreementsRoute._addFileChildren(
 
 interface ApiBackupsOffsiteRouteChildren {
   ApiBackupsOffsiteHealthRoute: typeof ApiBackupsOffsiteHealthRoute
+  ApiBackupsOffsiteListRoute: typeof ApiBackupsOffsiteListRoute
+  ApiBackupsOffsiteRestoreRoute: typeof ApiBackupsOffsiteRestoreRoute
   ApiBackupsOffsiteRunRoute: typeof ApiBackupsOffsiteRunRoute
   ApiBackupsOffsiteTestRoute: typeof ApiBackupsOffsiteTestRoute
+  ApiBackupsOffsiteGoogleCallbackRoute: typeof ApiBackupsOffsiteGoogleCallbackRoute
+  ApiBackupsOffsiteGoogleConnectRoute: typeof ApiBackupsOffsiteGoogleConnectRoute
+  ApiBackupsOffsiteGoogleDisconnectRoute: typeof ApiBackupsOffsiteGoogleDisconnectRoute
 }
 
 const ApiBackupsOffsiteRouteChildren: ApiBackupsOffsiteRouteChildren = {
   ApiBackupsOffsiteHealthRoute: ApiBackupsOffsiteHealthRoute,
+  ApiBackupsOffsiteListRoute: ApiBackupsOffsiteListRoute,
+  ApiBackupsOffsiteRestoreRoute: ApiBackupsOffsiteRestoreRoute,
   ApiBackupsOffsiteRunRoute: ApiBackupsOffsiteRunRoute,
   ApiBackupsOffsiteTestRoute: ApiBackupsOffsiteTestRoute,
+  ApiBackupsOffsiteGoogleCallbackRoute: ApiBackupsOffsiteGoogleCallbackRoute,
+  ApiBackupsOffsiteGoogleConnectRoute: ApiBackupsOffsiteGoogleConnectRoute,
+  ApiBackupsOffsiteGoogleDisconnectRoute:
+    ApiBackupsOffsiteGoogleDisconnectRoute,
 }
 
 const ApiBackupsOffsiteRouteWithChildren =
@@ -7277,12 +7604,14 @@ const ApiMcpRouteWithChildren =
   ApiMcpRoute._addFileChildren(ApiMcpRouteChildren)
 
 interface ApiNotificationsRouteChildren {
+  ApiNotificationsIdRoute: typeof ApiNotificationsIdRoute
   ApiNotificationsMarkReadRoute: typeof ApiNotificationsMarkReadRoute
   ApiNotificationsPreferencesRoute: typeof ApiNotificationsPreferencesRoute
   ApiNotificationsSeenRoute: typeof ApiNotificationsSeenRoute
 }
 
 const ApiNotificationsRouteChildren: ApiNotificationsRouteChildren = {
+  ApiNotificationsIdRoute: ApiNotificationsIdRoute,
   ApiNotificationsMarkReadRoute: ApiNotificationsMarkReadRoute,
   ApiNotificationsPreferencesRoute: ApiNotificationsPreferencesRoute,
   ApiNotificationsSeenRoute: ApiNotificationsSeenRoute,
@@ -7313,10 +7642,14 @@ const ApiSettingsRouteWithChildren = ApiSettingsRoute._addFileChildren(
 
 interface ApiSetupRouteChildren {
   ApiSetupStatusRoute: typeof ApiSetupStatusRoute
+  ApiSetupOffsiteListRoute: typeof ApiSetupOffsiteListRoute
+  ApiSetupOffsiteRestoreRoute: typeof ApiSetupOffsiteRestoreRoute
 }
 
 const ApiSetupRouteChildren: ApiSetupRouteChildren = {
   ApiSetupStatusRoute: ApiSetupStatusRoute,
+  ApiSetupOffsiteListRoute: ApiSetupOffsiteListRoute,
+  ApiSetupOffsiteRestoreRoute: ApiSetupOffsiteRestoreRoute,
 }
 
 const ApiSetupRouteWithChildren = ApiSetupRoute._addFileChildren(
@@ -7571,6 +7904,18 @@ const ApiPortalTeamRouteChildren: ApiPortalTeamRouteChildren = {
 
 const ApiPortalTeamRouteWithChildren = ApiPortalTeamRoute._addFileChildren(
   ApiPortalTeamRouteChildren,
+)
+
+interface ApiReportsTypeRouteChildren {
+  ApiReportsTypeSendRoute: typeof ApiReportsTypeSendRoute
+}
+
+const ApiReportsTypeRouteChildren: ApiReportsTypeRouteChildren = {
+  ApiReportsTypeSendRoute: ApiReportsTypeSendRoute,
+}
+
+const ApiReportsTypeRouteWithChildren = ApiReportsTypeRoute._addFileChildren(
+  ApiReportsTypeRouteChildren,
 )
 
 interface ApiResourcesResourceSourceIdRouteChildren {
@@ -7887,6 +8232,7 @@ const rootRouteChildren: RootRouteChildren = {
   appJournalEntriesRoute: appJournalEntriesRoute,
   appLoginRoute: appLoginRoute,
   appMileageRoute: appMileageRoute,
+  appNotificationsRoute: appNotificationsRoute,
   appOnlinePaymentsRoute: appOnlinePaymentsRoute,
   appPaymentsRoute: appPaymentsRoute,
   appPortalRoute: appPortalRoute,
@@ -7923,6 +8269,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSetupRoute: ApiSetupRouteWithChildren,
   ApiTaxPaymentsRoute: ApiTaxPaymentsRouteWithChildren,
   ApiTeamMembersRoute: ApiTeamMembersRouteWithChildren,
+  ApiTimerRoute: ApiTimerRoute,
   appBankingDotreconcileRoute: appBankingDotreconcileRoute,
   appBillsDotnewRoute: appBillsDotnewRoute,
   appCDotslugRoute: appCDotslugRoute,
@@ -8011,7 +8358,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPortalTeamRoute: ApiPortalTeamRouteWithChildren,
   ApiPortalVerifyRoute: ApiPortalVerifyRoute,
   ApiPublicLogoRoute: ApiPublicLogoRoute,
-  ApiReportsTypeRoute: ApiReportsTypeRoute,
+  ApiReportsTypeRoute: ApiReportsTypeRouteWithChildren,
   ApiResourcesResourceRoute: ApiResourcesResourceRouteWithChildren,
   ApiSystemErrorTrackingTestRoute: ApiSystemErrorTrackingTestRoute,
   ApiSystemRunAlarmRoute: ApiSystemRunAlarmRoute,
@@ -8052,6 +8399,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCheckoutLinksSourceIdShareLinkRoute:
     ApiCheckoutLinksSourceIdShareLinkRoute,
   ApiClientsSourceIdCardRequestRoute: ApiClientsSourceIdCardRequestRoute,
+  ApiClientsSourceIdDismissDuplicatesRoute:
+    ApiClientsSourceIdDismissDuplicatesRoute,
   ApiClientsSourceIdMergeRoute: ApiClientsSourceIdMergeRoute,
   ApiClientsSourceIdPortalInviteRoute: ApiClientsSourceIdPortalInviteRoute,
   ApiClientsSourceIdPortalTeamRoute:

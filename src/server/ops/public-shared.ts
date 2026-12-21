@@ -34,6 +34,7 @@ import { isRecord, stringOrNull } from "../app-helpers";
 import { isSavedChargePending, paypalCaptureUnknown } from "../payments/saved-cards";
 import { rateLimit, resolvePublicToken } from "../services/auth-store";
 import { getBusinessProfile, readSettings } from "../settings-store";
+import { uniqueTaxesByName } from "../repositories/account-mapping";
 import { documentBrandFrom, taxRegistrationNumbers } from "../../shared/document-style";
 import type { PayPalConfig } from "../paypal";
 import { STRIPE_API_BASE, stripeApiBase } from "../stripe";
@@ -45,6 +46,7 @@ import {
   stripeCanCharge,
 } from "../payments/stripe-currencies";
 import type { OpContext } from "./types";
+import { rateLimitIp } from "../client-ip";
 
 export type InvoiceRow = typeof invoices.$inferSelect;
 type ClientRow = typeof clients.$inferSelect;
@@ -311,7 +313,14 @@ export function publicRateLimit(
   bucket: string,
   limit = 120,
 ): void {
-  if (!rateLimit(ctx.sqlite, `public:${bucket}:${ctx.request.clientIp}`, limit, 60 * 1000))
+  if (
+    !rateLimit(
+      ctx.sqlite,
+      `public:${bucket}:${rateLimitIp(ctx.request.clientIp)}`,
+      limit,
+      60 * 1000,
+    )
+  )
     throw new OpError(429, "Too many requests");
 }
 
@@ -333,7 +342,17 @@ export function publicBusiness(services: Pick<AppServices, "db">) {
     taxNumber: brand.showTaxNumber ? p.taxNumber : "",
     // Each tax's registration number, printed beside the tax (FreshBooks); empty when hidden.
     taxNumbers: taxRegistrationNumbers(
-      services.db.select({ name: taxes.name, number: taxes.number }).from(taxes).all(),
+      uniqueTaxesByName(
+        services.db
+          .select({
+            id: taxes.id,
+            name: taxes.name,
+            number: taxes.number,
+            visibilityState: taxes.visibilityState,
+          })
+          .from(taxes)
+          .all(),
+      ),
       brand.showTaxNumber,
     ),
     logoUrl: brand.showLogo ? p.logoUrl : "",

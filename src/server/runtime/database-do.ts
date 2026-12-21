@@ -36,8 +36,11 @@ import {
 import { deliverPushNotifications, pushesPendingAt } from "../notifications/push";
 import { documentAlertsPendingAt, runDocumentAlertsStep } from "../notifications/document-alerts";
 import { recurringPendingAt, runRecurringStep } from "../recurring/recurring";
+import { dohResolver } from "../webhooks/destination";
 import { deliverWebhooks, webhooksPendingAt } from "../webhooks/webhooks";
 import { offsiteBackupPendingAt, runOffsiteBackupStep } from "../offsite/run";
+import { offsiteRestorePendingAt, runOffsiteRestoreStep } from "../offsite/restore";
+import { runSecurityAlertsStep, securityAlertsPendingAt } from "../notifications/security-alerts";
 import { retainersPendingAt, runRetainersStep } from "../recurring/retainers";
 import { recordLockedSkips } from "../recurring/locked-skips";
 import type { LockedSkip } from "../recurring/locked-skips";
@@ -114,6 +117,7 @@ import { createFileStorage } from "../storage/sqlite-file-storage";
 import { scrubUrl } from "../../shared/error-scrub";
 import { tagErrors } from "../observability/sentry";
 import { configurePdfFontAssets } from "../services/pdf-font";
+import { configurePdfShaper } from "../services/pdf-shaper";
 import { loadRuntimeConfig } from "./env";
 import type { RuntimeConfig, WorkerEnv } from "./env";
 import { streamListResult } from "../streamed-result";
@@ -143,8 +147,10 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     configureSmtpConnector(connect as unknown as SmtpConnector);
     configureEmailBinding((env as { EMAIL?: unknown }).EMAIL as EmailBinding | undefined);
     configureAiBinding((env as { AI?: unknown }).AI as WorkersAiBinding | undefined);
-    // The PDF writer's CJK fallback fonts are static assets (public/pdf-fonts).
+    // The PDF writer's fallback fonts are static assets (public/pdf-fonts). The shaper for Arabic,
+    // Hebrew, Devanagari and Thai has to be in the bundle: Workers can't compile WASM at runtime.
     configurePdfFontAssets((env as { ASSETS?: Fetcher }).ASSETS);
+    configurePdfShaper(async () => (await import("harfbuzzjs/dist/harfbuzz.wasm")).default);
     // Each business has its own hold, so restoring one never holds back another (#290).
     this.hold = r2HoldStore((env as { FILES?: R2Bucket }).FILES, () =>
       holdBusinessForDoName(this.doName, PRIMARY_DO_NAME),
@@ -250,7 +256,12 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     pending = earliest(earliest(pending, this.agreementsAt()), this.stripeFeesAt());
     pending = earliest(pending, this.stripeCurrenciesAt());
     pending = earliest(pending, documentAlertsPendingAt({ db: this.db, sqlite }));
+    pending = earliest(pending, this.offsiteRestoreAt());
     pending = earliest(pending, this.offsiteBackupAt());
+    pending = earliest(
+      pending,
+      securityAlertsPendingAt({ db: this.db, sqlite }, this.config.runtimeEnv.vars),
+    );
     if (pending !== null) this.ctx.waitUntil(this.scheduleAlarm(pending));
   }
 
@@ -436,6 +447,15 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
   private orphanImagesAt(): number | null {
     try {
       return orphanInlineImagesPendingAt(this.sqlite!);
+    } catch {
+      return null;
+    }
+  }
+
+  /** When the next off-site file restore batch is due (#941), or null. Never throws. */
+  private offsiteRestoreAt(): number | null {
+    try {
+      return offsiteRestorePendingAt(this.sqlite!);
     } catch {
       return null;
     }
@@ -629,6 +649,20 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       sqlite: this.sqlite!,
       recordEvent: this.services.recordEvent,
     });
+    // Off-site restore (#941): copy backed-up files back into R2 in batches before any new backup runs.
+    let offsiteRestoreAt: number | null = null;
+    try {
+      offsiteRestoreAt = await runOffsiteRestoreStep({
+        sqlite: this.sqlite!,
+        storage: this.services.storage,
+        fetch: this.services.fetch,
+        resolve: dohResolver(this.services.fetch ?? ((input, init) => fetch(input, init))),
+        env: this.config.runtimeEnv,
+        recordEvent: this.services.recordEvent,
+      });
+    } catch (err) {
+      console.error(`[${APP_NAME}] Off-site restore step failed`, err);
+    }
     // Off-site backups (#911): a due backup, or the rest of one under way. Never throws; a failure
     // queues the owner's email, sent just below.
     let offsiteAt: number | null = null;
@@ -637,6 +671,8 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         sqlite: this.sqlite!,
         storage: this.services.storage,
         fetch: this.services.fetch,
+        resolve: dohResolver(this.services.fetch ?? ((input, init) => fetch(input, init))),
+        env: this.config.runtimeEnv,
         recordEvent: this.services.recordEvent,
         mirrorForBackup: () => this.services.identity.mirrorForBackup(),
         source: this.config.runtimeEnv.appUrl ?? "Freshbos",
@@ -645,6 +681,19 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     } catch (err) {
       console.error(`[${APP_NAME}] Off-site backup step failed`, err);
     }
+    // Once a day: a security fix or an announced security release newer than this version queues
+    // the owners' and admins' email, sent just below. Never throws.
+    const securityAt = await runSecurityAlertsStep({
+      db: this.db,
+      sqlite: this.sqlite!,
+      fetch: this.services.fetch,
+      recordEvent: this.services.recordEvent,
+      vars: this.config.runtimeEnv.vars,
+      sharedCache: {
+        get: () => this.services.directory.getSecurityAlertsCache(),
+        set: (value) => this.services.directory.setSecurityAlertsCache(value),
+      },
+    });
     // Last, so emails queued by the steps above (a recurring invoice sent) go out in this run.
     const emailsAt = await deliverNotificationEmails({ db: this.db, sqlite: this.sqlite! });
     const pushesAt = await deliverPushNotifications({
@@ -674,7 +723,7 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     );
     const nextWithFees = earliest(
       earliest(earliest(next, earliest(stripeFeesAt, feeExpensesAt)), alertsAt),
-      offsiteAt,
+      earliest(earliest(offsiteRestoreAt, offsiteAt), securityAt),
     );
     if (nextWithFees !== null) await this.scheduleAlarm(nextWithFees);
   }

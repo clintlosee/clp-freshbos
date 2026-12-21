@@ -16,7 +16,7 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 | `APP_URL`                                                         | var    | Public URL, e.g. `https://books.example.com`. Used for links in emails, share links and Stripe redirects                                                                                                                                                                                    |
 | `ENVIRONMENT`                                                     | var    | `development` locally (relaxes origin checks, shows error details). Anything else is production                                                                                                                                                                                             |
 | `ALLOWED_ORIGINS`                                                 | var    | Extra origins allowed to call the API with credentials (comma separated)                                                                                                                                                                                                                    |
-| `APP_EVENTS_RETENTION_DAYS`                                       | var    | Days to keep the activity log. Default 365, `0` keeps it forever. Changes to financial records (the audit trail) are kept at least 7 years (2,562 days) whatever this says, and the log's 100,000-row cap never removes them                                                                |
+| `APP_EVENTS_RETENTION_DAYS`                                       | var    | Days to keep the activity log. Default 365, `0` keeps it forever. Changes to financial records, settings, banking and team members (the audit trail) are kept at least 7 years (2,562 days) whatever this says, and the log's 100,000-row cap never removes them                            |
 | `SETTINGS_ENCRYPTION_KEY`                                         | secret | 32+ characters. Encrypts secrets saved in Settings (SMTP password, API keys), live bank credentials and the FreshBooks import's client secret and tokens. Required to connect a bank through SimpleFIN or Plaid, and to connect FreshBooks in production                                    |
 | `EMAIL_PROVIDER`                                                  | var    | `smtp` (default), `cloudflare`, `resend` or `postmark`. Overrides the choice in Settings → Email                                                                                                                                                                                            |
 | `EMAIL_API_KEY`                                                   | secret | Resend API key or Postmark server token                                                                                                                                                                                                                                                     |
@@ -38,7 +38,7 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 | `SENTRY_SAMPLE_RATE`, `SENTRY_TRACES_SAMPLE_RATE`                 | var    | Share of errors (default `1`) and of requests traced (default `0`, no tracing) sent to Sentry, from `0` to `1`                                                                                                                                                                              |
 | `RECEIPTS_EMAIL`                                                  | var    | The address [receipts are emailed to](receipts.md#emailing-receipts-in). When set, mail to any other address is refused                                                                                                                                                                     |
 | `FRESHBOS_REPOSITORY`                                             | var    | Your copy's GitHub repository (`owner/name`) for the update banner's links ([updating.md](updating.md)). When set, it's used instead of the repository found from the build                                                                                                                 |
-| `UPDATE_CHECK`                                                    | var    | `off` stops the check for newer releases ([updating.md](updating.md))                                                                                                                                                                                                                       |
+| `UPDATE_CHECK`                                                    | var    | `off` stops the check for newer releases and the security release emails ([updating.md](updating.md))                                                                                                                                                                                       |
 | `STRIPE_API_BASE_URL`                                             | var    | Development only (`ENVIRONMENT=development`): sends Stripe API calls to a mock server (see [Stripe](#stripe)). Anywhere else, any value but `https://api.stripe.com` is refused with an error                                                                                               |
 | `FRESHBOOKS_API_BASE_URL`                                         | var    | Development only (`ENVIRONMENT=development`): sends every FreshBooks request (sign-in, API, files) to a [mock server](importing-from-freshbooks.md#trying-the-import-without-a-freshbooks-account-development). Ignored anywhere else                                                       |
 
@@ -47,10 +47,13 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 Every change to an invoice, estimate, payment, credit, expense, bill, bill payment, journal entry,
 other income, tax payment or time entry is kept in the activity log with the values before and
 after, who made it (a team member, or "System" / the integration for automatic changes) and when.
-These entries are kept for **at least 7 years** (2,562 days), the longest of the CRA's six years
-and the IRS's seven years for business records. A larger `APP_EVENTS_RETENTION_DAYS` keeps them
-longer, and `0` keeps them forever. Routine activity (sign-ins, emails sent, settings changes) still
-follows `APP_EVENTS_RETENTION_DAYS` and the 100,000-row cap. Backups include the whole log.
+Changes to settings (lock dates included), the business profile, bank accounts, feeds and
+transactions (manual and reconnect syncs too), and team members and their permissions are kept the
+same way. These entries are kept for **at least 7 years** (2,562 days),
+the longest of the CRA's six years and the IRS's seven years for business records. A larger
+`APP_EVENTS_RETENTION_DAYS` keeps them longer, and `0` keeps them forever. Routine activity
+(sign-ins, emails sent, automatic bank syncs) still follows `APP_EVENTS_RETENTION_DAYS` and the
+100,000-row cap. Backups include the whole log.
 
 ## Email
 
@@ -69,13 +72,43 @@ Choose a provider in Settings → Email (or with `EMAIL_PROVIDER`).
 Without any email configuration, sending is disabled and the app says so;
 nothing is marked as sent.
 
-Several businesses: email is set up per business. Someone who already has a
-login and is invited to another business confirms their sign-in email before
-they can accept, with a link the inviting business emails them. Until that
-business has email set up, they can't accept: the invite says so to the owner
-(with a link to Settings → Email), and Accept tells the person to ask the owner
-to set up email. People whose email is already confirmed aren't affected. See
-[multiple-businesses.md](multiple-businesses.md).
+Only an **Owner** can change how a business sends email: the provider, the
+SMTP server and its sign-in, the API key and the From address. Admins can
+still edit the templates, reply-to address and signature.
+
+### Several businesses: set up install-level email
+
+On an install with more than one business, set up email for the whole install
+with the Worker's variables: `EMAIL_PROVIDER` with `SMTP_HOST` / `SMTP_USER` /
+`SMTP_PASS`, or `EMAIL_API_KEY` (Resend or Postmark), and `EMAIL_FROM`. Or use
+Cloudflare Email Service (the Worker's `EMAIL` binding), which no business can
+read either.
+
+Why: a login is shared by every business its person belongs to, and a
+password reset or sign-in email link acts on that login everywhere. A
+business's own SMTP server or API key is its Owner's, who could read what goes
+through it. So a business's own email sends these links only for people who
+belong to that business alone. For anyone else, Freshbos sends them through:
+
+1. the install's email (above), when it's set up;
+2. otherwise the email of a business the person owns;
+3. otherwise nothing. **Forgot password?** answers the same as always (so it
+   never tells whether an address has an account), and no email arrives. The
+   person can ask whoever runs the install to set up install-level email, or
+   to reset it with `pnpm run auth:set-password`.
+
+Changing the sign-in email (My Account) follows the same rule: someone who
+belongs to several businesses changes it from a business they own, or once
+the install has its own email.
+
+Someone with a login who is invited to another business confirms their
+sign-in email before they can accept, with a link the inviting business (or
+the install) emails them. An address confirmed through one business's own
+email doesn't count for another. Until the inviting business (or the install)
+has email set up, they can't accept: Accept tells them to ask the owner to set
+up email. See [multiple-businesses.md](multiple-businesses.md).
+
+A single-business install works as before with the business's own email.
 
 ### Email templates
 
@@ -98,6 +131,16 @@ Notifications. Credit and credit refund emails are sent when you tick "Email the
 client" on them.
 
 ## Stripe
+
+The Stripe and PayPal keys in Settings → Payments decide where clients' payments
+go, so only the owner can change them, and saving a change asks for the owner's
+password (and two-factor code, when it's on). Admins see the page with the
+secrets masked and can turn payment methods on or off.
+
+A sale through a checkout link is never added to a client you made or imported
+just because the payer typed the same email: Stripe doesn't verify it. The sale
+gets its own client, flagged on its page as a possible duplicate, so you can
+merge it into yours (Clients → Merge).
 
 Payments are recorded from Stripe's signed webhook. In the Stripe
 dashboard, add a webhook endpoint at `<APP_URL>/api/webhooks/stripe` and send it

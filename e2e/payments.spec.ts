@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { enableStripe, MOCK_STRIPE, NO_MOCK_STRIPE, payOnline } from "./stripe-helpers";
-import { api, createClient, createInvoice, expect, test } from "./helpers";
+import { api, create, createClient, createInvoice, expect, test } from "./helpers";
 
 async function invoiceRow(page: Page, id: string) {
   return (await api(page, "GET", `/api/resources/invoices/${id}`)).data;
@@ -116,6 +116,53 @@ test("credit note applied to an invoice", async ({ page }) => {
     .toBe("30.00");
 });
 
+test("Print in the credit note preview prints the credit note alone, and all of it", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  await create(page, "creditNotes", {
+    clientSourceId: client.sourceId,
+    // Longer than the window, so the dialog scrolls on screen.
+    lines: Array.from({ length: 40 }, (_, i) => ({ name: `Refund ${i + 1}`, qty: 1, unitCost: 1 })),
+  });
+  await page.goto("/payments");
+  await page.getByRole("tab", { name: /^Credit Notes/ }).click();
+  await page.getByRole("row", { name: client.organization }).click();
+  const sheet = page.getByRole("dialog", { name: /^Credit Note #/ }).locator(".ui-paper-sheet");
+  await expect(sheet).toContainText("Refund 40");
+  const onScreen = (await sheet.boundingBox())!;
+
+  await page.emulateMedia({ media: "print" });
+  await expect(sheet).toBeVisible();
+  const printed = await sheet.evaluate((el) => {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const outside: string[] = [];
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const parent = n.parentElement!;
+      const r = parent.getBoundingClientRect();
+      // The skip link waits above the page.
+      if (
+        n.textContent!.trim() &&
+        !el.contains(parent) &&
+        r.width > 1 &&
+        r.height > 1 &&
+        r.bottom > 0 &&
+        parent.checkVisibility({ visibilityProperty: true })
+      )
+        outside.push(n.textContent!.trim());
+    }
+    return {
+      outside,
+      sheetBottom: Math.floor(el.getBoundingClientRect().bottom + window.scrollY),
+      pageHeight: document.documentElement.scrollHeight,
+    };
+  });
+  expect(printed.outside).toEqual([]);
+  // In a fixed or scrolling dialog the page would end before the sheet does, and cut it off.
+  expect(printed.sheetBottom).toBeLessThanOrEqual(printed.pageHeight);
+  expect((await sheet.boundingBox())!.width).toBeGreaterThanOrEqual(onScreen.width);
+});
+
 test("processing fees as expenses: the date can be cleared and typed again", async ({ page }) => {
   await page.goto("/settings/payment-options");
   const toggle = page.getByRole("switch", { name: /processing fee of each online payment/ });
@@ -170,4 +217,39 @@ test("keyboard refund retries a failed load and explains a blank amount", async 
   await amount.fill("25");
   await expect(amount).not.toHaveAttribute("aria-invalid", "true");
   await expect(submit).toBeEnabled();
+});
+
+test("the refund form says when its amounts may be old, and why a refund was refused", async ({
+  page,
+  browser,
+}) => {
+  test.skip(!MOCK_STRIPE, NO_MOCK_STRIPE);
+  await enableStripe(page);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 125);
+  await payOnline(page, browser, invoice.sourceId, "$125.00");
+  await page.goto(`/invoices/${invoice.sourceId}`);
+  const inProgress = "A refund of this payment is already in progress. Refresh to see it.";
+  let warning: string | null = "Stripe: Stripe is unavailable";
+  await page.route("**/api/payments/*/refund", async (route) => {
+    if (route.request().method() === "POST")
+      return route.fulfill({
+        status: 409,
+        json: { ok: false, error: inProgress, code: "refund_in_progress", uncertain: true },
+      });
+    const response = await route.fetch();
+    return route.fulfill({ response, json: { ...(await response.json()), warning } });
+  });
+  await page.getByRole("button", { name: "Refund", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Refund Payment" });
+  const notice = dialog.getByRole("alert");
+  await expect(notice).toContainText("These amounts may be out of date");
+  await expect(notice).toContainText("Stripe is unavailable");
+
+  // Refused: the server's own reason, and the amounts read again.
+  warning = null;
+  await dialog.getByRole("button", { name: "Refund", exact: true }).click();
+  await expect(page.locator(".toast-wrap")).toContainText(inProgress);
+  await expect(dialog.getByText("Full Refund ($125.00)")).toBeVisible();
+  await expect(notice).toBeHidden();
 });

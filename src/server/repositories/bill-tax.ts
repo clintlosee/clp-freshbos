@@ -140,6 +140,29 @@ export function billTaxBases(
   return bases;
 }
 
+/**
+ * The amount before tax of a bill's lines that carry any of `taxNames` (lower case), each line
+ * once (#970): what the Sales Tax Summary's Taxable Expenses total counts for the bill.
+ */
+export function billTaxedNetMinor(
+  rawJson: unknown,
+  currency: string | null | undefined,
+  taxNames: ReadonlySet<string>,
+): number {
+  const raw = asRecord(rawJson);
+  const { lines } = raw;
+  if (!Array.isArray(lines)) return 0;
+  const cur = currency ?? rawCurrency(raw);
+  let total = 0;
+  for (const l of lines.filter(isRecord)) {
+    const taxed = [1, 2].some((i) =>
+      taxNames.has((text(l[`tax_name${i}`] ?? l[`taxName${i}`]) ?? "").trim().toLowerCase()),
+    );
+    if (taxed) total += moneyMinor(l.amount ?? l.subtotal, cur);
+  }
+  return total;
+}
+
 export type BillCostLine = {
   category: BillLineCategory;
   description: string | null;
@@ -562,4 +585,26 @@ export function billsOutstandingAsOf(
     if (outstandingMinor > 0) out.push({ bill: b, outstandingMinor });
   }
   return out;
+}
+
+/**
+ * Bills in `currency` with a valid payment dated after `asOf` (#991): Accounts Payable Aging
+ * doesn't subtract future-dated payments yet, while the Bills list already counts them, so a
+ * vendor with one has no drill-down links (matching Accounts Aging's `changedLater` rule).
+ */
+export function billsWithLaterPayments(
+  db: DatabaseClient,
+  currency: string,
+  baseCurrency: string,
+  asOf: string,
+): Set<string> {
+  const later = new Set<string>();
+  const rows = billsById(db);
+  for (const p of db.select().from(billPayments).all()) {
+    if (p.visibilityState === 1 || !p.billSourceId || !p.date) continue;
+    if ((p.currencyCode || baseCurrency).toUpperCase() !== currency) continue;
+    if (billPaymentProblem(p, rows.get(p.billSourceId), baseCurrency) !== null) continue;
+    if (day(p.date) > asOf) later.add(p.billSourceId);
+  }
+  return later;
 }

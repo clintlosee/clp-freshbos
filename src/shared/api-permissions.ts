@@ -241,17 +241,42 @@ const BLOCKED_GENERIC_RESOURCES_LOWER = new Set(
 );
 
 /**
- * The path the rules below compare against. The router matches routes case-insensitively and
- * ignores a trailing slash (`/api/clients/x/MERGE/` reaches the merge route), so the rules must see
- * the same path the router does: lowercased, repeated slashes collapsed, no trailing slash. Every
- * literal path in this file is lowercase for that reason.
+ * Generic resources of no module, for owners and admins with Settings: files, webhook callbacks, and
+ * the FreshBooks records an import keeps under names the app has no table for.
  */
-export function normalizeApiPath(pathname: string): string {
-  const path = pathname
-    .split(/[?#]/, 1)[0]
-    .replaceAll(/\/{2,}/g, "/")
-    .toLowerCase();
-  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+const SETTINGS_RESOURCES =
+  /^(?:files|webhookcallbacks|expenseprofiles|teammembers|ledgeraccounts|report:[a-z_]+)$/;
+
+/**
+ * The path the rules below compare against. The router matches routes case-insensitively, decodes
+ * each segment, ignores a trailing slash or encoded space (`/api/clients/x/MERGE/` and
+ * `/api/clients/x/%6Derge%20` reach the merge route), and resolves `.` and `..` segments, so the
+ * rules must see the same path the router does: decoded once, lowercased, repeated slashes
+ * collapsed, nothing trailing, dot segments resolved. A slash inside a segment stays encoded, so an
+ * id never reads as two segments. Null when an escape is malformed. Every literal path in this file
+ * is lowercase for that reason.
+ */
+export function normalizeApiPath(pathname: string): string | null {
+  let path: string;
+  try {
+    path = pathname
+      .split(/[?#]/, 1)[0]
+      .split("/")
+      .map((segment) => decodeURIComponent(segment).replaceAll("/", "%2f"))
+      .join("/")
+      .replaceAll(/\/{2,}/g, "/")
+      .toLowerCase();
+  } catch {
+    return null;
+  }
+  if (path.length > 1) path = path.replace(/[\s/]+$/, "");
+  const resolved: string[] = [];
+  for (const segment of path.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") resolved.pop();
+    else resolved.push(segment);
+  }
+  return `/${resolved.join("/")}`;
 }
 
 /**
@@ -261,10 +286,11 @@ export function normalizeApiPath(pathname: string): string {
  */
 export function checkApiEndpointPermission(
   method: string,
-  pathname: string,
+  rawPathname: string,
   perms: EndpointPermissions,
 ): PermissionCheck {
-  pathname = normalizeApiPath(pathname);
+  const pathname = normalizeApiPath(rawPathname);
+  if (pathname === null) return { allowed: false, reason: "This address isn't valid" };
   method = method.toUpperCase();
   const isMutation =
     method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
@@ -301,6 +327,7 @@ export function checkApiEndpointPermission(
     pathname === "/api/notifications/mark-read" ||
     pathname === "/api/notifications/seen" ||
     pathname === "/api/notifications/preferences" ||
+    (method === "PATCH" && /^\/api\/notifications\/[^/]+$/.test(pathname)) ||
     // Each member's own dashboard layout (widget order and hidden widgets, #567).
     pathname === "/api/dashboard/layout" ||
     pathname === "/api/team-members/roles" ||
@@ -339,13 +366,23 @@ export function checkApiEndpointPermission(
   // own drafts (src/server/ops/domain-expense-drafts.ts); the Expenses module check below still applies.
   const isDraftDiscard = isDelete && /^\/api\/expenses\/drafts\/[^/]+$/.test(pathname);
 
+  // Clearing your own running or paused timer isn't deleting a logged record, so it doesn't need
+  // Delete Records. The Time Tracking module check below still applies.
+  const isTimerClear = isDelete && pathname === "/api/timer";
+
   // A member's own unbilled time entries and expenses are theirs to delete, as in FreshBooks (an
   // Employee manages "only their own time entries" and "only their own expenses"). The ops check
   // it's their own and not on an invoice (assertMayDelete in src/server/ops/record-scope.ts);
   // anything else still needs Delete Records.
   const isOwnWorkDelete = isDelete && OWN_WORK_DELETE.test(pathname);
 
-  if (isDelete && !isDraftDiscard && !isOwnWorkDelete && !perms.capabilities.canDeleteRecords) {
+  if (
+    isDelete &&
+    !isDraftDiscard &&
+    !isTimerClear &&
+    !isOwnWorkDelete &&
+    !perms.capabilities.canDeleteRecords
+  ) {
     return {
       allowed: false,
       requiredCapability: "canDeleteRecords",
@@ -536,10 +573,18 @@ export function checkApiEndpointPermission(
     };
   }
 
-  // Merging two clients moves every record of one onto the other and deletes it; taking away a
-  // client team member's portal access: owners and admins only.
+  // Merging two clients moves every record of one onto the other and deletes it; dismissing the
+  // possible-duplicate notice uses the same permission; taking away a client team member's portal
+  // access: owners and admins only.
   if (/^\/api\/clients\/[^/]+\/merge$/.test(pathname))
     return adminWithModule(perms, "clients", "Clients", "Only owners and admins can merge clients");
+  if (/^\/api\/clients\/[^/]+\/dismiss-duplicates$/.test(pathname))
+    return adminWithModule(
+      perms,
+      "clients",
+      "Clients",
+      "Only owners and admins can dismiss duplicate client notices",
+    );
   if (isMutation && /^\/api\/clients\/[^/]+\/portal-team(\/|$)/.test(pathname))
     return adminWithModule(
       perms,
@@ -604,6 +649,12 @@ export function checkApiEndpointPermission(
     return { allowed: true };
   }
 
+  // A member's own synced running/paused timer (#695): requires the Time Tracking module.
+  if (pathname === "/api/timer") {
+    if (perms.modules.timeTracking) return { allowed: true };
+    return denyModule(perms, "timeTracking", "Time Tracking");
+  }
+
   for (const rule of RESOURCE_MODULES) {
     if (
       rule.prefixes.some(
@@ -624,11 +675,11 @@ export function checkApiEndpointPermission(
   }
 
   // Owner/admin areas under Settings: outbound webhooks (Settings → Webhooks), the update check,
-  // and generic resources no rule above names (webhook callbacks).
+  // and the generic resources of no module. Any other resource name is refused below.
   if (
     pathname.startsWith("/api/integrations/") ||
     pathname === "/api/system/update" ||
-    pathname.startsWith("/api/resources/")
+    (resourceMatch && SETTINGS_RESOURCES.test(resourceMatch[1]))
   )
     return adminWithModule(
       perms,

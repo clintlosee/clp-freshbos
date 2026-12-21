@@ -94,7 +94,7 @@ async function october(taxed: boolean, first: string) {
       const expense = cents(pl.summaryCards?.find((c) => c.label === "Total Expenses")?.value);
       const tax = cents(tx.summaryCards?.find((c) => c.label === "Taxes Paid (Expenses)")?.value);
       const split = taxed
-        ? ["GST", "QST"].map((name) => cents(tx.rows.find((r) => r.label === name)?.cells[3] ?? 0))
+        ? ["GST", "QST"].map((name) => cents(tx.rows.find((r) => r.label === name)?.cells[4] ?? 0))
         : ["Office Supplies", "Rent", "Advertising"].map((name) =>
             cents(pl.rows.find((r) => r.label === name)?.cells.at(-1) ?? 0),
           );
@@ -170,7 +170,7 @@ async function paid(prices: number[], receipt: number, pst: "first" | "last" | "
       cents(tx.rows.find((r) => r.label.startsWith(label))?.cells[col]);
     return {
       invoice: cents(inv.amount),
-      received: amount("Total Invoiced", 1),
+      received: amount("Total Collected", 1),
       income: cents(pl.summaryCards?.find((r) => r.label === "Total Income")?.value),
       taxable: amount("Net Tax Owing", 1),
       gst: amount("GST", 2),

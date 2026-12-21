@@ -77,6 +77,16 @@
 .ui-paper-lines-table td:nth-child(3) {
   text-align: right;
 }
+/* A statement: date, document, Invoice Due and description read left; the amounts right (#968). */
+.ui-paper-statement-table th:nth-child(-n + 4),
+.ui-paper-statement-table td:nth-child(-n + 4) {
+  text-align: left;
+}
+.ui-paper-statement-table th:nth-child(n + 5),
+.ui-paper-statement-table td:nth-child(n + 5),
+.ui-paper-statement-table td:last-child {
+  text-align: right;
+}
 .ui-paper-lines-table td {
   padding: 13px 8px;
   border-bottom: 1px solid #d8dee6;
@@ -88,12 +98,14 @@
   font-weight: 500;
   color: #111827;
   font-size: 13.5px;
+  overflow-wrap: anywhere;
 }
 .ui-paper-line-desc {
   color: #4b5563;
   font-size: 12.5px;
   margin-top: 2px;
   white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 .ui-paper-totals-wrap {
   display: flex;
@@ -146,6 +158,7 @@
   color: #1f2937;
   line-height: 1.55;
   white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 .ui-paper-editor .page-header {
   display: flex;

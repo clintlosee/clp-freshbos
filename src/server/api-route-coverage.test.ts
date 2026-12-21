@@ -14,8 +14,14 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
-import { checkApiEndpointPermission, normalizeApiPath } from "../shared/api-permissions";
+import {
+  BLOCKED_GENERIC_RESOURCES,
+  checkApiEndpointPermission,
+  normalizeApiPath,
+} from "../shared/api-permissions";
 import type { EndpointPermissions } from "../shared/api-permissions";
+import { allFreshBooksEndpoints } from "../shared/freshbooks-endpoints";
+import { ALL_RESOURCE_NAMES } from "./repositories/resources";
 import {
   ALL_CAPABILITY_KEYS,
   ALL_MODULE_KEYS,
@@ -100,6 +106,8 @@ const PUBLIC_ROUTES: Record<string, string> = {
     "your own invitation: the directory says who you are, the business has your invited member record",
   "businesses/$businessId/decline":
     "your own invitation: the directory says who you are, the business has your invited member record",
+  "setup/offsite/list": "first-run setup off-site backup listing; SETUP_TOKEN or one-time code",
+  "setup/offsite/restore": "first-run setup off-site restore; SETUP_TOKEN or one-time code",
   "setup/status": "first-run setup state",
   "webhooks/paypal": "signature-verified webhook",
   "webhooks/plaid": "signature-verified webhook",
@@ -124,7 +132,10 @@ const routes: RouteInfo[] = listRouteFiles(API_DIR).map((file) => {
   const id = relative(API_DIR, file).replace(/\.ts$/, "").split(sep).join("/");
   const path = `/api/${id
     .split("/")
-    .map((segment) => (segment.startsWith("$") ? "x1" : segment))
+    // A resource name has to be a real one: any other name is refused.
+    .map((segment) =>
+      segment === "$resource" ? "invoices" : segment.startsWith("$") ? "x1" : segment,
+    )
     .join("/")}`;
   const methods = [
     ...new Set([...source.matchAll(/\b(GET|POST|PUT|PATCH|DELETE):/g)].map((m) => m[1]!)),
@@ -229,6 +240,27 @@ describe("API route access coverage", () => {
     expect([...new Set(uncovered)]).toEqual([]);
   });
 
+  it("names every generic resource in api-permissions.ts, and refuses any other name", () => {
+    const names = new Set([
+      ...ALL_RESOURCE_NAMES,
+      "auditLogs",
+      // An import keeps FreshBooks records under these names, with or without a table of their own.
+      ...allFreshBooksEndpoints.map((e) => e.id),
+    ]);
+    for (const name of names) {
+      for (const path of [`/api/resources/${name}`, `/api/resources/${name}/x1`]) {
+        const check = checkApiEndpointPermission("GET", path, admin);
+        expect(check.fallback, path).toBeUndefined();
+        expect(check.allowed, path).toBe(!BLOCKED_GENERIC_RESOURCES.has(name));
+      }
+    }
+    for (const name of ["notAThing", "%2569nvoices", "clients%2Fx"])
+      expect(checkApiEndpointPermission("GET", `/api/resources/${name}`, admin)).toMatchObject({
+        allowed: false,
+        fallback: true,
+      });
+  });
+
   it("lists every route without a staff session in PUBLIC_ROUTES, with a reason", () => {
     const unlisted = routes
       .filter((r) => r.id !== "$" && r.id !== "auth/$" && !signedIn(r) && !PUBLIC_ROUTES[r.id])
@@ -256,6 +288,7 @@ describe("permission paths match the router's matching", () => {
   it.each([
     ["POST", "/api/clients/x/MERGE"],
     ["POST", "/api/clients/x/merge/"],
+    ["POST", "/api/clients/x/Dismiss-Duplicates/"],
     ["POST", "/api/clients/x/Portal-Invite"],
     ["POST", "/api/clients/x/CARD-REQUEST"],
     ["DELETE", "/api/clients/x/PORTAL-TEAM/y"],

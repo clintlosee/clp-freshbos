@@ -74,12 +74,29 @@ async function inviteJaneResponse(globex: App) {
     role: "contractor",
   });
   expect(res.status, JSON.stringify(res.json)).toBe(201);
-  expect(JSON.stringify(res.json)).not.toContain("reset=");
   return res.json;
 }
 
-const noResetLink = (res: { json: unknown }) =>
-  expect(JSON.stringify(res.json)).not.toMatch(/reset=|invite=1/);
+/**
+ * The copy-link fallback has the same `/login?reset=<token>&invite=1` shape for new and existing
+ * logins (#954), so the link itself never reveals whether the address has an account — and must
+ * never be able to set or overwrite an existing login's password.
+ */
+async function assertCannotSetPassword(app: App, res: { json: { inviteUrl?: string } }) {
+  expect(res.json.inviteUrl).toMatch(/\/login\?reset=[^&]+&invite=1/);
+  const token = new URL(res.json.inviteUrl!).searchParams.get("reset")!;
+  const prevCookie = app.getCookie();
+  app.setCookie("");
+  try {
+    const attempt = await app.request("POST", "/api/auth/reset-password", {
+      token,
+      password: "An-attackers-password-1",
+    });
+    expect(attempt.status).toBe(400);
+  } finally {
+    app.setCookie(prevCookie);
+  }
+}
 
 const janeCanSignIn = async (acme: App) => {
   acme.setCookie("");
@@ -93,15 +110,20 @@ const janeCanSignIn = async (acme: App) => {
 };
 
 describe("a business can't take over someone's login", { timeout: 60_000 }, () => {
-  it("never gives a set-password link for an existing login (invite, resend, re-invite)", async () => {
+  it("never lets an invite link set the password of an existing login (invite, resend, re-invite)", async () => {
     const { acme, globex, globexId } = await install();
-    const memberId = await inviteJane(globex);
-    noResetLink(await globex.request("POST", `/api/team-members/${memberId}/invite`, {}));
-    // Declined, then invited again: still only the invitation.
+    const first = await inviteJaneResponse(globex);
+    await assertCannotSetPassword(globex, { json: first });
+    const memberId = first.data.sourceId as string;
+    await assertCannotSetPassword(
+      globex,
+      await globex.request("POST", `/api/team-members/${memberId}/invite`, {}),
+    );
+    // Declined, then invited again: still only the invitation, never sets the password.
     expect((await acme.request("POST", `/api/businesses/${globexId}/decline`, {})).status).toBe(
       200,
     );
-    await inviteJane(globex);
+    await assertCannotSetPassword(globex, { json: await inviteJaneResponse(globex) });
     // Accepted, left, invited again.
     expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
     expect((await acme.request("POST", `/api/businesses/${globexId}/leave`, {})).status).toBe(200);
@@ -111,8 +133,9 @@ describe("a business can't take over someone's login", { timeout: 60_000 }, () =
       role: "contractor",
     });
     expect(again.status).toBe(201);
-    noResetLink(again);
-    noResetLink(
+    await assertCannotSetPassword(globex, again);
+    await assertCannotSetPassword(
+      globex,
       await globex.request("POST", `/api/team-members/${again.json.data.sourceId}/invite`, {}),
     );
     await janeCanSignIn(acme);
@@ -284,10 +307,10 @@ describe("a business can't take over someone's login", { timeout: 60_000 }, () =
 
   it("says email must be set up when the address can't be confirmed", async () => {
     const { acme, globex, globexId, janeId } = await install({ verified: false });
-    // The inviting owner is told (Settings → Email).
+    // The inviting owner isn't told the address has a login (the answer is a new invite's).
     const invite = await inviteJaneResponse(globex);
-    expect(invite.existingAccount).toBe(true);
-    expect(invite.emailSetupNeeded).toBe(true);
+    expect(invite.existingAccount).toBeUndefined();
+    expect(invite.emailSetupNeeded).toBeUndefined();
     // Jane's Accept says why, and she isn't let in.
     const res = await acme.request("POST", `/api/businesses/${globexId}/accept`, {});
     expect(res.json.code).toBe("email_not_configured");
@@ -302,18 +325,15 @@ describe("a business can't take over someone's login", { timeout: 60_000 }, () =
     expect(acme.world.directory.service.isEmailVerified(janeId)).toBe(false);
   });
 
-  it("doesn't warn the owner when the login's email is already confirmed", async () => {
-    const { globex } = await install();
-    const invite = await inviteJaneResponse(globex);
-    expect(invite.existingAccount).toBe(true);
-    expect(invite.emailSetupNeeded).toBe(false);
-  });
-
   it("only confirms the address the link was sent to", async () => {
     const { acme, janeId } = await install({ verified: false });
-    const started = acme.world.directory.service.startEmailVerification(janeId)!;
+    const started = acme.world.directory.service.startEmailVerification(janeId, "install")!;
     // The sign-in email changed (My Account, confirmed by its own link) before the link was used.
-    const change = acme.world.directory.service.startEmailChange(janeId, "jane.doe@example.com")!;
+    const change = acme.world.directory.service.startEmailChange(
+      janeId,
+      "jane.doe@example.com",
+      "install",
+    )!;
     expect(acme.world.directory.service.confirmEmailChange(change.token)).not.toBeNull();
     expect(acme.world.directory.service.confirmEmailVerification(started.token)).toBeNull();
     const confirmed = acme.world.directory.sqlite
