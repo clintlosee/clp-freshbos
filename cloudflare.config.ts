@@ -30,6 +30,7 @@
 //   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET   online payments (webhook: /api/webhooks/stripe). Both are
 //                             required, then switch Stripe on in Settings → Payments
 //   PLAID_CLIENT_ID, PLAID_SECRET   Plaid bank feeds (or set them in Settings → Payments)
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   Google Drive off-site backups (docs/offsite-backups.md)
 //   FRESHBOS_ENCRYPTION_KEY   optional, 32+ chars; older separate key for bank credentials. Bank credentials
 //                             use SETTINGS_ENCRYPTION_KEY when it is unset; one of the two is required for
 //                             live bank connections
@@ -102,7 +103,7 @@ export default defineConfig((ctx) => ({
         ctx.mode === "development" || e2eStripe ? "development" : "production",
       ),
       APP_URL: bindings.text("https://books.clintlosee.com"),
-      // Static assets (the client build and public/), read by the PDF writer for its CJK fallback
+      // Static assets (the client build and public/), read by the PDF writer for its fallback
       // fonts (public/pdf-fonts, see src/server/services/pdf-font.ts).
       ASSETS: bindings.assets(),
       FILES: bindings.r2({

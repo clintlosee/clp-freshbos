@@ -533,4 +533,37 @@ describe("migrateDatabase", () => {
         .all(),
     ).toEqual(rows);
   });
+
+  it("adds vendor default taxes and tax visibility_state, backfilling existing taxes as active (migration 62)", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    sqlite.exec(`
+      DELETE FROM schema_migrations WHERE id = 62;
+      INSERT INTO taxes (source_id, name, amount, visibility_state, raw_json) VALUES ('t1', 'GST', '5', NULL, '{}');
+    `);
+    expect(migrateDatabase(sqlite)).toEqual(["62_tax_setup_parity"]);
+    expect(
+      sqlite.prepare("SELECT visibility_state FROM taxes WHERE source_id = 't1'").get(),
+    ).toEqual({
+      visibility_state: 0,
+    });
+    const vendorCols = tableColumns(sqlite).bill_vendors;
+    expect(vendorCols).toContain("default_tax1");
+    expect(vendorCols).toContain("default_tax2");
+    expect(tableColumns(sqlite).taxes).toContain("visibility_state");
+  });
+
+  it("adds nullable is_personal column on expenses and is safe to re-run (migration 63)", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    expect(tableColumns(sqlite).expenses).toContain("is_personal");
+    sqlite.exec(`
+      INSERT INTO expenses (source_id, vendor, amount, raw_json) VALUES ('e1', 'Example Shop', '10.00', '{}');
+      DELETE FROM schema_migrations WHERE id = 63;
+    `);
+    expect(migrateDatabase(sqlite)).toEqual(["63_expense_is_personal"]);
+    expect(sqlite.prepare("SELECT is_personal FROM expenses WHERE source_id = 'e1'").get()).toEqual(
+      { is_personal: null },
+    );
+  });
 });

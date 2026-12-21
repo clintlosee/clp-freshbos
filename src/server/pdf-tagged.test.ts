@@ -8,22 +8,28 @@
 // `verapdf --flavour ua1 /tmp/pdfs/*.pdf`.
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { clients, estimates, files, invoices } from "../db/schema";
 import { DOCUMENT_LANGUAGES, documentTranslator } from "../shared/document-i18n";
+import { setPdfFontSource } from "./services/pdf-font";
 import { parsePng } from "./services/pdf-image";
 import {
   generateAgreementPdfBuffer,
   generateClientStatementPdfBuffer,
   generateEstimatePdfBuffer,
   generateInvoicePdfBuffer,
+  pdfWithFonts,
 } from "./services/pdf-service";
+import { configurePdfShaper } from "./services/pdf-shaper";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
 
 let t: ReturnType<typeof createTestApp> | undefined;
 afterEach(() => {
   t?.close();
   t = undefined;
+  setPdfFontSource(null);
+  configurePdfShaper(null);
 });
 
 const PNG_1X1 =
@@ -409,6 +415,18 @@ describe("tagged PDFs (#413)", () => {
     expect(pdf.raw).toContain("/Artifact <</Type /Pagination /Subtype /Footer>> BDC");
   });
 
+  it("keeps the table regular when one line item runs over several pages", async () => {
+    await setup();
+    addClient("en-client", "en");
+    const description = Array.from({ length: 120 }, (_, i) => `Step ${i + 1}`).join("\n");
+    addInvoice("44", "en-client", [
+      { name: "Log", description, qty: 1, unit_cost: "10.00", amount: "10.00" },
+    ]);
+    const pdf = readPdf(generateInvoicePdfBuffer(t!.db, "44")!);
+    expectTagged(pdf);
+    expect(pdf.pageCount).toBeGreaterThan(2);
+  });
+
   it("reads Greek and Russian invoices back as Unicode (embedded Noto Sans with ToUnicode)", async () => {
     await setup();
     addClient("el-client", "el", "Ακμή Α.Ε.");
@@ -513,9 +531,21 @@ describe("tagged PDFs (#413)", () => {
     expectTagged(st);
     const [activity, balance] = st.all().filter((el) => el.type === "Table");
     const rows = tableRows(st, activity);
-    expect(rows[0]).toEqual(["TH DATE", "TH DOCUMENT", "TH AMOUNT", "TH PAYMENT", "TH BALANCE"]);
-    expect(rows[1].slice(1, 3)).toEqual(["TD Invoice #0044", "TD €10.00"]);
-    expect(tableRows(st, balance)).toEqual([["TH Balance Due (EUR)", "TD €10.00"]]);
+    expect(rows[0]).toEqual([
+      "TH DATE",
+      "TH DOCUMENT",
+      "TH INVOICE DUE",
+      "TH AMOUNT",
+      "TH PAYMENT",
+      "TH BALANCE",
+    ]);
+    expect(rows[1][1]).toBe("TD Invoice #0044");
+    expect(rows[1][3]).toBe("TD €10.00");
+    expect(tableRows(st, balance)).toEqual([
+      ["TH Total Invoiced", "TD €10.00"],
+      ["TH Total Payments Received", "TD €0.00"],
+      ["TH Balance Due (EUR)", "TD €10.00"],
+    ]);
   });
 
   it("tags a signed agreement: the drawn signature is a Figure with alt text, the audit trail a table", async () => {
@@ -573,5 +603,34 @@ describe("tagged PDFs (#413)", () => {
     ]);
     // The signed PDF's SHA-256 is taken over these bytes: the same input gives the same bytes.
     expect(generateAgreementPdfBuffer(t!.db, input)!.equals(buf)).toBe(true);
+  });
+
+  it("tags right-to-left text with its reading order and language (#848)", async () => {
+    const fromDisk = (path: string) => readFile(new URL(`../../${path}`, import.meta.url));
+    setPdfFontSource(async (path) => new Uint8Array(await fromDisk(`public${path}`)));
+    configurePdfShaper(
+      async () =>
+        new WebAssembly.Module(await fromDisk("node_modules/harfbuzzjs/dist/harfbuzz.wasm")),
+    );
+    await setup();
+    addClient("ar-client", "en", "شركة الأمل");
+    addInvoice("48", "ar-client", [
+      { name: "Paid by שרה", description: "ออกแบบเว็บไซต์", qty: 1, unit_cost: "5", amount: "5" },
+    ]);
+    const buf = (await pdfWithFonts(() => generateInvoicePdfBuffer(t!.db, "48")))!;
+    dump("invoice-rtl", buf);
+    const pdf = readPdf(buf);
+    expectTagged(pdf);
+    // Drawn from left to right, so a Span says what to read. It sits inside the paragraph or cell.
+    const spans = pdf.all().filter((el) => el.type === "Span");
+    expect(spans.map((el) => pdf.textOf(el))).toEqual(["لمألا ةكرش", "Paid by הרש"]);
+    const utf16 = (text: string) =>
+      Array.from(text, (ch) => ch.charCodeAt(0).toString(16).padStart(4, "0")).join("");
+    const actualText = (text: string) => `/ActualText <FEFF${utf16(text).toUpperCase()}>`;
+    expect(pdf.raw).toContain(`/S /Span /Lang (ar) ${actualText("شركة الأمل")} /P `);
+    // A line that starts in English stays English.
+    expect(pdf.raw).toContain(`/S /Span ${actualText("Paid by שרה")} /P `);
+    const table = pdf.all().find((el) => el.type === "Table")!;
+    expect(tableRows(pdf, table)[1][0]).toContain("Paid by הרש ออกแบบเว็บไซต์");
   });
 });

@@ -20,6 +20,7 @@ import {
 import {
   apiGet,
   apiSend,
+  invalidateFinancialViews,
   useCreateResource,
   useResourceList,
   useUpdateResource,
@@ -141,7 +142,6 @@ async function postJson<T = Record<string, unknown>>(path: string, body: unknown
 
 function toConnection(row: Row): BankConnection {
   const raw = (row.rawJson ?? {}) as Record<string, unknown>;
-  const balanceRaw = row.balance ?? raw.balance;
   return {
     sourceId: str(row.sourceId),
     institutionName: str(row.institutionName ?? raw.institution_name) || "Bank account",
@@ -149,8 +149,8 @@ function toConnection(row: Row): BankConnection {
     accountMask: str(row.accountMask ?? raw.account_mask),
     accountType: str(row.accountType ?? raw.account_type),
     currencyCode: str(row.currencyCode ?? raw.currency_code),
-    balance:
-      balanceRaw === null || balanceRaw === undefined || balanceRaw === "" ? null : num(balanceRaw),
+    // None when nobody gave one: the copy in raw_json can be older than the account's own.
+    balance: row.balance == null || row.balance === "" ? null : num(row.balance),
     status: str(row.status ?? raw.status) || "unknown",
     provider: str(raw.provider) || "manual",
     lastSyncedAt: str(row.lastSyncedAt ?? raw.last_synced_at) || null,
@@ -298,14 +298,20 @@ export function BankingPage() {
     return map;
   }, [transferQuery.data]);
   const invalidateBankingQueries = async () => {
+    // Drop inactive reconciliation caches so navigating back to Bank Reconciliation shows a
+    // loading state until fresh accounts arrive instead of flashing removed/changed accounts (#1076).
+    qc.removeQueries({ queryKey: ["reconciliations"], type: "inactive" });
+    qc.removeQueries({ queryKey: ["reconciliation"], type: "inactive" });
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["resources", "bankConnections"] }),
       qc.invalidateQueries({ queryKey: ["resources", "bankTransactions"] }),
+      qc.invalidateQueries({ queryKey: ["resources", "journalEntryAccounts"] }),
+      qc.invalidateQueries({ queryKey: ["resources", "journalEntrySubAccounts"] }),
       qc.invalidateQueries({ queryKey: ["banking", "transfer-suggestions"] }),
       qc.invalidateQueries({ queryKey: ["reconciliations"] }),
       qc.invalidateQueries({ queryKey: ["reconciliation"] }),
       qc.invalidateQueries({ queryKey: ["expenses"] }),
-      qc.invalidateQueries({ queryKey: ["dashboard"] }),
+      invalidateFinancialViews(qc),
     ]);
   };
 
@@ -595,6 +601,8 @@ export function BankingPage() {
           conn={removing}
           onClose={() => setRemoving(null)}
           onDone={async (message) => {
+            qc.removeQueries({ queryKey: ["reconciliations"] });
+            qc.removeQueries({ queryKey: ["reconciliation"] });
             await invalidateBankingQueries();
             toast(message, "success");
             setRemoving(null);
@@ -1042,10 +1050,10 @@ function ConnectionCard({
                       style={{
                         textAlign: "right",
                         fontVariantNumeric: "tabular-nums",
-                        color: isCharge ? undefined : "var(--success)",
+                        color: tx.amount < 0 ? "var(--success)" : undefined,
                       }}
                     >
-                      {isCharge ? "" : "+"}
+                      {isCharge ? "−" : tx.amount < 0 ? "+" : ""}
                       {money(Math.abs(tx.amount), tx.currencyCode || currency)}
                     </td>
                     <td style={{ textAlign: "right" }}>
@@ -1386,6 +1394,9 @@ type RemovalPlan = {
   blockedReason: string | null;
   /** Other accounts on the same Plaid login that keep syncing. */
   otherAccountsOnLogin?: number;
+  ledgerAccountRemoved?: boolean;
+  ledgerAccountKept?: boolean;
+  ledgerAccountName?: string | null;
 };
 
 function useRemovalPlan(conn: BankConnection) {
@@ -1477,6 +1488,19 @@ function RemoveConnectionModal({
                 <li>
                   {plural(plan.matchesRemoved, "match", "matches")} to payments, income or transfers
                   will be undone; those records stay.
+                </li>
+              ) : null}
+              {plan.ledgerAccountRemoved ? (
+                <li>
+                  Its Chart of Accounts sub-account
+                  {plan.ledgerAccountName ? ` (“${plan.ledgerAccountName}”)` : ""} has no postings
+                  and will be removed too.
+                </li>
+              ) : plan.ledgerAccountKept ? (
+                <li>
+                  Its Chart of Accounts account
+                  {plan.ledgerAccountName ? ` (“${plan.ledgerAccountName}”)` : ""} has existing
+                  ledger postings or is used elsewhere and will be kept in the Chart of Accounts.
                 </li>
               ) : null}
             </ul>

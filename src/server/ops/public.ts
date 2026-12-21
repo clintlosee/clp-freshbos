@@ -319,14 +319,25 @@ export const getInvoice = defineOp({
       .where(eq(invoiceLines.invoiceSourceId, inv.sourceId))
       .orderBy(asc(invoiceLines.position), asc(invoiceLines.id))
       .all();
-    const invPayments = db
-      .select()
-      .from(payments)
-      .where(
-        and(eq(payments.invoiceSourceId, inv.sourceId), sql`${payments.visibilityState} IS NOT 1`),
-      )
-      .orderBy(asc(payments.id))
-      .all();
+    // A portal member limited to invoices and estimates does not receive payment records here either.
+    let hidePayments = false;
+    if (ctx.request.cookie) {
+      const { portalAuth } = await import("./client-portal");
+      if (portalAuth(ctx)?.access === "documents") hidePayments = true;
+    }
+    const invPayments = hidePayments
+      ? []
+      : db
+          .select()
+          .from(payments)
+          .where(
+            and(
+              eq(payments.invoiceSourceId, inv.sourceId),
+              sql`${payments.visibilityState} IS NOT 1`,
+            ),
+          )
+          .orderBy(asc(payments.id))
+          .all();
     const payable = isInvoicePayable(inv);
     const invoiceCurrency = (inv.currencyCode || getBusinessProfile(db).currency).toUpperCase();
     // Only providers that can take this currency are offered (Stripe's account list, #461; PayPal's
@@ -370,12 +381,16 @@ export const getInvoice = defineOp({
         },
         lines: lines.map(lineDto),
         totals: totalsFor(lines, inv.discountTotal, inv.amount, inv.currencyCode),
-        payments: invPayments.map((p) => ({
-          date: p.date ?? "",
-          amount: p.amount ?? "0",
-          type: p.type ?? "",
-          currencyCode: p.currencyCode ?? "",
-        })),
+        ...(hidePayments
+          ? {}
+          : {
+              payments: invPayments.map((p) => ({
+                date: p.date ?? "",
+                amount: p.amount ?? "0",
+                type: p.type ?? "",
+                currencyCode: p.currencyCode ?? "",
+              })),
+            }),
         // A Stripe Checkout the client finished whose payment isn't recorded yet (webhook on its
         // way, or a bank debit clearing): back from Stripe, the page says "being processed" only then.
         checkoutPending: stripeCheckoutPending(ctx, inv.rawJson),
@@ -842,7 +857,7 @@ async function startInvoiceCheckout(
   if (!isInvoicePayable(inv))
     throw new OpError(409, "This invoice cannot be paid online.", { code: "not_payable" });
   assertStripeCurrency(ctx, stripe, inv.currencyCode || getBusinessProfile(db).currency);
-  const { tipMinor, chargeMinor } = resolveInvoicePayAmount(ctx, inv, input, "stripe");
+  const { amountMinor, tipMinor, chargeMinor } = resolveInvoicePayAmount(ctx, inv, input, "stripe");
   const base = publicBase(ctx);
   const profile = getBusinessProfile(db);
   const currency = (inv.currencyCode || profile.currency).toUpperCase();
@@ -853,6 +868,17 @@ async function startInvoiceCheckout(
   const prior = isRecord(raw.stripe_checkout) ? stringOrNull(raw.stripe_checkout.id) : null;
   // A Checkout made before auto-bill was turned on (or off) doesn't match: make a new one.
   const priorSavesCard = isRecord(raw.stripe_checkout) && raw.stripe_checkout.save_card === true;
+  // The same total can split differently between the invoice and a tip: only the same split is reused.
+  // A client-portal Checkout for this one invoice (no tip there) records its amount as text.
+  const stored = isRecord(raw.stripe_checkout) ? raw.stripe_checkout : null;
+  const priorSplitMatches =
+    stored !== null &&
+    (stored.portal === true
+      ? stored.count === 1 &&
+        tipMinor === 0 &&
+        stored.amount ===
+          formatCurrencyMinor(amountMinor, inv.currencyCode || getBusinessProfile(db).currency)
+      : stored.amount_minor === amountMinor && stored.tip_minor === tipMinor);
   try {
     // A Charge Card PaymentIntent staff left open for a typed card is canceled first, so it can't be
     // paid as well as this Checkout (#558). Staff's card that went through first is recorded now.
@@ -898,6 +924,7 @@ async function startInvoiceCheckout(
         const open = settled.session;
         if (
           priorSavesCard === saveCard &&
+          priorSplitMatches &&
           open.url &&
           open.currency === currency.toLowerCase() &&
           open.amountTotal === toStripeAmount(currencyNumber(chargeMinor, currency), currency)
@@ -944,6 +971,8 @@ async function startInvoiceCheckout(
           ...(isRecord(latest) ? latest : {}),
           stripe_checkout: rememberedCheckout({
             id: session.id,
+            amount_minor: amountMinor,
+            tip_minor: tipMinor,
             ...(saveCard ? { save_card: true } : {}),
           }),
         },
@@ -1048,6 +1077,25 @@ function invoiceFromEstimate(ctx: OpContext, estimateSourceId: string): InvoiceR
     .get();
 }
 
+/**
+ * Whether staff deleted an invoice made from this estimate. The client's link doesn't make another:
+ * the business decides what's owed now, so the client is asked to contact it.
+ */
+function estimateInvoiceDeleted(ctx: OpContext, estimateSourceId: string): boolean {
+  return Boolean(
+    ctx.db
+      .select({ id: invoices.id })
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.estimateSourceId, estimateSourceId),
+          sql`coalesce(${invoices.visibilityState}, 0) = 1`,
+        ),
+      )
+      .get(),
+  );
+}
+
 /** An estimate's deposit for the portal: what it asks for, its status, and whether the client can pay it now. */
 function estimateDeposit(ctx: OpContext, est: EstimateRow) {
   const { amountMinor } = requestedDepositMinor(
@@ -1084,12 +1132,15 @@ function estimateDeposit(ctx: OpContext, est: EstimateRow) {
     };
   }
   const { dueMinor, status } = depositProgress(amountMinor, 0);
+  const invoiceDeleted = estimateInvoiceDeleted(ctx, est.sourceId);
   return {
     amount: formatCurrencyMinor(amountMinor, est.currencyCode),
     due: formatCurrencyMinor(dueMinor, est.currencyCode),
     status,
-    // Payable once accepted, while the estimate isn't archived or deleted.
-    payable: stripe && accepted && (est.visibilityState ?? 0) === 0,
+    // Payable once accepted, while the estimate isn't archived or deleted and staff haven't deleted
+    // the invoice it became.
+    payable: stripe && accepted && (est.visibilityState ?? 0) === 0 && !invoiceDeleted,
+    ...(invoiceDeleted ? { contactToPay: true } : {}),
     invoiceUrl: null,
   };
 }
@@ -1168,6 +1219,12 @@ async function invoiceForEstimatePayment(ctx: OpContext, token: string): Promise
   )
     throw new OpError(409, "This estimate doesn't ask for a deposit.");
   let inv = invoiceFromEstimate(ctx, est.sourceId);
+  if (!inv && estimateInvoiceDeleted(ctx, est.sourceId))
+    throw new OpError(
+      409,
+      "This estimate can't be paid online. Please contact the business to pay it.",
+      { code: "contact_business" },
+    );
   if (!inv) {
     const converted = (await executeResourceAction(
       ctx.db,

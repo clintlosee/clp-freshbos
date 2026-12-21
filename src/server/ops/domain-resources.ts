@@ -24,6 +24,7 @@ import { diffValues } from "../../shared/audit-changes";
 import { bankConnections, bankTransactions, businessResources, clients } from "../../db/schema";
 import type { DatabaseClient } from "../../db/client";
 import {
+  assertInvoiceTakesPayments,
   createTypedResource,
   deleteTypedResource,
   executeResourceAction,
@@ -33,6 +34,7 @@ import {
   isTypedResource,
   listPageFromSql,
   listResources,
+  normalizeVisibilityFields,
   updateTypedResource,
 } from "../repositories/resources";
 import {
@@ -84,9 +86,11 @@ import { getBusinessProfile } from "../settings-store";
 import { nextOpeningBalanceRaw } from "../repositories/opening-balance";
 import { loadDocumentAttachments } from "./document-attachments";
 import { prepareInboxDocument, fileInboxDocument } from "./document-inbox";
-import { assertFileAllowed, assertReceiptAllowed } from "./domain-files";
+import { assertReceiptAllowed } from "./domain-files";
 import { createDocumentNote } from "./document-notes";
 import { proposalSectionFileIds } from "../../shared/rich-text";
+import { proposalImageIds, proposalSectionsInput } from "../services/proposal-images";
+import { assertInlineImagesAllowed } from "./inline-images";
 import {
   assertClientRefsVisible,
   assertMayDelete,
@@ -122,6 +126,7 @@ import {
   stripProtectedKeys,
 } from "./domain-shared";
 import { removeConnectionFor } from "./domain-banking";
+import { assertMaySendEmail } from "./domain-activity";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import { perDatabase } from "../runtime/per-database";
@@ -134,10 +139,25 @@ const READ_ONLY_ERROR = "This resource cannot be changed through the generic API
  */
 const KNOWN_GENERIC_RESOURCES = new Set(["auditLogs"]);
 
-function readableResource(db: DatabaseClient, resource: string): ResourceName {
+/**
+ * The address was checked before the op ran. This checks the record type the op is about to use, so
+ * no way of writing the address opens one the member's role doesn't cover.
+ */
+function assertResourceAllowed(
+  ctx: OpContext,
+  method: string,
+  resource: string,
+  sourceId?: string,
+): void {
+  const id = sourceId === undefined ? "" : `/${encodeURIComponent(sourceId)}`;
+  requirePermission(ctx, method, `/api/resources/${encodeURIComponent(resource)}${id}`);
+}
+
+function readableResource(ctx: OpContext, resource: string): ResourceName {
   if (BLOCKED_GENERIC_RESOURCES.has(resource)) throw new OpError(404, "Not available");
+  assertResourceAllowed(ctx, "GET", resource);
   if (!isTypedResource(resource) && !KNOWN_GENERIC_RESOURCES.has(resource)) {
-    const stored = db
+    const stored = ctx.db
       .select({ id: businessResources.id })
       .from(businessResources)
       .where(eq(businessResources.endpointId, resource))
@@ -163,9 +183,14 @@ function assertNotBusinessWide(ctx: OpContext, resource: string): void {
     throw new OpError(403, "These records cover every client, and your client access is limited");
 }
 
-function writableResource(resource: string): ResourceName {
+function writableResource(
+  ctx: OpContext,
+  method: "POST" | "PUT" | "DELETE",
+  { resource, sourceId }: { resource: string; sourceId?: string },
+): ResourceName {
   if (BLOCKED_GENERIC_RESOURCES.has(resource) || resource === "businesses")
     throw new OpError(405, READ_ONLY_ERROR);
+  assertResourceAllowed(ctx, method, resource, sourceId);
   return resource as ResourceName;
 }
 
@@ -212,7 +237,7 @@ export const list = defineOp({
   access: "session",
   input: ListResourcesInput,
   run: (ctx, { resource, q, ...opts }) => {
-    const name = readableResource(ctx.db, resource);
+    const name = readableResource(ctx, resource);
     assertNotBusinessWide(ctx, name);
     const { limit, offset, ...filters } = opts;
     // A page of the big lists is read in SQL (fast in large books). For a member who doesn't see
@@ -300,7 +325,7 @@ export const get = defineOp({
   input: ResourceRefInput,
   run: (ctx, { resource, sourceId }) => {
     const { db } = ctx;
-    const name = readableResource(db, resource);
+    const name = readableResource(ctx, resource);
     assertNotBusinessWide(ctx, name);
     const data = getResource(db, name, sourceId);
     if (!data) throw new OpError(404, "Not found");
@@ -329,7 +354,7 @@ export const history = defineOp({
   access: "session",
   input: ResourceRefInput,
   run: (ctx, { resource, sourceId }) => {
-    const name = readableResource(ctx.db, resource);
+    const name = readableResource(ctx, resource);
     assertNotBusinessWide(ctx, name);
     if (!isAuditedResource(name)) throw new OpError(404, "This record type has no change history");
     const existing = getResource(ctx.db, name, sourceId);
@@ -355,6 +380,18 @@ function manualAccountStatus(value: unknown, fallback: string): string {
   return status;
 }
 
+/**
+ * A bank account's balance from a request: null when none is given, which isn't a balance of zero.
+ * In the account's currency's decimals: a KWD balance keeps its fils (#460).
+ */
+function givenBalance(value: unknown, currencyCode: string | null): string | null {
+  const text = stringOrNull(value)?.trim();
+  if (!text) return null;
+  const balance = Number(text);
+  if (!Number.isFinite(balance)) throw new OpError(400, "balance must be a number");
+  return storedMoney(balance, currencyCode);
+}
+
 function createBankConnection(
   ctx: OpContext,
   body: Record<string, unknown>,
@@ -370,11 +407,7 @@ function createBankConnection(
   const currencyCode = (
     stringOrNull(body.currencyCode ?? body.currency_code) ?? defaultCurrency
   ).toUpperCase();
-  // In the account's currency's decimals: a KWD balance keeps its fils (#460).
-  const balance = storedMoney(
-    body.balance !== undefined ? Number(body.balance) || 0 : 0,
-    currencyCode,
-  );
+  const balance = givenBalance(body.balance, currencyCode);
   const status = manualAccountStatus(body.status, "manual");
   const ledgerAccount = body.accountSourceId ?? body.account_source_id;
   if (ledgerAccount) requirePermission(ctx, "POST", "/api/resources/journalEntryAccounts");
@@ -383,6 +416,7 @@ function createBankConnection(
     ledgerAccount,
     isCreditAccount(accountType),
   );
+  // No balance here: a zero in raw_json marks an account from before it could be unknown (bankConnectionRow).
   const rawJson = {
     source_id: sourceId,
     institution_name: institutionName,
@@ -390,7 +424,6 @@ function createBankConnection(
     account_mask: accountMask,
     account_type: accountType,
     currency_code: currencyCode,
-    balance,
     status,
   };
   const isNew = !ctx.db
@@ -488,11 +521,17 @@ function createBankTransaction(
 /**
  * Images in proposal sections are served to anyone with the estimate's share link, so a member can
  * only show files they could open themselves (not, say, a receipt of an expense outside their scope).
+ * Checks the images the sanitised sections keep, under every key the repository reads.
  */
-function assertProposalImagesReadable(ctx: OpContext, body: Record<string, unknown>) {
-  const sections = body.proposalSections ?? body.proposal_sections;
+function assertProposalImagesReadable(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+  existing?: unknown,
+) {
+  const sections = proposalSectionsInput(body);
   if (sections === undefined) return;
-  for (const id of proposalSectionFileIds(sections)) assertFileAllowed(ctx, id, "read");
+  const shown = existing ? proposalImageIds(existing as Record<string, unknown>) : [];
+  assertInlineImagesAllowed(ctx, proposalSectionFileIds(sections), shown);
 }
 
 /** The "email the client" box on a new credit or a credit refund. Off unless ticked. */
@@ -537,7 +576,7 @@ export const create = defineOp({
     // is still saving, gets the first one's answer. Request ids live in the database object's memory
     // for 15 minutes, which covers double clicks and retries.
     const { [CLIENT_REQUEST_ID_KEY]: requestId, ...body } = input.body;
-    const resource = writableResource(input.resource);
+    const resource = writableResource(ctx, "POST", input);
     if (typeof requestId !== "string" || !requestId.trim())
       return createResource(ctx, { ...input, body });
     const recentCreates = recentCreatesOf(ctx.db);
@@ -587,6 +626,39 @@ function assertClientEmail(body: Record<string, unknown>): void {
   const email = body.email;
   if (email === undefined || email === null) return;
   if (typeof email !== "string" || (email.trim() !== "" && !isValidEmail(email)))
+    throw new OpError(400, "Enter a valid email address, like jane@example.com.", {
+      code: "invalid_email",
+    });
+}
+
+/**
+ * A vendor's email, when set or changed, must be an address (#1091), matching clients (#691).
+ * Vendors already holding a malformed email (e.g. from an import) can still be edited when the
+ * email isn't being changed.
+ */
+function assertVendorEmail(
+  body: Record<string, unknown>,
+  existing?: Record<string, unknown>,
+): void {
+  const email =
+    body.email !== undefined && body.email !== null
+      ? body.email
+      : body.primary_contact_email !== undefined
+        ? body.primary_contact_email
+        : body.email;
+  if (email === undefined || email === null) return;
+  if (typeof email !== "string")
+    throw new OpError(400, "Enter a valid email address, like jane@example.com.", {
+      code: "invalid_email",
+    });
+  const trimmed = email.trim();
+  if (!trimmed) return;
+  if (existing) {
+    const raw = isRecord(existing.rawJson) ? existing.rawJson : {};
+    const stored = String(existing.email ?? raw.primary_contact_email ?? "").trim();
+    if (trimmed === stored) return;
+  }
+  if (!isValidEmail(trimmed))
     throw new OpError(400, "Enter a valid email address, like jane@example.com.", {
       code: "invalid_email",
     });
@@ -671,10 +743,10 @@ function recordNewItems(ctx: OpContext, sourceIds: string[]) {
 }
 
 async function createResource(ctx: OpContext, input: z.infer<typeof CreateResourceInput>) {
-  const resource = writableResource(input.resource);
+  const resource = writableResource(ctx, "POST", input);
   const body = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body));
   if (resource === "expenses") assertReceiptAllowed(ctx, body);
-  const sendClientInvite = resource === "projects" && takeSendClientInvite(body);
+  const sendClientInvite = resource === "projects" && takeSendClientInvite(body, ctx);
   // Duplicate Project (#615): the copy keeps the source's settings, team and team rates.
   const duplicateOf = resource === "projects" ? takeDuplicateOf(ctx, body) : null;
   // Only Freshbos' own Stripe and PayPal code records a payment as online. One sent through the
@@ -684,10 +756,13 @@ async function createResource(ctx: OpContext, input: z.infer<typeof CreateResour
     delete body.gateway;
     delete body.gateway_name;
     delete body.gatewayName;
+    // Send the invoice (or mark it sent) before recording a payment on it (#1018).
+    await asClientError(() => assertInvoiceTakesPayments(ctx.db, body));
   }
   if (resource === "estimates") assertProposalImagesReadable(ctx, body);
   if (resource === "invoices" || resource === "estimates") assertClientBillable(ctx.db, body);
   if (resource === "clients") assertClientEmail(body);
+  if (resource === "billVendors") assertVendorEmail(body);
   if (resource === "projects") {
     assertProjectClientExists(ctx.db, body);
     checkProjectManager(ctx, body);
@@ -785,7 +860,7 @@ export const update = defineOp({
     // Optimistic concurrency (src/shared/record-version.ts): an edit form sends the version it
     // loaded; a record that changed since is not overwritten.
     const { [EXPECTED_VERSION_KEY]: expected, ...body } = input.body;
-    const resource = writableResource(input.resource);
+    const resource = writableResource(ctx, "PUT", input);
     if (typeof expected === "string" && expected) {
       const current = getResource(ctx.db, resource, input.sourceId);
       if (current) {
@@ -808,16 +883,17 @@ function assertExpenseUnmatched(db: DatabaseClient, expenseSourceId: string, txS
 
 async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResourceInput>) {
   const { db } = ctx;
-  const resource = writableResource(input.resource);
+  const resource = writableResource(ctx, "PUT", input);
   const { sourceId } = input;
   const existing = getResource(db, resource, sourceId);
   if (!existing) throw new OpError(404, "Not found");
   assertVisible(ctx, resource, existing);
 
-  const body = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body), existing);
-  delete body.sourceId;
-  const sendClientInvite = resource === "projects" && takeSendClientInvite(body);
-  if (resource === "estimates") assertProposalImagesReadable(ctx, body);
+  const scoped = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body), existing);
+  delete scoped.sourceId;
+  const { body } = await asClientError(() => normalizeVisibilityFields(scoped));
+  const sendClientInvite = resource === "projects" && takeSendClientInvite(body, ctx);
+  if (resource === "estimates") assertProposalImagesReadable(ctx, body, existing);
   if (resource === "expenses") assertReceiptAllowed(ctx, body);
   if (resource === "projects") {
     assertProjectClientExists(db, body, existing as Record<string, unknown>);
@@ -831,6 +907,7 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
   }
   const existingRecord = existing as Record<string, unknown>;
   if (resource === "clients") assertClientEmail(body);
+  if (resource === "billVendors") assertVendorEmail(body, existingRecord);
   if (
     (resource === "invoices" || resource === "estimates") &&
     clientIdOf(body) !== null &&
@@ -921,7 +998,7 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
         currencyCode,
         balance:
           body.balance !== undefined
-            ? storedMoney(Number(body.balance) || 0, currencyCode)
+            ? givenBalance(body.balance, currencyCode)
             : stringOrNull(existingRecord.balance),
         status,
         accountSourceId,
@@ -1155,14 +1232,14 @@ export function assertPaymentNotDeleted(
 
 function setsDeleted(body: Record<string, unknown>): boolean {
   return [body.visibilityState, body.visibility_state, body.vis_state].some(
-    (v) => v === 1 || v === "1",
+    (v) => v === 1 || v === "1" || Number(v) === 1,
   );
 }
 
 export const remove = defineOp({
   access: "session",
   input: ResourceRefInput,
-  run: (ctx, input) => removeResource(ctx, writableResource(input.resource), input.sourceId),
+  run: (ctx, input) => removeResource(ctx, writableResource(ctx, "DELETE", input), input.sourceId),
 });
 
 async function removeResource(
@@ -1219,21 +1296,39 @@ export const ResourceActionInput = z.object({
   body: JsonObject,
 });
 
+/** Actions that work on whatever record the URL names, and only on that record. */
+const ON_ITS_OWN_RECORD = "*";
+
 /**
- * Actions that only make sense on one kind of record. The role check runs against the URL's
- * resource, so without this an action could be sent through any URL the role may use (say,
- * convert_to_invoice through /api/resources/timeEntries/...).
+ * The resources each action runs on. The role check runs against the URL's resource, so an action
+ * must never be sent through another resource's URL (say, convert_to_invoice through
+ * /api/resources/timeEntries/..., or stop_timer through /api/resources/services/...): the
+ * repository would look the id up in the action's own table. Every action in KNOWN_ACTIONS has an
+ * entry (a test checks), and any other resource is refused. `*` is for actions that read and change
+ * only the URL's own record (archive, restore, duplicate).
  */
-const ACTION_RESOURCES: Record<string, readonly string[]> = {
+export const ACTION_RESOURCES: Record<string, readonly string[]> = {
+  // Documents the app emails, as POST /api/emails/send does for them.
+  send_by_email: ["invoices", "estimates", "creditNotes"],
+  share_link: ["invoices", "estimates"],
+  mark_sent: ["invoices", "estimates"],
   accept: ["estimates"],
   decline: ["estimates"],
   convert_to_invoice: ["estimates"],
   convert_to_project: ["estimates"],
+  duplicate: [ON_ITS_OWN_RECORD],
+  archive: [ON_ITS_OWN_RECORD],
+  restore: [ON_ITS_OWN_RECORD],
+  undelete: [ON_ITS_OWN_RECORD],
   apply_credit: ["invoices", "creditNotes"],
   refund_credit: ["creditNotes"],
   delete_refund: ["creditNotes"],
+  start_timer: ["timeEntries"],
+  stop_timer: ["timeEntries"],
+  mark_billed: ["timeEntries"],
   generate_invoice: ["timeEntries", "projects", "retainers"],
   unbilled_summary: ["timeEntries"],
+  resolve_duplicate: ["expenses"],
   generate_now: ["recurringProfiles"],
   invoice_excess: ["retainers"],
   mark_unbilled: ["timeEntries"],
@@ -1242,6 +1337,12 @@ const ACTION_RESOURCES: Record<string, readonly string[]> = {
   link_bill: ["billPayments"],
   keep_supplier_credit: ["billPayments"],
 };
+
+/** Whether `action` may run on a record of `resource` (false for actions without an entry). */
+export function actionRunsOn(action: string, resource: string): boolean {
+  const on = ACTION_RESOURCES[action];
+  return Boolean(on && (on.includes(ON_ITS_OWN_RECORD) || on.includes(resource)));
+}
 
 /** Every action executeResourceAction implements. Anything else is a 400, never a silent "success". */
 export const KNOWN_ACTIONS = new Set([
@@ -1280,6 +1381,13 @@ export const KNOWN_ACTIONS = new Set([
   "keep_supplier_credit",
 ]);
 
+/** The email type send_by_email sends for each document (as POST /api/emails/send names them). */
+const EMAIL_ENTITY_TYPES: Record<string, string> = {
+  invoices: "invoice",
+  estimates: "estimate",
+  creditNotes: "credit_note",
+};
+
 /** Actions that bring back a deleted or archived record. */
 const RESTORE_ACTIONS = new Set(["restore", "undelete"]);
 
@@ -1305,11 +1413,10 @@ export const action = defineOp({
   access: "session",
   input: ResourceActionInput,
   run: async (ctx, input) => {
-    const resource = writableResource(input.resource);
+    const resource = writableResource(ctx, "POST", input);
     if (!KNOWN_ACTIONS.has(input.action))
       throw new OpError(400, `Unknown action '${input.action}'`);
-    const allowedOn = ACTION_RESOURCES[input.action];
-    if (allowedOn && !allowedOn.includes(resource)) {
+    if (!actionRunsOn(input.action, resource)) {
       throw new OpError(400, `The ${input.action} action isn't available for ${resource}`);
     }
     // A project manager invoices the projects they manage without the Invoices permission.
@@ -1380,6 +1487,12 @@ export const action = defineOp({
     ) {
       // Starting a timer with the id "new" creates a new running entry: the same rules as a create.
       body = scopeWriteBody(ctx, resource, body);
+    } else if (
+      input.action === "stop_timer" &&
+      resource === "timeEntries" &&
+      input.sourceId === "new"
+    ) {
+      // Stopping the signed-in user's own active timer without naming its id (#695).
     } else if (
       input.action === "generate_invoice" &&
       resource === "timeEntries" &&
@@ -1463,6 +1576,18 @@ export const action = defineOp({
           details,
         );
       }
+    }
+    if (input.action === "send_by_email") {
+      // The same checks as POST /api/emails/send: the hourly limit, the document's module and
+      // Create Invoices, and Client Access on the client it's sent to.
+      // Read as the repository reads it (a number is an id too).
+      const clientSourceId =
+        body.clientSourceId == null ? null : String(body.clientSourceId).trim() || null;
+      assertMaySendEmail(ctx, {
+        entityType: EMAIL_ENTITY_TYPES[resource] ?? null,
+        entitySourceId: input.sourceId,
+        clientSourceId,
+      });
     }
     // Lock Date: actions that change a transaction in the locked period (sending a draft into the
     // books, bringing a deleted one back) are refused like an edit.

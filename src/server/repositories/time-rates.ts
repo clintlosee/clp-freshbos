@@ -30,7 +30,13 @@ import type { TimeInvoiceEntry } from "../../shared/time-invoice-lines";
 import type { TimeInvoiceFormat } from "../../shared/time-entry-times";
 import type { EntryRate } from "../../shared/time-rates";
 import { loadReportBusinessInfo } from "./business-info";
-import { lineAmountIn, toThousandths } from "../../shared/money";
+import {
+  currencyMinor,
+  lineAmountIn,
+  moneyDecimals,
+  moneyScale,
+  toThousandths,
+} from "../../shared/money";
 import { entryCurrencyResolver, memberRateBook } from "./project-member-rates";
 
 export type RateEntry = {
@@ -165,8 +171,13 @@ export function invoicedValueByEntry(db: DatabaseClient): Map<string, number> {
       .map((r) => [r.id, n(r.d)]),
   );
   const out = new Map<string, number>();
+  const base = loadReportBusinessInfo(db).baseCurrency;
   const rows = db
-    .select({ amount: invoiceLines.amount, entries: invoiceLines.modernTimeEntriesJson })
+    .select({
+      amount: invoiceLines.amount,
+      entries: invoiceLines.modernTimeEntriesJson,
+      currency: invoices.currencyCode,
+    })
     .from(invoiceLines)
     .innerJoin(invoices, sql`${invoices.sourceId} = ${invoiceLines.invoiceSourceId}`)
     .where(
@@ -176,18 +187,24 @@ export function invoicedValueByEntry(db: DatabaseClient): Map<string, number> {
   for (const r of rows) {
     const ids = lineTimeEntryIds(r.entries);
     if (ids.length === 0) continue;
-    const amountCents = Math.round(n(r.amount) * 100);
+    // Split in the currency's own minor units (#975): fils for a three-decimal currency, whole
+    // yen for a whole-unit one, else cents.
+    const code = r.currency || base;
+    const decimals = moneyDecimals(code);
+    const amountUnits = Math.round(
+      currencyMinor(r.amount ?? 0, code) / 10 ** (moneyScale(code) - decimals),
+    );
     const total = ids.reduce((s, id) => s + (seconds.get(id) ?? 0), 0);
-    let left = amountCents;
+    let left = amountUnits;
     ids.forEach((id, i) => {
       const share =
         i === ids.length - 1
           ? left
           : total > 0
-            ? Math.round((amountCents * (seconds.get(id) ?? 0)) / total)
-            : Math.round(amountCents / ids.length);
+            ? Math.round((amountUnits * (seconds.get(id) ?? 0)) / total)
+            : Math.round(amountUnits / ids.length);
       left -= share;
-      out.set(id, (out.get(id) ?? 0) + share / 100);
+      out.set(id, (out.get(id) ?? 0) + share / 10 ** decimals);
     });
   }
   return out;
@@ -527,7 +544,8 @@ export function projectServiceAmounts(
     }
   }
   const invoiced = invoicedValueByEntry(db);
-  const billedCents = new Map<string, number>();
+  // In thousandths, so a three-decimal currency (KWD) keeps the fils invoicedValueByEntry gives.
+  const billedMinor = new Map<string, number>();
   for (const te of db
     .select({
       sourceId: timeEntries.sourceId,
@@ -541,8 +559,8 @@ export function projectServiceAmounts(
     const value = invoiced.get(te.sourceId);
     if (value === undefined) continue;
     const key = te.serviceSourceId ?? "";
-    billedCents.set(key, (billedCents.get(key) ?? 0) + Math.round(value * 100));
+    billedMinor.set(key, (billedMinor.get(key) ?? 0) + toThousandths(value));
   }
-  for (const [key, cents] of billedCents) entry(key).billedAmount = cents / 100;
+  for (const [key, minor] of billedMinor) entry(key).billedAmount = minor / 1000;
   return out;
 }

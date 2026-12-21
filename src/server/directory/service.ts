@@ -13,6 +13,7 @@
  * Every method takes and returns plain data (Workers RPC copies it), and none calls back into a
  * business: the business Durable Object drives every exchange.
  */
+import { createHash } from "node:crypto";
 import type { DatabaseClient, SqliteDatabase } from "../../db/d1-adapter";
 import { authFor, authSecret, forgetAuthInstances, handleAuthRequest } from "../auth/handler";
 import type { AuthStoreDeps, SerializedRequest, SerializedResponse } from "../auth/handler";
@@ -112,6 +113,19 @@ export type AuthEvent = { type: string; source: string; payload: Record<string, 
 
 const nowIso = () => new Date().toISOString();
 
+/** An emailed invite's note: the address, and whose mail sent it (older notes: the address only). */
+function parseSentNote(value: string | null): { email: string; by: string | null } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as { email?: unknown; by?: unknown };
+    if (parsed && typeof parsed.email === "string")
+      return { email: parsed.email, by: typeof parsed.by === "string" ? parsed.by : null };
+  } catch {
+    // An address noted by an older version.
+  }
+  return { email: value, by: null };
+}
+
 /** A stored resource list: JSON array or space-separated URLs. */
 function parseResourceList(value: string | null): string[] {
   if (!value) return [];
@@ -123,6 +137,51 @@ function parseResourceList(value: string | null): string[] {
     // space-separated
   }
   return value.split(/\s+/).filter(Boolean);
+}
+
+/** SHA-256 base64url (unpadded), matching Better Auth's default stored OAuth token hash. */
+function hashOAuthToken(token: string): string {
+  return createHash("sha256").update(token).digest("base64url");
+}
+
+/** Extracts refresh_token grant fields from a serialized /api/auth/oauth2/token POST body. */
+function parseRefreshTokenRequest(
+  request: SerializedRequest,
+): { refreshToken: string; resources: string[] } | null {
+  if (request.method !== "POST" || !request.body) return null;
+  let pathname: string;
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    return null;
+  }
+  if (pathname !== "/api/auth/oauth2/token") return null;
+  const contentType =
+    request.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1]?.toLowerCase() ??
+    "";
+  if (contentType.includes("application/json")) {
+    try {
+      const parsed = JSON.parse(request.body) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || parsed.grant_type !== "refresh_token")
+        return null;
+      const refreshToken = typeof parsed.refresh_token === "string" ? parsed.refresh_token : "";
+      if (!refreshToken) return null;
+      const rawRes = parsed.resource;
+      const resources = Array.isArray(rawRes)
+        ? rawRes.filter((v): v is string => typeof v === "string" && v.length > 0)
+        : typeof rawRes === "string" && rawRes
+          ? [rawRes]
+          : [];
+      return { refreshToken, resources };
+    } catch {
+      return null;
+    }
+  }
+  const form = new URLSearchParams(request.body);
+  if (form.get("grant_type") !== "refresh_token") return null;
+  const refreshToken = form.get("refresh_token") ?? "";
+  if (!refreshToken) return null;
+  return { refreshToken, resources: form.getAll("resource").filter(Boolean) };
 }
 
 /** Business ids are opaque: `biz_` and 10 random hex characters. */
@@ -286,6 +345,18 @@ export class DirectoryService {
   }
 
   /**
+   * Makes the person an active member, as addMembers does, but leaves a pending invitation as it is
+   * (and adds no membership at all for someone the business has only invited).
+   */
+  private addMemberUnlessInvited(businessId: string, userId: string, roleLabel: string | null) {
+    const row = this.sqlite
+      .prepare("SELECT status FROM business_memberships WHERE user_id = ? AND business_id = ?")
+      .get(userId, businessId) as { status?: string } | undefined;
+    if (row?.status === "invited") return;
+    this.addMembers(businessId, [userId], roleLabel);
+  }
+
+  /**
    * A session or token made in the business after the copy (an old Worker version during the
    * deploy): its rows are copied in like the rest, with its member's membership.
    */
@@ -392,8 +463,26 @@ export class DirectoryService {
   /**
    * The member's role in the business changed (or they were suspended, archived or deleted: null),
    * recorded in the same operation, so "Owner of at least one business" is always current.
+   * When `reactivate` is true (restoring a suspended or archived member to Active), their
+   * membership status flips from 'inactive' back to 'active' (leaving pending invitations alone).
    */
-  setMembershipRole(businessId: string, userId: string, roleLabel: string | null): void {
+  setMembershipRole(
+    businessId: string,
+    userId: string,
+    roleLabel: string | null,
+    reactivate = false,
+  ): void {
+    if (reactivate) {
+      this.sqlite
+        .prepare(
+          `UPDATE business_memberships
+           SET role_label = ?,
+               status = CASE WHEN status = 'inactive' THEN 'active' ELSE status END
+           WHERE user_id = ? AND business_id = ?`,
+        )
+        .run(roleLabel, userId, businessId);
+      return;
+    }
     this.sqlite
       .prepare(
         "UPDATE business_memberships SET role_label = ? WHERE user_id = ? AND business_id = ?",
@@ -409,12 +498,14 @@ export class DirectoryService {
     if (row?.status !== "invited") return row?.status === "active";
     // Joining another business needs a sign-in email the person proved they receive mail at: a
     // business that made the login (and maybe saw its invite link) can't use it to join others.
-    if (!this.isEmailVerified(userId)) return "verify_email";
+    // Only an address this business or the install confirmed counts (see email_confirmations).
+    if (!this.isEmailVerified(userId, businessId)) return "verify_email";
     this.sqlite
       .prepare(
         "UPDATE business_memberships SET status = 'active', last_used_at = ? WHERE user_id = ? AND business_id = ?",
       )
       .run(nowIso(), userId, businessId);
+    this.revokeBusinessInviteToken(businessId, userId);
     return true;
   }
 
@@ -427,6 +518,7 @@ export class DirectoryService {
     this.sqlite
       .prepare("DELETE FROM business_memberships WHERE user_id = ? AND business_id = ?")
       .run(userId, businessId);
+    this.revokeBusinessInviteToken(businessId, userId);
     return true;
   }
 
@@ -661,11 +753,16 @@ export class DirectoryService {
       .prepare("DELETE FROM business_memberships WHERE user_id = ? AND business_id = ?")
       .run(userId, businessId);
     this.revokeApiTokens(businessId, userId);
-    this.sqlite.prepare("DELETE FROM auth_tokens WHERE user_source_id = ?").run(userId);
+    this.revokeBusinessInviteToken(businessId, userId);
+    const activeElsewhere = this.sqlite
+      .prepare("SELECT 1 AS x FROM business_memberships WHERE user_id = ? AND status = 'active'")
+      .get(userId);
+    if (!activeElsewhere) this.revokeSessions(userId);
     const others = this.sqlite
       .prepare("SELECT COUNT(*) AS n FROM business_memberships WHERE user_id = ?")
       .get(userId) as { n: number };
     if (Number(others.n) > 0) return;
+    this.sqlite.prepare("DELETE FROM auth_tokens WHERE user_source_id = ?").run(userId);
     for (const table of ["oauth_access_token", "oauth_refresh_token", "oauth_consent"])
       this.sqlite.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(userId);
     this.sqlite.prepare("UPDATE oauth_client SET user_id = NULL WHERE user_id = ?").run(userId);
@@ -674,13 +771,19 @@ export class DirectoryService {
 
   /**
    * The member was suspended, archived or deleted in this business (#814): their personal access
-   * tokens and connected apps for it stop now. Their sign-in is shared with their other businesses,
-   * so it stays (this business refuses them by their member status). With no other business left
-   * to use, their sessions go too, as before.
+   * tokens and connected apps for it stop now, and their membership here becomes inactive. Their
+   * sign-in is shared with their other businesses, so it stays while another active business
+   * remains. With no other active business left, their sessions go too.
    */
   cutAccess(businessId: string, userId: string): void {
+    this.sqlite
+      .prepare(
+        "UPDATE business_memberships SET status = 'inactive' WHERE user_id = ? AND business_id = ? AND status = 'active'",
+      )
+      .run(userId, businessId);
     this.revokeApiTokens(businessId, userId);
     this.disconnectAllApps(businessId, userId);
+    this.revokeBusinessInviteToken(businessId, userId);
     const elsewhere = this.sqlite
       .prepare(
         "SELECT 1 AS x FROM business_memberships WHERE user_id = ? AND business_id != ? AND status = 'active'",
@@ -738,9 +841,9 @@ export class DirectoryService {
         endpoint,
       );
       if (!grant) return none;
-      if (!this.isMember(businessId, grant.userSourceId)) return { ...none, notMember: true };
       // Connected to this business, and not disconnected here since.
       if (!this.hasGrant(businessId, grant.userSourceId, grant.clientId)) return none;
+      if (!this.isMember(businessId, grant.userSourceId)) return { ...none, notMember: true };
       markAppUsed(this.sqlite, grant.userSourceId, grant.clientId);
       const client = this.sqlite
         .prepare("SELECT name FROM oauth_client WHERE client_id = ?")
@@ -784,7 +887,9 @@ export class DirectoryService {
     profile: IdentityProfile,
     userAgent: string | null,
   ): { token: string; signed: string } {
-    this.ensureMember(businessId, userId, profile);
+    // A session never accepts an invitation: only acceptInvitation (or signing in, signIn) does.
+    this.ensureLogin(businessId, userId, profile);
+    this.addMemberUnlessInvited(businessId, userId, profile.roleLabel ?? null);
     const { token } = createSession(this.sqlite, userId, userAgent);
     return { token, signed: signSessionToken(token, this.secret()) };
   }
@@ -834,6 +939,7 @@ export class DirectoryService {
       };
     if (!response.ok) return { ok: false, twoFactorRequired: false, cookies: [] };
     this.addMembers(businessId, [userId], profile.roleLabel ?? null);
+    this.revokeBusinessInviteToken(businessId, userId);
     const body = (await response.json().catch(() => ({}))) as { twoFactorRedirect?: boolean };
     return {
       ok: true,
@@ -871,44 +977,115 @@ export class DirectoryService {
     userId: string,
     profile: IdentityProfile,
     password: string,
-    opts: { revokeSessions: boolean; keepToken?: string | null },
+    opts: { revokeSessions: boolean; keepToken?: string | null; join?: boolean },
   ): void {
-    this.ensureMember(businessId, userId, profile);
+    // Setting a password never accepts an invitation (a reset link opened in a business the person
+    // is only invited to): only an invite link for a new login (`join`) or acceptInvitation does.
+    this.ensureLogin(businessId, userId, profile);
+    if (opts.join) this.addMembers(businessId, [userId], profile.roleLabel ?? null);
+    else this.addMemberUnlessInvited(businessId, userId, profile.roleLabel ?? null);
     setCredentialHash(this.sqlite, userId, hashPassword(password));
     if (opts.revokeSessions) revokeUserSessions(this.sqlite, userId, opts.keepToken ?? null);
     // The password came from an emailed invite link (consumeUserToken): its address is confirmed.
-    const emailed = this.takeMeta(`invite-confirms:${userId}`);
-    if (emailed && this.loginEmailOf(userId) === emailed) this.markEmailVerified(userId, emailed);
+    const emailed = parseSentNote(this.takeMeta(`invite-confirms:${userId}`));
+    if (emailed && this.loginEmailOf(userId) === emailed.email)
+      this.markEmailVerified(userId, emailed.email, emailed.by);
   }
 
   revokeSessions(userId: string, exceptToken: string | null = null): void {
     revokeUserSessions(this.sqlite, userId, exceptToken);
   }
 
-  createUserToken(userId: string, purpose: TokenPurpose): { token: string; expiresAt: string } {
+  /**
+   * A reset or invite link. `sentBy`: whose mail it is emailed through (a business id, or
+   * "install"), noted so that using it confirms the address for that sender only.
+   * `businessId`: for invite tokens, scopes the link to one inviting business so concurrent
+   * invitations from different businesses do not overwrite each other or probe other businesses.
+   */
+  createUserToken(
+    userId: string,
+    purpose: TokenPurpose,
+    sentBy: string | null = null,
+    businessId: string | null = null,
+  ): { token: string; expiresAt: string } {
+    if (purpose === "invite" && businessId) {
+      this.revokeBusinessInviteToken(businessId, userId);
+      const { token, expiresAt } = createUserToken(this.sqlite, userId, purpose, false);
+      const hash = sha256Hex(token);
+      setMeta(this.sqlite, `invite-token:${businessId}:${userId}`, hash);
+      setMeta(this.sqlite, `invite-business:${hash}`, businessId);
+      if (sentBy) setMeta(this.sqlite, `link-sent-by:${hash}`, sentBy);
+      return { token, expiresAt: expiresAt.toISOString() };
+    }
     const { token, expiresAt } = createUserToken(this.sqlite, userId, purpose);
+    if (sentBy) setMeta(this.sqlite, `link-sent-by:${sha256Hex(token)}`, sentBy);
     return { token, expiresAt: expiresAt.toISOString() };
   }
 
   peekUserToken(token: string) {
-    return peekUserToken(this.sqlite, token);
+    const found = peekUserToken(this.sqlite, token);
+    if (!found) return null;
+    const businessId =
+      found.purpose === "invite"
+        ? getMeta(this.sqlite, `invite-business:${sha256Hex(token)}`)
+        : null;
+    return { ...found, businessId };
   }
 
-  /** Cancels every invite and password link the person has open (an invitee's email was corrected). */
-  revokeUserTokens(userId: string): void {
-    this.sqlite.prepare("DELETE FROM auth_tokens WHERE user_source_id = ?").run(userId);
+  /** Revokes the single pending invite token for one `(businessId, userId)` pair, if any. */
+  private revokeBusinessInviteToken(businessId: string, userId: string): void {
+    const hash = this.takeMeta(`invite-token:${businessId}:${userId}`);
+    if (!hash) return;
+    this.sqlite.prepare("DELETE FROM auth_tokens WHERE token_hash = ?").run(hash);
+    this.takeMeta(`invite-business:${hash}`);
+    this.takeMeta(`invite-emailed:${hash}`);
+    this.takeMeta(`link-sent-by:${hash}`);
+  }
+
+  /** Cancels open invite/reset links (an invitee's email was corrected). */
+  revokeUserTokens(userId: string, businessId: string | null = null): void {
+    if (businessId) this.revokeBusinessInviteToken(businessId, userId);
+    if (!businessId || !this.hasEstablishedLogin(businessId, userId))
+      this.sqlite.prepare("DELETE FROM auth_tokens WHERE user_source_id = ?").run(userId);
   }
 
   /**
    * An invite link was emailed to `email` (noted only when the email went out: a link the inviter
    * was shown, to pass on, proves nothing). Using it then proves the person gets mail there (#831).
    */
-  noteInviteEmailed(token: string, email: string): void {
+  noteInviteEmailed(token: string, email: string, sentBy: string): void {
     const hash = sha256Hex(token);
     const live = this.sqlite
       .prepare("SELECT 1 AS x FROM auth_tokens WHERE token_hash = ? AND purpose = 'invite'")
       .get(hash);
-    if (live) setMeta(this.sqlite, `invite-emailed:${hash}`, email.trim().toLowerCase());
+    if (live)
+      setMeta(
+        this.sqlite,
+        `invite-emailed:${hash}`,
+        JSON.stringify({ email: email.trim().toLowerCase(), by: sentBy }),
+      );
+  }
+
+  /**
+   * For an existing login signing in via an emailed invite link: if `token` is a live invite token
+   * for this `(businessId, userId)` that was emailed to their current sign-in address through this
+   * business's or the install's mail, consume it and mark their address confirmed for that sender.
+   * Copy-link fallbacks were never noted as emailed, so they return false without confirming.
+   */
+  confirmEmailedInvite(businessId: string, userId: string, token: string): boolean {
+    const peeked = this.peekUserToken(token);
+    if (!peeked || peeked.purpose !== "invite" || peeked.userSourceId !== userId) return false;
+    if (peeked.businessId && peeked.businessId !== businessId) return false;
+    const hash = sha256Hex(token);
+    const emailed = parseSentNote(getMeta(this.sqlite, `invite-emailed:${hash}`));
+    if (!emailed) return false;
+    if (emailed.by !== businessId && emailed.by !== "install") return false;
+    if (this.loginEmailOf(userId) !== emailed.email) return false;
+    const consumed = this.consumeUserToken(token);
+    if (!consumed) return false;
+    this.takeMeta(`invite-confirms:${userId}`);
+    this.markEmailVerified(userId, emailed.email, emailed.by);
+    return true;
   }
 
   /** Takes a note made by noteInviteEmailed or consumeUserToken (it's used once). */
@@ -921,13 +1098,28 @@ export class DirectoryService {
   consumeUserToken(token: string) {
     const hash = token ? sha256Hex(token) : "";
     const consumed = consumeUserToken(this.sqlite, token);
-    // A reset link is emailed to the sign-in address only: using it proves the person gets mail there.
-    if (consumed?.purpose === "reset") this.markEmailVerified(consumed.userSourceId);
+    if (!consumed) return null;
+    const businessId = hash ? this.takeMeta(`invite-business:${hash}`) : null;
+    if (
+      businessId &&
+      getMeta(this.sqlite, `invite-token:${businessId}:${consumed.userSourceId}`) === hash
+    ) {
+      this.takeMeta(`invite-token:${businessId}:${consumed.userSourceId}`);
+    }
+    const sentBy = hash ? this.takeMeta(`link-sent-by:${hash}`) : null;
+    // A reset link is emailed to the sign-in address only: using it proves the person gets mail
+    // there, as far as the mail it went through can tell.
+    if (consumed.purpose === "reset")
+      this.markEmailVerified(
+        consumed.userSourceId,
+        this.loginEmailOf(consumed.userSourceId),
+        sentBy,
+      );
     // So does an emailed invite link, once its password is set (setPassword makes the login).
     const emailed = hash ? this.takeMeta(`invite-emailed:${hash}`) : null;
-    if (consumed?.purpose === "invite" && emailed)
+    if (consumed.purpose === "invite" && emailed)
       setMeta(this.sqlite, `invite-confirms:${consumed.userSourceId}`, emailed);
-    return consumed;
+    return { ...consumed, businessId };
   }
 
   /**
@@ -948,10 +1140,22 @@ export class DirectoryService {
     resetDurableRateLimit(this.sqlite, key);
   }
 
-  /** Whether the person's current sign-in email is one they proved they receive mail at. */
-  isEmailVerified(userId: string): boolean {
+  /**
+   * Whether the person's current sign-in email is one they proved they receive mail at. With
+   * `businessId`: proved through that business's mail or the install's (email_confirmations), the
+   * only proof that counts for joining it.
+   */
+  isEmailVerified(userId: string, businessId?: string | null): boolean {
     const email = this.loginEmailOf(userId);
     if (!email) return false;
+    if (businessId)
+      return Boolean(
+        this.sqlite
+          .prepare(
+            "SELECT 1 AS x FROM email_confirmations WHERE user_id = ? AND email = ? AND confirmed_by IN (?, 'install')",
+          )
+          .get(userId, email, businessId),
+      );
     return Boolean(
       this.sqlite
         .prepare("SELECT 1 AS x FROM email_verifications WHERE user_id = ? AND email = ?")
@@ -959,20 +1163,27 @@ export class DirectoryService {
     );
   }
 
-  private markEmailVerified(userId: string, email = this.loginEmailOf(userId)): void {
+  /** `by`: whose mail carried the link (a business id or "install"); null when unknown. */
+  private markEmailVerified(userId: string, email: string | null, by: string | null): void {
     if (!email || email.endsWith("@users.invalid")) return;
     this.sqlite
       .prepare(
         "INSERT OR IGNORE INTO email_verifications (user_id, email, verified_at) VALUES (?, ?, ?)",
       )
       .run(userId, email, nowIso());
+    if (by)
+      this.sqlite
+        .prepare(
+          "INSERT OR IGNORE INTO email_confirmations (user_id, email, confirmed_by, confirmed_at) VALUES (?, ?, ?, ?)",
+        )
+        .run(userId, email, by, nowIso());
   }
 
   /**
    * A link to prove the person receives mail at their sign-in email: the token, and the address to
    * email it to. Null without a real sign-in email.
    */
-  startEmailVerification(userId: string): { token: string; email: string } | null {
+  startEmailVerification(userId: string, sentBy: string): { token: string; email: string } | null {
     const email = this.loginEmailOf(userId);
     if (!email || email.endsWith("@users.invalid")) return null;
     this.sqlite
@@ -981,9 +1192,15 @@ export class DirectoryService {
     const token = randomToken(32);
     this.sqlite
       .prepare(
-        "INSERT INTO email_verification_tokens (token_hash, user_id, email, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO email_verification_tokens (token_hash, user_id, email, expires_at, sent_by) VALUES (?, ?, ?, ?, ?)",
       )
-      .run(sha256Hex(token), userId, email, new Date(Date.now() + 60 * 60 * 1000).toISOString());
+      .run(
+        sha256Hex(token),
+        userId,
+        email,
+        new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        sentBy,
+      );
     return { token, email };
   }
 
@@ -993,14 +1210,16 @@ export class DirectoryService {
     const hash = sha256Hex(token);
     const row = this.sqlite
       .prepare(
-        "SELECT user_id, email, expires_at FROM email_verification_tokens WHERE token_hash = ?",
+        "SELECT user_id, email, expires_at, sent_by FROM email_verification_tokens WHERE token_hash = ?",
       )
-      .get(hash) as { user_id: string; email: string; expires_at: string } | undefined;
+      .get(hash) as
+      | { user_id: string; email: string; expires_at: string; sent_by: string | null }
+      | undefined;
     this.sqlite.prepare("DELETE FROM email_verification_tokens WHERE token_hash = ?").run(hash);
     if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
     // Only for the address the link was sent to.
     if (this.loginEmailOf(row.user_id) !== row.email) return null;
-    this.markEmailVerified(row.user_id, row.email);
+    this.markEmailVerified(row.user_id, row.email, row.sent_by);
     return { userId: row.user_id };
   }
 
@@ -1012,6 +1231,7 @@ export class DirectoryService {
   startEmailChange(
     userId: string,
     newEmail: string,
+    sentBy: string,
   ): { token: string; oldEmail: string; newEmail: string } | null {
     const oldEmail = this.loginEmailOf(userId);
     const email = newEmail.trim().toLowerCase();
@@ -1024,9 +1244,15 @@ export class DirectoryService {
     const token = randomToken(32);
     this.sqlite
       .prepare(
-        "INSERT INTO email_change_tokens (token_hash, user_id, new_email, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO email_change_tokens (token_hash, user_id, new_email, expires_at, sent_by) VALUES (?, ?, ?, ?, ?)",
       )
-      .run(sha256Hex(token), userId, email, new Date(Date.now() + 60 * 60 * 1000).toISOString());
+      .run(
+        sha256Hex(token),
+        userId,
+        email,
+        new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        sentBy,
+      );
     return { token, oldEmail, newEmail: email };
   }
 
@@ -1039,9 +1265,11 @@ export class DirectoryService {
     const hash = sha256Hex(token);
     const row = this.sqlite
       .prepare(
-        "SELECT user_id, new_email, expires_at FROM email_change_tokens WHERE token_hash = ?",
+        "SELECT user_id, new_email, expires_at, sent_by FROM email_change_tokens WHERE token_hash = ?",
       )
-      .get(hash) as { user_id: string; new_email: string; expires_at: string } | undefined;
+      .get(hash) as
+      | { user_id: string; new_email: string; expires_at: string; sent_by: string | null }
+      | undefined;
     this.sqlite.prepare("DELETE FROM email_change_tokens WHERE token_hash = ?").run(hash);
     if (!row || Date.parse(row.expires_at) <= Date.now()) return null;
     const oldEmail = this.loginEmailOf(row.user_id);
@@ -1054,7 +1282,7 @@ export class DirectoryService {
       .prepare("UPDATE auth_user SET email = ?, email_verified = 1, updated_at = ? WHERE id = ?")
       .run(row.new_email, Date.now(), row.user_id);
     this.sqlite.prepare("DELETE FROM email_change_tokens WHERE user_id = ?").run(row.user_id);
-    this.markEmailVerified(row.user_id, row.new_email);
+    this.markEmailVerified(row.user_id, row.new_email, row.sent_by);
     return { userId: row.user_id, oldEmail, newEmail: row.new_email };
   }
 
@@ -1125,7 +1353,7 @@ export class DirectoryService {
   /** A token was issued for an MCP endpoint: the app is connected to that business. */
   private recordGrant(userId: string, clientId: string, resource: string): void {
     const businessId = this.businessOfMcpResource(resource);
-    if (!businessId) return;
+    if (!businessId || !this.isMember(businessId, userId)) return;
     this.sqlite
       .prepare(
         "INSERT OR IGNORE INTO mcp_grants (user_id, client_id, business_id, created_at) VALUES (?, ?, ?, ?)",
@@ -1167,11 +1395,9 @@ export class DirectoryService {
     }
     const endpoint = this.mcpPathOf(businessId);
     const now = Date.now();
-    for (const table of ["oauth_access_token", "oauth_refresh_token"]) {
+    for (const table of ["oauth_access_token", "oauth_refresh_token"] as const) {
       const rows = this.sqlite
-        .prepare(
-          `SELECT id, resources FROM ${table} WHERE user_id = ? AND client_id = ? AND revoked IS NULL`,
-        )
+        .prepare(`SELECT id, resources FROM ${table} WHERE user_id = ? AND client_id = ?`)
         .all(userId, clientId) as Array<{ id: string; resources: string | null }>;
       for (const row of rows) {
         const forHere = parseResourceList(row.resources).some((uri) => {
@@ -1181,8 +1407,22 @@ export class DirectoryService {
             return false;
           }
         });
-        if (forHere)
-          this.sqlite.prepare(`UPDATE ${table} SET revoked = ? WHERE id = ?`).run(now, row.id);
+        if (!forHere) continue;
+        if (table === "oauth_refresh_token") {
+          this.sqlite
+            .prepare(
+              `UPDATE oauth_refresh_token
+               SET revoked = COALESCE(revoked, ?),
+                   rotation_replay_response = NULL,
+                   rotation_replay_expires_at = NULL
+               WHERE id = ?`,
+            )
+            .run(now, row.id);
+        } else {
+          this.sqlite
+            .prepare("UPDATE oauth_access_token SET revoked = COALESCE(revoked, ?) WHERE id = ?")
+            .run(now, row.id);
+        }
       }
     }
   }
@@ -1199,23 +1439,209 @@ export class DirectoryService {
 
   /** Disconnects every app of the member in this business. Returns how many. */
   disconnectAllApps(businessId: string, userId: string): number {
-    const clientIds = (
+    const endpoint = this.mcpPathOf(businessId);
+    const clientIds = new Set(
+      (
+        this.sqlite
+          .prepare("SELECT client_id FROM mcp_grants WHERE user_id = ? AND business_id = ?")
+          .all(userId, businessId) as Array<{ client_id: string }>
+      ).map((r) => r.client_id),
+    );
+    const otherGrants = new Set(
+      (
+        this.sqlite
+          .prepare("SELECT client_id FROM mcp_grants WHERE user_id = ? AND business_id != ?")
+          .all(userId, businessId) as Array<{ client_id: string }>
+      ).map((r) => r.client_id),
+    );
+    const hasOtherActive = Boolean(
       this.sqlite
-        .prepare("SELECT client_id FROM mcp_grants WHERE user_id = ? AND business_id = ?")
-        .all(userId, businessId) as Array<{ client_id: string }>
-    ).map((r) => r.client_id);
+        .prepare(
+          "SELECT 1 AS x FROM business_memberships WHERE user_id = ? AND business_id != ? AND status = 'active'",
+        )
+        .get(userId, businessId),
+    );
+    for (const table of ["oauth_consent", "oauth_refresh_token", "oauth_access_token"] as const) {
+      const rows = this.sqlite
+        .prepare(`SELECT client_id, resources FROM ${table} WHERE user_id = ?`)
+        .all(userId) as Array<{ client_id: string; resources: string | null }>;
+      for (const row of rows) {
+        if (clientIds.has(row.client_id)) continue;
+        const matchesHere = parseResourceList(row.resources).some((uri) => {
+          try {
+            return new URL(uri).pathname.replace(/\/$/, "") === endpoint;
+          } catch {
+            return false;
+          }
+        });
+        if (matchesHere || (!otherGrants.has(row.client_id) && !hasOtherActive))
+          clientIds.add(row.client_id);
+      }
+    }
     for (const clientId of clientIds) this.disconnectHere(businessId, userId, clientId);
-    return clientIds.length;
+    return clientIds.size;
+  }
+
+  /**
+   * What still reaches the person's account besides browser sessions, in every business: personal
+   * access tokens and connected apps, each with the businesses it reaches (a password reset's
+   * review, src/server/ops/access-review.ts).
+   */
+  accessEverywhere(userId: string): {
+    tokens: Array<ApiTokenRecord & { businessId: string | null; businessName: string }>;
+    apps: Array<ConnectedApp & { businessNames: string[] }>;
+  } {
+    const nameOf = (id: string | null) =>
+      id
+        ? ((
+            this.sqlite.prepare("SELECT name FROM businesses WHERE id = ?").get(id) as
+              | { name?: string }
+              | undefined
+          )?.name ?? "")
+        : "";
+    const tokens = listApiTokens(this.sqlite, userId).map((t) => {
+      const row = this.sqlite
+        .prepare("SELECT business_id FROM auth_api_tokens WHERE id = ?")
+        .get(t.id) as { business_id?: string | null } | undefined;
+      const businessId = row?.business_id ?? null;
+      return { ...t, businessId, businessName: nameOf(businessId) };
+    });
+    const apps = listConnectedAppsIn(this.sqlite, userId).map((app) => {
+      const ids = (
+        this.sqlite
+          .prepare("SELECT business_id FROM mcp_grants WHERE user_id = ? AND client_id = ?")
+          .all(userId, app.clientId) as Array<{ business_id: string }>
+      ).map((r) => r.business_id);
+      return { ...app, businessNames: ids.map(nameOf).filter(Boolean) };
+    });
+    return { tokens, apps };
+  }
+
+  /** Revokes every personal access token and disconnects every app of the person, in every business. */
+  revokeAccessEverywhere(userId: string): { tokens: number; apps: number } {
+    const tokens = listApiTokens(this.sqlite, userId).length;
+    this.sqlite
+      .prepare(
+        "UPDATE auth_api_tokens SET revoked_at = ? WHERE user_source_id = ? AND revoked_at IS NULL",
+      )
+      .run(nowIso(), userId);
+    const apps = listConnectedAppsIn(this.sqlite, userId);
+    for (const app of apps) {
+      this.sqlite
+        .prepare("DELETE FROM mcp_grants WHERE user_id = ? AND client_id = ?")
+        .run(userId, app.clientId);
+      disconnectAppIn(this.sqlite, userId, app.clientId);
+    }
+    return { tokens, apps: apps.length };
+  }
+
+  /** Asks the person, in whichever business they open next, to review what still has access. */
+  markAccessReview(userId: string): void {
+    setMeta(this.sqlite, `access-review:${userId}`, nowIso());
+  }
+
+  /** When the review was asked for, or null. */
+  accessReviewSince(userId: string): string | null {
+    return getMeta(this.sqlite, `access-review:${userId}`);
+  }
+
+  clearAccessReview(userId: string): void {
+    this.sqlite.prepare("DELETE FROM app_meta WHERE key = ?").run(`access-review:${userId}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // Whose mail may carry links that act on a login (src/server/services/account-mail.ts)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Where the person belongs, as far as account emails go: whether the login is this business's
+   * alone (an active member here, of no other business, and invited nowhere else), whether they
+   * are an Owner here, and another business they own (the one used last), if any.
+   */
+  accountMailFacts(
+    businessId: string,
+    userId: string,
+  ): { onlyHere: boolean; ownerHere: boolean; ownerOf: string | null } {
+    const rows = this.listBusinessesOf(userId);
+    const here = rows.find((b) => b.businessId === businessId);
+    const others = rows.filter((b) => b.businessId !== businessId);
+    const owned = others
+      .filter((b) => b.status === "active" && b.roleLabel === "Owner")
+      .sort((a, b) => String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? "")));
+    return {
+      onlyHere: others.length === 0 && (!here || here.status === "active"),
+      ownerHere: here?.status === "active" && here.roleLabel === "Owner",
+      ownerOf: owned[0]?.businessId ?? null,
+    };
   }
 
   // -------------------------------------------------------------------------
   // Better Auth over HTTP (two-factor, OAuth, discovery)
   // -------------------------------------------------------------------------
 
+  /**
+   * Refuses OAuth refresh_token grants when the member is no longer active or their app grant for
+   * the target business has been revoked. Returns a 400 invalid_grant response when refused, or
+   * null to let Better Auth proceed.
+   */
+  private refuseInactiveRefresh(
+    request: SerializedRequest,
+    opts?: { businessId: string; inactiveUserIds: string[] },
+  ): SerializedResponse | null {
+    const parsed = parseRefreshTokenRequest(request);
+    if (!parsed) return null;
+    const row = this.sqlite
+      .prepare("SELECT user_id, client_id, resources FROM oauth_refresh_token WHERE token = ?")
+      .get(hashOAuthToken(parsed.refreshToken)) as
+      | { user_id: string; client_id: string; resources: string | null }
+      | undefined;
+    if (!row) return null;
+    const inactiveHere = new Set(opts?.inactiveUserIds ?? []);
+    const isActiveIn = (businessId: string) =>
+      this.isMember(businessId, row.user_id) &&
+      !(opts?.businessId === businessId && inactiveHere.has(row.user_id));
+    const targetResources = parsed.resources.length
+      ? parsed.resources
+      : parseResourceList(row.resources);
+    const businessIds = targetResources
+      .map((uri) => this.businessOfMcpResource(uri))
+      .filter((id): id is string => Boolean(id));
+    let allowed: boolean;
+    if (businessIds.length > 0) {
+      allowed = businessIds.every(
+        (businessId) =>
+          isActiveIn(businessId) && this.hasGrant(businessId, row.user_id, row.client_id),
+      );
+    } else {
+      const activeBusinesses = (
+        this.sqlite
+          .prepare(
+            "SELECT business_id FROM business_memberships WHERE user_id = ? AND status = 'active'",
+          )
+          .all(row.user_id) as Array<{ business_id: string }>
+      ).filter((b) => !(opts?.businessId === b.business_id && inactiveHere.has(row.user_id)));
+      const hasConsent = Boolean(
+        this.sqlite
+          .prepare("SELECT 1 AS x FROM oauth_consent WHERE user_id = ? AND client_id = ?")
+          .get(row.user_id, row.client_id),
+      );
+      allowed = activeBusinesses.length > 0 && hasConsent;
+    }
+    if (allowed) return null;
+    return {
+      status: 400,
+      headers: [["content-type", "application/json"]],
+      body: JSON.stringify({ error: "invalid_grant", error_description: "invalid refresh token" }),
+    };
+  }
+
   /** Runs a Better Auth request. Returns its response and the audit events to record. */
   async authRequest(
     request: SerializedRequest,
+    opts?: { businessId: string; inactiveUserIds: string[] },
   ): Promise<{ response: SerializedResponse; events: AuthEvent[] }> {
+    const refused = this.refuseInactiveRefresh(request, opts);
+    if (refused) return { response: refused, events: [] };
     const events: AuthEvent[] = [];
     const response = await handleAuthRequest(
       {
@@ -1378,6 +1804,15 @@ export class DirectoryService {
   meta(key: string): string | null {
     return getMeta(this.sqlite, key);
   }
+
+  /** Cached security-releases feed shared across businesses on this install (#955). */
+  getSecurityAlertsCache(): string | null {
+    return getMeta(this.sqlite, "security_alerts_cache");
+  }
+
+  setSecurityAlertsCache(value: string): void {
+    setMeta(this.sqlite, "security_alerts_cache", value);
+  }
 }
 
 /** The methods a business may call (Workers RPC: `FreshbosDirectoryDO.invoke`). */
@@ -1394,6 +1829,7 @@ export const DIRECTORY_METHODS = [
   "findUserByEmail",
   "nameOf",
   "noteInviteEmailed",
+  "confirmEmailedInvite",
   "loginEmailOf",
   "hasEstablishedLogin",
   "listBusinessesOf",
@@ -1436,10 +1872,18 @@ export const DIRECTORY_METHODS = [
   "listConnectedApps",
   "disconnectConsent",
   "disconnectAllApps",
+  "accessEverywhere",
+  "revokeAccessEverywhere",
+  "markAccessReview",
+  "accessReviewSince",
+  "clearAccessReview",
+  "accountMailFacts",
   "authRequest",
   "verifyTwoFactorCode",
   "exportMembers",
   "replaceMembers",
+  "getSecurityAlertsCache",
+  "setSecurityAlertsCache",
 ] as const satisfies ReadonlyArray<keyof DirectoryService>;
 export type DirectoryMethod = (typeof DIRECTORY_METHODS)[number];
 

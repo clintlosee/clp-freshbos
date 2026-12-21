@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import type { ListServerQuery } from "../components/kit";
 import { LinkedAgreements } from "../components/linked-agreements";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams } from "@tanstack/react-router";
+import { useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import type { ListUrlState } from "../components/kit/list-url-state";
 import { useEmailRequest } from "../lib/email-request";
 import {
   Archive,
@@ -29,6 +30,7 @@ import {
   apiSend,
   clientNameMap,
   emailGreetingName,
+  invalidateFinancialViews,
   useCreateResource,
   useResource,
   useResourceList,
@@ -176,12 +178,22 @@ function useEstimatesPage(params: EstimateListParams, table: ListServerQuery | n
     enabled: table !== null,
     queryFn: () =>
       apiGet<{ data: EstimatesPageData }>(estimatesListUrl(params, table)).then((r) => r.data),
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, previousQuery) => {
+      const prevParams = previousQuery?.queryKey?.[3] as EstimateListParams | undefined;
+      return prevParams?.view === params.view ? previous : undefined;
+    },
   });
 }
 
 export function EstimatesPage() {
   const navigate = useNavigate();
+  const urlSearch = useSearch({ from: "/estimates" });
+  const setUrlSearch = (next: ListUrlState) =>
+    navigate({
+      to: "/estimates",
+      search: next,
+      replace: true,
+    });
   // "Quotes" for an English (UK) account (#514).
   const w = useEstimateWording();
   const qc = useQueryClient();
@@ -266,6 +278,7 @@ export function EstimatesPage() {
       );
       qc.invalidateQueries({ queryKey: ["resources", "estimates"] });
       qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
+      void invalidateFinancialViews(qc);
       toast(w(`Converted Estimate ${e.estimateNumber ?? e.sourceId} to Invoice`), "success");
       const newInvId = res?.data?.sourceId;
       if (newInvId) {
@@ -277,6 +290,7 @@ export function EstimatesPage() {
     run(async () => {
       await postResourceAction("estimates", e.sourceId, "accept", staffAcceptBody);
       qc.invalidateQueries({ queryKey: ["resources", "estimates"] });
+      void invalidateFinancialViews(qc);
       toast(w(`Estimate ${e.estimateNumber ?? e.sourceId} marked as Accepted`), "success");
     }, w("Couldn't mark the estimate as accepted"));
 
@@ -603,7 +617,7 @@ export function EstimatesPage() {
             rows={pageData?.rows ?? []}
             columns={columns}
             rowKey={(e) => e.sourceId}
-            loading={estimatesPage.isLoading}
+            loading={tableQuery === null || estimatesPage.isLoading}
             loadError={estimatesPage.data ? undefined : estimatesPage.error}
             onRetry={() => void estimatesPage.refetch()}
             server={{
@@ -615,6 +629,10 @@ export function EstimatesPage() {
                 apiGet<{ data: { rows: EstimateRow[] } }>(
                   estimatesListUrl(listFilters, tableQuery, { all: true }),
                 ).then((r) => r.data.rows),
+            }}
+            urlState={{
+              values: urlSearch,
+              onChange: (next) => void setUrlSearch(next),
             }}
             emptyMessage={hiddenView ? w(`No ${hiddenView} estimates or proposals.`) : undefined}
             onRowClick={(e) =>
@@ -944,6 +962,7 @@ export function EstimateDetailPage() {
     qc.invalidateQueries({ queryKey: ["resource", "estimates", estimateId] });
     qc.invalidateQueries({ queryKey: ["resources", "estimates"] });
     qc.invalidateQueries({ queryKey: ["resources", "auditLogs"] });
+    void invalidateFinancialViews(qc);
   };
 
   const setStatus = (status: string, label: string) =>
@@ -1005,6 +1024,7 @@ export function EstimateDetailPage() {
       );
       qc.invalidateQueries({ queryKey: ["resources", "estimates"] });
       qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
+      void invalidateFinancialViews(qc);
       toast(w("Estimate converted to invoice"), "success");
       const id = res?.data?.sourceId;
       if (id) {
@@ -1089,7 +1109,7 @@ export function EstimateDetailPage() {
   };
 
   return (
-    <div style={{ maxWidth: 960, margin: "0 auto" }}>
+    <div className="doc-view" style={{ maxWidth: 960, margin: "0 auto" }}>
       {/* Back Link */}
       <div style={{ marginBottom: 8 }}>
         <button
