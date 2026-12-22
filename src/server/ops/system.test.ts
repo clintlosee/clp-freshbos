@@ -122,7 +122,9 @@ describe("update links", () => {
     });
     const upstream = new URL(REPO_URL).pathname.slice(1);
     expect(updateLinks({ FRESHBOS_REPOSITORY: upstream })).toBeNull();
-    // Only owner/name: never a URL (which could hold a token).
-    expect(updateLinks({ FRESHBOS_REPOSITORY: "https://github.com/jane/freshbos" })).toBeNull();
+    // Only owner/name: a URL is ignored, same as leaving FRESHBOS_REPOSITORY unset.
+    expect(updateLinks({ FRESHBOS_REPOSITORY: "https://github.com/jane/freshbos" })).toEqual(
+      updateLinks({}),
+    );
   });
 });
