@@ -8,6 +8,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
+  Replace,
   Trash2,
   Check,
   CheckCircle2,
@@ -78,15 +79,28 @@ import { fromMinor, toMinor } from "../../shared/business";
 import {
   currencyMinor,
   formatCurrencyMinor,
+  moneyText,
   roundMinorToCurrency,
+  settleAmountText,
   storedMoney,
 } from "../../shared/money";
 import {
   canonicalUncategorized,
-  foldUncategorized,
   isUncategorizedName,
   UNCATEGORIZED_LABEL,
 } from "../../shared/uncategorized";
+import {
+  COGS_GROUP,
+  FRESHBOOKS_EXPENSE_CATEGORIES,
+  groupExpenseCategories,
+  OPERATING_EXPENSES_GROUP,
+} from "../../shared/expense-categories";
+import type { ExpenseCategoryItem } from "../../shared/expense-categories";
+import {
+  ExpenseCategoryPicker,
+  normalizeExpenseCategoryRows,
+} from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
 import { splitExpenseTotal } from "../../shared/expense-tax";
 import { invalidDateMessage, isRealIsoDate } from "../../shared/iso-date";
 import { compoundTaxLookup } from "../../shared/document-math";
@@ -316,12 +330,24 @@ function expCurrency(e: ExpenseRow): string {
   return String(e.currency_code || e.currencyCode || defaultCurrency());
 }
 
+function expCategoryId(e: ExpenseRow): string {
+  return String(e.category_source_id ?? e.categorySourceId ?? parseRaw(e).categoryid ?? "");
+}
+
 function expCategoryName(e: ExpenseRow, catMap: Map<string, string>): string {
   const raw = parseRaw(e);
-  const cid = String(e.category_source_id ?? e.categorySourceId ?? raw.categoryid ?? "");
-  const name = String(e.category_name || raw.category_name || catMap.get(cid) || "");
+  const name = String(e.category_name || raw.category_name || catMap.get(expCategoryId(e)) || "");
   // Every Uncategorized category, and none, is one "Uncategorized Expenses" (#430).
   return !name || isUncategorizedName(name) ? UNCATEGORIZED_LABEL : name;
+}
+
+/** What a category's icon depends on besides its name: "Other Expenses" is in both groups. */
+function categoryIconProps(items: ExpenseCategoryItem[], id: string) {
+  const item = items.find((c) => c.id === id);
+  return {
+    isCogs: item?.isCogs,
+    parentCategory: items.find((c) => c.id === item?.parentSourceId)?.name,
+  };
 }
 
 function expTaxAmount(e: ExpenseRow): number {
@@ -395,56 +421,6 @@ function formatBytes(bytes: number | null | undefined): string {
   return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function categoryAccentColor(category: string): string {
-  const c = category.toLowerCase();
-  if (
-    c.includes("subscription") ||
-    c.includes("software") ||
-    c.includes("hosting") ||
-    c.includes("online")
-  )
-    return "var(--blue)";
-  if (
-    c.includes("meal") ||
-    c.includes("entertainment") ||
-    c.includes("food") ||
-    c.includes("coffee")
-  )
-    return "#f97316";
-  if (
-    c.includes("hardware") ||
-    c.includes("equipment") ||
-    c.includes("office") ||
-    c.includes("supplies")
-  )
-    return "#0d9488";
-  if (
-    c.includes("shipping") ||
-    c.includes("postage") ||
-    c.includes("courier") ||
-    c.includes("delivery")
-  )
-    return "#eab308";
-  if (
-    c.includes("car") ||
-    c.includes("truck") ||
-    c.includes("gas") ||
-    c.includes("travel") ||
-    c.includes("vehicle")
-  )
-    return "#6366f1";
-  if (
-    c.includes("rent") ||
-    c.includes("utilities") ||
-    c.includes("phone") ||
-    c.includes("internet")
-  )
-    return "#8b5cf6";
-  if (c.includes("fee") || c.includes("bank") || c.includes("stripe") || c.includes("accounting"))
-    return "#ec4899";
-  return "var(--blue)";
-}
-
 /** Add days to a YYYY-MM-DD date without timezone drift. */
 function addDaysISO(iso: string, days: number): string {
   const [y, m, d] = iso.split("-").map(Number);
@@ -512,23 +488,6 @@ interface DuplicateGroup {
   reasons: string[];
   items: ExpenseRow[];
 }
-
-/** Generic starter categories offered (never auto-created) when the user has none. */
-const STARTER_EXPENSE_CATEGORIES = [
-  "Advertising & Marketing",
-  "Bank & Payment Fees",
-  "Contractors",
-  "Equipment",
-  "Insurance",
-  "Meals",
-  "Office Supplies",
-  "Professional Services",
-  "Rent",
-  "Software & Subscriptions",
-  "Telephone & Internet",
-  "Travel",
-  "Utilities",
-] as const;
 
 // ─── 1. EXPENSES PAGE (/expenses) ──────────────────────────
 
@@ -648,7 +607,9 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
   // never every expense of large books.
   const [expensesTable, setExpensesTable] = useState<ListServerQuery | null>(null);
   const deleteExpenseItem = useDeleteExpenseItem();
-  const categoriesQuery = useResourceList<GenericRow>("expenseCategories");
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories", undefined, {
+    list: { includeArchived: true },
+  });
   const projectsQuery = useResourceList<GenericRow>("projects");
   const taxesQuery = useResourceList<GenericRow & { name?: string | null; amount?: string | null }>(
     "taxes",
@@ -703,7 +664,8 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
   );
   const canPayBills = useCanRequest()("POST", "/api/resources/billPayments");
   const [newCategoryName, setNewCategoryName] = useState("");
-  const createCategory = useCreateResource("expenseCategories");
+  const [newCategoryParent, setNewCategoryParent] = useState("");
+  const createCategory = useCreateResource<{ sourceId?: string }>("expenseCategories");
   const today = useToday();
   const baseCurrency = useBaseCurrency();
 
@@ -816,30 +778,24 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
     return m;
   }, [categoriesQuery.data]);
 
-  const categoryOptions = useMemo(() => {
-    const list: Array<{ id: string; name: string }> = [];
-    const seen = new Set<string>();
-    for (const c of categoriesQuery.data ?? []) {
-      const raw = parseRaw(c);
-      const id = String(c.sourceId ?? raw.categoryid ?? raw.id ?? "");
-      const name = String(c.title ?? raw.category ?? raw.name ?? "");
-      // Only real categories with real IDs: never use a name as an ID.
-      if (id && name && !seen.has(name)) {
-        seen.add(name);
-        list.push({ id, name });
-      }
-    }
-    return list.sort((a, b) => a.name.localeCompare(b.name));
-  }, [categoriesQuery.data]);
-  // Pickers list Uncategorized Expenses once (#430): the blank choice stands for every category
-  // named Uncategorized.
-  const pickerCategories = useMemo(
+  const allCategoryItems = useMemo(
+    () => normalizeExpenseCategoryRows(categoriesQuery.data),
+    [categoriesQuery.data],
+  );
+  const categoryOptions = useMemo(
+    () => allCategoryItems.filter((c) => Number(c.visibilityState ?? 0) === 0),
+    [allCategoryItems],
+  );
+  const filterCategoryCount = useMemo(
     () =>
-      foldUncategorized(
-        categoryOptions,
-        (c) => c.name,
-        (c) => c.id,
-      ),
+      groupExpenseCategories(categoryOptions, {
+        uncategorizedMode: "label",
+      }).flat.length,
+    [categoryOptions],
+  );
+  const topLevelCategoryParents = useMemo(
+    () =>
+      categoryOptions.filter((c) => !c.parentSourceId).sort((a, b) => a.name.localeCompare(b.name)),
     [categoryOptions],
   );
 
@@ -1243,7 +1199,10 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         return (
           <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
             <div style={{ marginTop: 2 }}>
-              <CategoryIcon category={cat} />
+              <CategoryIcon
+                category={cat}
+                {...categoryIconProps(allCategoryItems, expCategoryId(e))}
+              />
             </div>
             <div style={{ minWidth: 0 }}>
               <div className="ui-cell-primary">
@@ -1494,19 +1453,18 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       {/* Recently Updated 4 Sawtooth Receipt Cards */}
       {recentExpenses.length > 0 && (
         <RecentCardsSection title="Recently Updated" storageKey="fb-recent-expenses-v2" allowHide>
-          {recentExpenses.map((e, idx) => {
+          {recentExpenses.map((e) => {
             const cat = expCategoryName(e, categoryMap);
             return (
               <RecentReceiptCard
                 key={expId(e)}
-                index={idx}
                 category={cat}
+                {...categoryIconProps(allCategoryItems, expCategoryId(e))}
                 merchant={String(e.vendor ?? "Unknown Merchant")}
                 date={formatDate(e.date)}
                 amountFormatted={moneyWithCode(e.amount, expCurrency(e))}
                 taxFormatted={expTaxLabel(e)}
                 hasReceipt={expHasReceipt(e)}
-                accentColor={categoryAccentColor(cat)}
                 onClick={() => setActiveExpenseId(expId(e))}
               />
             );
@@ -1579,24 +1537,16 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
 
             <div className="field">
               <label htmlFor="inline-expense-category">Category</label>
-              <select
+              <ExpenseCategoryPicker
                 id="inline-expense-category"
-                className="select"
+                categories={categoryOptions}
                 value={newCategorySourceId}
-                onChange={(e) => {
-                  setNewCategorySourceId(e.target.value);
-                  setNewCategoryLabel(
-                    categoryOptions.find((c) => c.id === e.target.value)?.name ?? "",
-                  );
+                onChange={(val, picked) => {
+                  setNewCategorySourceId(val);
+                  setNewCategoryLabel(picked?.label ?? "");
                 }}
-              >
-                <option value="">{UNCATEGORIZED_LABEL}</option>
-                {pickerCategories.items.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+                placeholder={UNCATEGORIZED_LABEL}
+              />
               <NewExpenseCategory
                 categories={categoriesQuery.data ?? []}
                 onCreated={(id, name) => {
@@ -1673,8 +1623,14 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   // Tax-inclusive: tax = amount * rate / (100 + rate). Pre-tax: tax = amount * rate / 100.
                   // In the currency's minor units: fils for KWD (#601).
                   const divisor = newTaxInclusive ? 100 + t.percent : 100;
-                  return formatCurrencyMinor(
-                    Math.round((currencyMinor(amt, taxCurrency) * t.percent) / divisor),
+                  return moneyText(
+                    formatCurrencyMinor(
+                      roundMinorToCurrency(
+                        Math.round((currencyMinor(amt, taxCurrency) * t.percent) / divisor),
+                        taxCurrency,
+                      ),
+                      taxCurrency,
+                    ),
                     taxCurrency,
                   );
                 })()}
@@ -1864,7 +1820,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         quickAddTitle="New Expense"
         dashedAddRow={
           !showInlineNew
-            ? { label: "+ New Expense", onClick: () => setShowInlineNew(true) }
+            ? { label: "New Expense", onClick: () => setShowInlineNew(true) }
             : undefined
         }
         noticeBanner={
@@ -2069,23 +2025,19 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
             </div>
             <div className="field">
               <label htmlFor="expense-filter-category">Category</label>
-              <select
+              <ExpenseCategoryPicker
                 id="expense-filter-category"
-                className="select"
+                categories={categoryOptions}
                 value={filterCategory}
-                onChange={(e) => {
-                  setFilterCategory(e.target.value);
+                matchByName
+                uncategorizedMode="label"
+                leadingOption={{ value: "", label: `All Categories (${filterCategoryCount})` }}
+                placeholder={`All Categories (${filterCategoryCount})`}
+                onChange={(val) => {
+                  setFilterCategory(val);
                   setFilterExact(false);
                 }}
-              >
-                <option value="">All Categories ({pickerCategories.items.length + 1})</option>
-                <option value={UNCATEGORIZED_LABEL}>{UNCATEGORIZED_LABEL}</option>
-                {pickerCategories.items.map((c) => (
-                  <option key={c.id} value={c.name}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              />
             </div>
 
             <div className="field">
@@ -2299,7 +2251,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         <ExpenseDetailReceiptDrawer
           sourceId={activeExpenseId}
           fallbackRow={filteredRows.find((r) => expId(r) === activeExpenseId)}
-          categoryOptions={categoryOptions}
+          categoryOptions={allCategoryItems}
           projects={projectsQuery.data ?? []}
           onClose={() => {
             setActiveExpenseId(null);
@@ -2362,20 +2314,65 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
             </button>
           }
         >
-          <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
             <input
               className="input"
+              style={{ flex: "1 1 200px" }}
               placeholder="Create a custom expense category..."
               value={newCategoryName}
               onChange={(e) => setNewCategoryName(e.target.value)}
             />
+            <select
+              className="select"
+              style={{ flex: "1 1 200px" }}
+              aria-label="Category group or parent"
+              value={newCategoryParent}
+              onChange={(e) => setNewCategoryParent(e.target.value)}
+            >
+              <option value="">Top-level ({OPERATING_EXPENSES_GROUP})</option>
+              <option value="__cogs__">Top-level ({COGS_GROUP})</option>
+              {topLevelCategoryParents.some((p) => !p.isCogs) && (
+                <optgroup label={OPERATING_EXPENSES_GROUP}>
+                  {topLevelCategoryParents
+                    .filter((p) => !p.isCogs)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Subcategory of {p.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+              {topLevelCategoryParents.some((p) => p.isCogs) && (
+                <optgroup label={COGS_GROUP}>
+                  {topLevelCategoryParents
+                    .filter((p) => p.isCogs)
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Subcategory of {p.name}
+                      </option>
+                    ))}
+                </optgroup>
+              )}
+            </select>
             <button
               type="button"
               className="btn primary"
               disabled={!newCategoryName.trim() || createCategory.isPending}
               onClick={async () => {
                 const name = newCategoryName.trim();
-                if (categoryOptions.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
+                const isTopCogs = newCategoryParent === "__cogs__";
+                const parentId = newCategoryParent && !isTopCogs ? newCategoryParent : null;
+                const parentRow = parentId
+                  ? topLevelCategoryParents.find((p) => p.id === parentId)
+                  : undefined;
+                const isCogs = isTopCogs || Boolean(parentRow?.isCogs);
+                if (
+                  allCategoryItems.some((c) => {
+                    if (c.name.toLowerCase() !== name.toLowerCase()) return false;
+                    if (parentId) return (c.parentSourceId ?? null) === parentId;
+                    return !c.parentSourceId && Boolean(c.isCogs) === isCogs;
+                  })
+                ) {
                   toast(`"${name}" already exists`, "error");
                   return;
                 }
@@ -2384,8 +2381,11 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                     title: name,
                     category: name,
                     status: "active",
+                    isCogs,
+                    ...(parentId ? { parentSourceId: parentId } : {}),
                   });
                   setNewCategoryName("");
+                  setNewCategoryParent("");
                   toast("Category created", "success");
                 } catch (err) {
                   toast(`Could not create category: ${(err as Error).message}`, "error");
@@ -2417,14 +2417,27 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                 disabled={createCategory.isPending}
                 onClick={async () => {
                   let created = 0;
-                  for (const name of STARTER_EXPENSE_CATEGORIES) {
+                  for (const main of FRESHBOOKS_EXPENSE_CATEGORIES) {
                     try {
-                      await createCategory.mutateAsync({
-                        title: name,
-                        category: name,
+                      const res = await createCategory.mutateAsync({
+                        title: main.category,
+                        category: main.category,
+                        isCogs: main.isCogs,
                         status: "active",
                       });
                       created++;
+                      const parentId = res?.data?.sourceId;
+                      if (!parentId) continue;
+                      for (const sub of main.subcategories) {
+                        await createCategory.mutateAsync({
+                          title: sub,
+                          category: sub,
+                          parentSourceId: parentId,
+                          isCogs: main.isCogs,
+                          status: "active",
+                        });
+                        created++;
+                      }
                     } catch (err) {
                       toast(
                         `Added ${created} categories, then failed: ${(err as Error).message}`,
@@ -2533,7 +2546,7 @@ function ExpenseDetailReceiptDrawer({
 }: {
   sourceId: string;
   fallbackRow?: ExpenseRow;
-  categoryOptions: Array<{ id: string; name: string }>;
+  categoryOptions: ExpenseCategoryItem[];
   projects: GenericRow[];
   onClose: () => void;
 }) {
@@ -2554,17 +2567,24 @@ function ExpenseDetailReceiptDrawer({
   const [currency, setCurrency] = useState(expCurrency(exp));
   const [notes, setNotes] = useState(String(exp.notes ?? ""));
   const [categorySourceId, setCategorySourceId] = useState(String(exp.category_source_id ?? ""));
-  // One "Uncategorized Expenses" choice (#430): an expense in an Uncategorized category keeps it.
-  const pickerCategories = useMemo(
-    () =>
-      foldUncategorized(
-        categoryOptions,
-        (c) => c.name,
-        (c) => c.id,
-        String(exp.category_source_id ?? ""),
-      ),
-    [categoryOptions, exp.category_source_id],
-  );
+  // Include the expense's own category from `detail.category` if it wasn't in `categoryOptions` yet.
+  const drawerCategories = useMemo(() => {
+    const id = String(exp.category_source_id ?? "");
+    const rawCat = detail?.category as Record<string, unknown> | undefined;
+    const name = String(rawCat?.category ?? rawCat?.title ?? "");
+    if (!id || !name || categoryOptions.some((c) => c.id === id)) return categoryOptions;
+    return [
+      ...categoryOptions,
+      {
+        id,
+        name,
+        parentSourceId: rawCat?.parent_source_id ? String(rawCat.parent_source_id) : null,
+        isCogs: Boolean(rawCat?.is_cogs),
+        visibilityState: Number(rawCat?.visibility_state ?? 0),
+      },
+    ];
+  }, [categoryOptions, exp.category_source_id, detail?.category]);
+  const currentCatName = drawerCategories.find((c) => c.id === categorySourceId)?.name;
   const [clientSourceId, setClientSourceId] = useState(String(exp.client_source_id ?? ""));
   const [projectSourceId, setProjectSourceId] = useState(String(exp.project_source_id ?? ""));
   const [isPersonal, setIsPersonal] = useState(Boolean(exp.is_personal ?? exp.isPersonal));
@@ -2782,19 +2802,26 @@ function ExpenseDetailReceiptDrawer({
             alignItems: "center",
             justifyContent: "space-between",
             flexWrap: "wrap",
-            rowGap: 12,
+            gap: "12px 8px",
             padding: "16px 24px",
             borderBottom: "1px solid var(--border)",
             background: "var(--surface-subtle)",
           }}
         >
-          <div style={{ flex: "1 1 220px", display: "flex", alignItems: "center", gap: 12 }}>
+          <div
+            style={{
+              flex: "1 1 160px",
+              minWidth: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+            }}
+          >
             <CategoryIcon
-              category={String(
-                detail?.category?.title ?? exp.category_name ?? "Uncategorized Expenses",
-              )}
+              category={String(currentCatName ?? exp.category_name ?? "Uncategorized Expenses")}
+              {...categoryIconProps(drawerCategories, categorySourceId)}
             />
-            <div>
+            <div style={{ minWidth: 0 }}>
               <h2
                 style={{
                   margin: 0,
@@ -2812,58 +2839,58 @@ function ExpenseDetailReceiptDrawer({
             </div>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={async () => {
-                const isHidden = Number(exp.visibility_state ?? 0) !== 0;
-                try {
-                  await updateExpense.mutateAsync({
-                    sourceId,
-                    patch: { visibilityState: isHidden ? 0 : 2 },
-                  });
-                  toast(
-                    isHidden
-                      ? "Expense restored"
-                      : "Expense archived. Find it under View Archived Expenses.",
-                    "success",
-                  );
-                  onClose();
-                } catch (err) {
-                  toast(
-                    `Could not ${isHidden ? "restore" : "archive"} expense: ${(err as Error).message}`,
-                    "error",
-                  );
-                }
-              }}
-            >
-              <Archive size={14} />{" "}
-              {Number(exp.visibility_state ?? 0) !== 0 ? "Restore" : "Archive"}
-            </button>
-            {Number(exp.visibility_state ?? 0) !== 1 && (
+          <div className="expense-detail-actions">
+            <Dropdown label="More Actions">
               <button
                 type="button"
-                className="btn danger"
                 onClick={async () => {
-                  if (
-                    !window.confirm(
-                      "Delete this expense? It leaves your lists and reports. You can restore it from the deleted expenses list.",
-                    )
-                  )
-                    return;
+                  const isHidden = Number(exp.visibility_state ?? 0) !== 0;
                   try {
-                    await deleteExpense.mutateAsync(sourceId);
-                    toast("Expense deleted", "success");
+                    await updateExpense.mutateAsync({
+                      sourceId,
+                      patch: { visibilityState: isHidden ? 0 : 2 },
+                    });
+                    toast(
+                      isHidden
+                        ? "Expense restored"
+                        : "Expense archived. Find it under View Archived Expenses.",
+                      "success",
+                    );
                     onClose();
                   } catch (err) {
-                    toast(`Could not delete expense: ${(err as Error).message}`, "error");
+                    toast(
+                      `Could not ${isHidden ? "restore" : "archive"} expense: ${(err as Error).message}`,
+                      "error",
+                    );
                   }
                 }}
               >
-                <Trash2 size={14} /> Delete
+                <Archive size={14} />{" "}
+                {Number(exp.visibility_state ?? 0) !== 0 ? "Restore" : "Archive"}
               </button>
-            )}
+              {Number(exp.visibility_state ?? 0) !== 1 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (
+                      !window.confirm(
+                        "Delete this expense? It leaves your lists and reports. You can restore it from the deleted expenses list.",
+                      )
+                    )
+                      return;
+                    try {
+                      await deleteExpense.mutateAsync(sourceId);
+                      toast("Expense deleted", "success");
+                      onClose();
+                    } catch (err) {
+                      toast(`Could not delete expense: ${(err as Error).message}`, "error");
+                    }
+                  }}
+                >
+                  <Trash2 size={14} /> Delete
+                </button>
+              )}
+            </Dropdown>
             <button
               type="button"
               className="btn primary"
@@ -2872,10 +2899,10 @@ function ExpenseDetailReceiptDrawer({
             >
               <Check size={15} /> {updateExpense.isPending ? "Saving…" : "Save Changes"}
             </button>
-            <button type="button" className="btn ghost" onClick={onClose} aria-label="Close">
-              <X size={18} />
-            </button>
           </div>
+          <button type="button" className="btn ghost" onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
         </div>
 
         {/* Split Body: Left = Editable Expense Fields, Right = Live Receipt Binary Viewer */}
@@ -2909,19 +2936,14 @@ function ExpenseDetailReceiptDrawer({
 
               <div className="field">
                 <label htmlFor={idFor("category")}>Category</label>
-                <select
+                <ExpenseCategoryPicker
                   id={idFor("category")}
-                  className="select"
+                  categories={drawerCategories}
                   value={categorySourceId}
-                  onChange={(e) => setCategorySourceId(e.target.value)}
-                >
-                  <option value={pickerCategories.uncategorizedValue}>{UNCATEGORIZED_LABEL}</option>
-                  {pickerCategories.items.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                  keepHiddenId={String(exp.category_source_id ?? "")}
+                  onChange={(v) => setCategorySourceId(v)}
+                  placeholder={UNCATEGORIZED_LABEL}
+                />
               </div>
             </div>
 
@@ -3084,7 +3106,7 @@ function ExpenseDetailReceiptDrawer({
                   border: "1px solid var(--green-border)",
                   borderRadius: 6,
                   fontSize: 12,
-                  color: "var(--green)",
+                  color: "var(--success)",
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
@@ -3100,7 +3122,6 @@ function ExpenseDetailReceiptDrawer({
                       marginTop: 2,
                       fontFamily: "monospace",
                       fontSize: 11,
-                      opacity: 0.85,
                     }}
                   >
                     SHA-256: {String(primaryAttachment.sha256).slice(0, 24)}…
@@ -3125,16 +3146,26 @@ function ExpenseDetailReceiptDrawer({
                 alignItems: "center",
                 justifyContent: "space-between",
                 flexWrap: "wrap",
-                rowGap: 8,
+                gap: "8px 12px",
                 padding: "10px 16px",
                 background: "#0f172a",
                 color: "#f8fafc",
                 fontSize: 13,
               }}
             >
-              <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                <Paperclip size={15} style={{ color: "#38bdf8" }} />
+              <div
+                style={{
+                  // Beside the buttons, cut to the room there is; on a phone, on a line of its own.
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  minWidth: "min(160px, 100%)",
+                }}
+              >
+                <Paperclip size={15} style={{ color: "#38bdf8", flexShrink: 0 }} />
                 <span
+                  title={previewUrl ? originalFilename : undefined}
                   style={{
                     fontWeight: 600,
                     overflow: "hidden",
@@ -3147,6 +3178,7 @@ function ExpenseDetailReceiptDrawer({
                 {mediaType && (
                   <span
                     style={{
+                      flexShrink: 0,
                       background: "#334155",
                       color: "#e2e8f0",
                       padding: "2px 8px",
@@ -3160,7 +3192,7 @@ function ExpenseDetailReceiptDrawer({
                 )}
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 {!isPdf && previewUrl && (
                   <>
                     <button
@@ -3199,12 +3231,24 @@ function ExpenseDetailReceiptDrawer({
                   type="button"
                   className="btn sm"
                   onClick={() => fileInputRef.current?.click()}
+                  title={previewUrl ? "Replace Receipt" : undefined}
                 >
-                  <Upload size={13} /> {previewUrl ? "Replace Receipt" : "Upload Receipt"}
+                  {previewUrl ? (
+                    <Replace size={14} />
+                  ) : (
+                    <>
+                      <Upload size={14} /> Upload Receipt
+                    </>
+                  )}
                 </button>
                 {previewUrl && (
-                  <button type="button" className="btn sm" onClick={handleRemoveReceipt}>
-                    <Trash2 size={13} /> Remove
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={handleRemoveReceipt}
+                    title="Remove"
+                  >
+                    <Trash2 size={14} />
                   </button>
                 )}
 
@@ -3213,9 +3257,9 @@ function ExpenseDetailReceiptDrawer({
                     href={previewUrl}
                     download={originalFilename || `receipt-${sourceId}`}
                     className="btn sm primary"
-                    style={{ textDecoration: "none" }}
+                    title="Download Original"
                   >
-                    <Download size={13} /> Download Original
+                    <Download size={14} />
                   </a>
                 )}
               </div>
@@ -3226,8 +3270,8 @@ function ExpenseDetailReceiptDrawer({
                 flex: 1,
                 overflow: "auto",
                 display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
+                alignItems: "safe center",
+                justifyContent: "safe center",
                 padding: isPdf ? 0 : 24,
               }}
             >
@@ -3244,25 +3288,20 @@ function ExpenseDetailReceiptDrawer({
                     }}
                   />
                 ) : (
-                  <div
+                  /* zoom, not a transform, in a safely centered box: every part can be scrolled to. */
+                  <img
+                    src={previewUrl}
+                    alt={originalFilename || "Receipt image"}
                     style={{
-                      transform: `scale(${zoom})`,
-                      transformOrigin: "top center",
-                      transition: "transform 0.15s ease",
+                      zoom,
+                      flexShrink: 0,
+                      maxWidth: `${zoom * 100}%`,
+                      maxHeight: "82vh",
+                      borderRadius: 6,
+                      boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
+                      background: "var(--surface)",
                     }}
-                  >
-                    <img
-                      src={previewUrl}
-                      alt={originalFilename || "Receipt image"}
-                      style={{
-                        maxWidth: "100%",
-                        maxHeight: "82vh",
-                        borderRadius: 6,
-                        boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
-                        background: "var(--surface)",
-                      }}
-                    />
-                  </div>
+                  />
                 )
               ) : (
                 <div
@@ -3821,7 +3860,7 @@ function ImportExpensesCsvModal({
       }
     >
       <div className="field">
-        <label>
+        <label htmlFor="expense-import-csv">
           Upload CSV File or Paste Rows (columns: date, vendor, category, amount, currency, notes)
         </label>
         <FileButton
@@ -3839,6 +3878,7 @@ function ImportExpensesCsvModal({
           }}
         />
         <textarea
+          id="expense-import-csv"
           className="textarea"
           rows={7}
           value={csvText}
@@ -3875,11 +3915,8 @@ function ManageCategoryList({
 }) {
   const toast = useToast();
   const all = useResourceList<
-    GenericRow & {
-      category?: string | null;
-      visibilityState?: number | null;
+    RawExpenseCategoryRow & {
       accountSourceId?: string | null;
-      isCogs?: boolean | null;
     }
   >("expenseCategories", undefined, {
     list: { includeArchived: true },
@@ -3891,22 +3928,75 @@ function ManageCategoryList({
   const update = useUpdateResource("expenseCategories");
   const remove = useDeleteResource("expenseCategories");
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
-  const rows = useMemo(
+  type ManagedCategoryRow = {
+    id: string;
+    name: string;
+    hidden: boolean;
+    accountSourceId: string;
+    parentSourceId: string | null;
+    isCogs: boolean;
+    isSubcategory?: boolean;
+    parentName?: string;
+  };
+  const rows: ManagedCategoryRow[] = useMemo(
     () =>
       (all.data ?? [])
-        .map((c) => ({
-          id: c.sourceId,
-          name: String(c.category ?? c.title ?? ""),
-          hidden: Number(c.visibilityState ?? 0) === 2,
-          accountSourceId: String(c.accountSourceId ?? ""),
-          isCogs: Boolean(c.isCogs),
-        }))
+        .map((c) => {
+          const raw = parseRaw(c);
+          const parentRaw = c.parentSourceId ?? raw.parentid ?? null;
+          const parentSourceId =
+            parentRaw !== null && parentRaw !== undefined && String(parentRaw).trim() !== ""
+              ? String(parentRaw).trim()
+              : null;
+          return {
+            id: c.sourceId,
+            name: String(c.category ?? c.title ?? ""),
+            hidden: Number(c.visibilityState ?? 0) === 2,
+            accountSourceId: String(c.accountSourceId ?? ""),
+            parentSourceId,
+            isCogs: Boolean(c.isCogs ?? raw.is_cogs ?? false),
+          };
+        })
         .filter((c) => c.name)
         .sort((a, b) => a.name.localeCompare(b.name)),
     [all.data],
   );
+  const nameById = useMemo(() => new Map(rows.map((r) => [r.id, r.name])), [rows]);
   const shown = rows.filter((c) => !c.hidden);
   const hidden = rows.filter((c) => c.hidden);
+  const shownGroups = useMemo(() => {
+    const shownById = new Map(shown.map((c) => [c.id, c]));
+    const childrenByParent = new Map<string, ManagedCategoryRow[]>();
+    const mains: ManagedCategoryRow[] = [];
+    for (const c of shown) {
+      if (c.parentSourceId && shownById.has(c.parentSourceId)) {
+        const list = childrenByParent.get(c.parentSourceId) ?? [];
+        list.push(c);
+        childrenByParent.set(c.parentSourceId, list);
+      } else {
+        mains.push(c);
+      }
+    }
+    const build = (isCogs: boolean): ManagedCategoryRow[] => {
+      const list: ManagedCategoryRow[] = [];
+      for (const m of mains
+        .filter((c) => c.isCogs === isCogs)
+        .sort((a, b) => a.name.localeCompare(b.name))) {
+        list.push({ ...m, isSubcategory: false });
+        const kids = (childrenByParent.get(m.id) ?? []).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        );
+        for (const k of kids) {
+          list.push({ ...k, isSubcategory: true, parentName: m.name });
+        }
+      }
+      return list;
+    };
+    return [
+      { label: OPERATING_EXPENSES_GROUP, items: build(false) },
+      { label: COGS_GROUP, items: build(true) },
+    ].filter((g) => g.items.length > 0);
+  }, [shown]);
 
   async function save(id: string, body: Record<string, unknown>, done: string) {
     try {
@@ -3919,18 +4009,17 @@ function ManageCategoryList({
     }
   }
 
-  const row = (cat: {
-    id: string;
-    name: string;
-    hidden: boolean;
-    accountSourceId: string;
-    isCogs: boolean;
-  }) => {
+  const row = (cat: ManagedCategoryRow) => {
     const count = usage.get(cat.id) ?? 0;
     const options = cat.isCogs ? cogsAccountOptions : accountOptions;
     const isEditing = editing?.id === cat.id;
+    const hiddenParentName =
+      cat.hidden && cat.parentSourceId ? nameById.get(cat.parentSourceId) : undefined;
     return (
-      <div key={cat.id} className="category-manage-row">
+      <div
+        key={cat.id}
+        className={`category-manage-row ${cat.isSubcategory ? "category-manage-row--sub" : ""}`}
+      >
         {isEditing ? (
           <form
             style={{ display: "flex", gap: 6, flex: 1 }}
@@ -3958,10 +4047,16 @@ function ManageCategoryList({
         ) : (
           <>
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-              <CategoryIcon category={cat.name} />
+              {!cat.isSubcategory && <CategoryIcon category={cat.name} isCogs={cat.isCogs} />}
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text)" }}>
-                  {cat.name}
+                <div
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: cat.isSubcategory ? 400 : 500,
+                    color: "var(--text)",
+                  }}
+                >
+                  {hiddenParentName ? `${hiddenParentName} › ${cat.name}` : cat.name}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   {count === 0 ? "No expenses" : `${count} expense${count === 1 ? "" : "s"}`}
@@ -3993,7 +4088,7 @@ function ManageCategoryList({
                 </select>
               )}
               {!cat.hidden && count > 0 && (
-                <button type="button" className="btn sm ghost" onClick={() => onFilter(cat.name)}>
+                <button type="button" className="btn sm ghost" onClick={() => onFilter(cat.id)}>
                   Filter
                 </button>
               )}
@@ -4060,7 +4155,12 @@ function ManageCategoryList({
   return (
     <div style={{ maxHeight: 420, overflowY: "auto" }}>
       <LockedSettingsNote style={{ marginBottom: 12 }} />
-      <div className="category-manage-grid">{shown.map(row)}</div>
+      {shownGroups.map((group) => (
+        <div key={group.label}>
+          <h4 className="category-manage-group">{group.label}</h4>
+          <div className="category-manage-grid">{group.items.map(row)}</div>
+        </div>
+      ))}
       {hidden.length > 0 && (
         <>
           <h4 style={{ margin: "16px 0 8px", fontSize: 13, color: "var(--text-muted)" }}>
@@ -4196,7 +4296,7 @@ function UploadReceiptToExpenseModal({
   draft,
   onReviewPayment,
 }: {
-  categoryOptions: Array<{ id: string; name: string }>;
+  categoryOptions: ExpenseCategoryItem[];
   onClose: () => void;
   onCreated: () => void;
   inboxItem?: InboxItem;
@@ -4219,22 +4319,15 @@ function UploadReceiptToExpenseModal({
         : "",
   );
   const [category, setCategory] = useState(() => draftText(draft, "categorySourceId"));
-  // One "Uncategorized Expenses" choice (#430): a draft already in an Uncategorized category keeps it.
-  const pickerCategories = useMemo(
-    () =>
-      foldUncategorized(
-        categoryOptions,
-        (c) => c.name,
-        (c) => c.id,
-        draftText(draft, "categorySourceId"),
-      ),
-    [categoryOptions, draft],
-  );
   const [date, setDate] = useState(() => draftText(draft, "date"));
-  const [amount, setAmount] = useState(() => draftText(draft, "amount"));
   const [currency, setCurrency] = useState(
     () => draftText(draft, "currencyCode") || defaultCurrency(),
   );
+  // What was read has two decimals in JPY too ("1100.00"), which a whole-yen field refuses.
+  const [amount, setAmount] = useState(() => {
+    const read = draftText(draft, "amount");
+    return read && settleAmountText(read, currency);
+  });
   const [notes, setNotes] = useState(() => draftText(draft, "notes"));
   const [busy, setBusy] = useState(false);
   // Receipt scanning (Settings → AI): the picked file is uploaded right away and read, and the
@@ -4272,7 +4365,7 @@ function UploadReceiptToExpenseModal({
       const f = res.fields;
       if (f.vendor) setVendor(f.vendor);
       if (f.date) setDate(f.date);
-      if (f.total) setAmount(f.total);
+      if (f.total) setAmount(settleAmountText(f.total, f.currency || currency));
       if (f.currency) setCurrency(f.currency);
       if (res.category && categoryOptions.some((c) => c.id === res.category?.categorySourceId))
         setCategory(res.category.categorySourceId);
@@ -4488,6 +4581,7 @@ function UploadReceiptToExpenseModal({
               you save it.{" "}
               {draft.fileSourceId && !inboxItem ? (
                 <a
+                  className="text-link"
                   href={tabUrl(`/api/files/${encodeURIComponent(draft.fileSourceId)}/content`)}
                   target="_blank"
                   rel="noreferrer"
@@ -4545,8 +4639,9 @@ function UploadReceiptToExpenseModal({
           ) : null}
 
           <div className="field">
-            <label>Merchant *</label>
+            <label htmlFor="receipt-merchant">Merchant *</label>
             <input
+              id="receipt-merchant"
               className="input"
               value={vendor}
               onChange={(e) => setVendor(e.target.value)}
@@ -4556,19 +4651,15 @@ function UploadReceiptToExpenseModal({
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div className="field">
-              <label>Category</label>
-              <select
-                className="select"
+              <label htmlFor="receipt-category">Category</label>
+              <ExpenseCategoryPicker
+                id="receipt-category"
+                categories={categoryOptions}
                 value={category}
-                onChange={(e) => setCategory(e.target.value)}
-              >
-                <option value={pickerCategories.uncategorizedValue}>{UNCATEGORIZED_LABEL}</option>
-                {pickerCategories.items.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+                keepHiddenId={draftText(draft, "categorySourceId")}
+                onChange={(v) => setCategory(v)}
+                placeholder={UNCATEGORIZED_LABEL}
+              />
             </div>
             <div className="field">
               <label>Date</label>
@@ -4589,8 +4680,9 @@ function UploadReceiptToExpenseModal({
               />
             </div>
             <div className="field">
-              <label>Currency</label>
+              <label htmlFor="receipt-currency">Currency</label>
               <select
+                id="receipt-currency"
                 className="select"
                 value={currency}
                 onChange={(e) => setCurrency(e.target.value)}
@@ -4621,8 +4713,9 @@ function UploadReceiptToExpenseModal({
           ) : null}
 
           <div className="field">
-            <label>Notes</label>
+            <label htmlFor="receipt-notes">Notes</label>
             <input
+              id="receipt-notes"
               className="input"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
@@ -6094,16 +6187,18 @@ export function VendorsPage() {
               </Field>
             </div>
             <div className="field">
-              <label>Contact First Name</label>
+              <label htmlFor="vendor-first-name">Contact First Name</label>
               <input
+                id="vendor-first-name"
                 className="input"
                 value={contactFirst}
                 onChange={(e) => setContactFirst(e.target.value)}
               />
             </div>
             <div className="field">
-              <label>Contact Last Name</label>
+              <label htmlFor="vendor-last-name">Contact Last Name</label>
               <input
+                id="vendor-last-name"
                 className="input"
                 value={contactLast}
                 onChange={(e) => setContactLast(e.target.value)}
@@ -6118,20 +6213,27 @@ export function VendorsPage() {
               />
             </Field>
             <div className="field">
-              <label>Phone Number</label>
-              <input className="input" value={phone} onChange={(e) => setPhone(e.target.value)} />
+              <label htmlFor="vendor-phone">Phone Number</label>
+              <input
+                id="vendor-phone"
+                className="input"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Account Number</label>
+              <label htmlFor="vendor-account-number">Account Number</label>
               <input
+                id="vendor-account-number"
                 className="input"
                 value={accountNumber}
                 onChange={(e) => setAccountNumber(e.target.value)}
               />
             </div>
             <div className="field">
-              <label>Website</label>
+              <label htmlFor="vendor-website">Website</label>
               <input
+                id="vendor-website"
                 className="input"
                 placeholder="https://"
                 value={website}
@@ -6353,7 +6455,7 @@ export function UploadsPage() {
   const toast = useToast();
   const qc = useQueryClient();
   const filesQuery = useDownloadedFiles();
-  const categoriesQuery = useResourceList<GenericRow>("expenseCategories");
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories");
 
   const [mediaFilter, setMediaFilter] = useState("");
   const [viewMode, setViewMode] = useState<"table" | "grid">("table");
@@ -6405,14 +6507,10 @@ export function UploadsPage() {
     });
   }, [allFiles, mediaFilter]);
 
-  const categoryOptions = useMemo(() => {
-    const list: Array<{ id: string; name: string }> = [];
-    for (const c of categoriesQuery.data ?? []) {
-      const name = String(c.title ?? "");
-      if (name && c.sourceId) list.push({ id: String(c.sourceId), name });
-    }
-    return list;
-  }, [categoriesQuery.data]);
+  const categoryOptions = useMemo(
+    () => normalizeExpenseCategoryRows(categoriesQuery.data),
+    [categoriesQuery.data],
+  );
 
   const items = useMemo(
     () => inboxItems(allFiles, draftsQuery.data ?? []),
@@ -6554,7 +6652,12 @@ export function UploadsPage() {
           </div>
           <div
             className="ui-cell-sub"
-            style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--green)" }}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              color: "var(--success)",
+            }}
           >
             <CheckCircle2 size={12} />{" "}
             {f.storage_status === "downloaded" ? "Verified Local" : "Stored"}

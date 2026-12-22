@@ -21,6 +21,10 @@ import {
 } from "../lib/api";
 import type { GenericRow } from "../lib/api";
 import { FileButton } from "../components/inputs";
+import { ExpenseCategoryIcon } from "../components/expense-category-icon";
+import { normalizeExpenseCategoryRows } from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
+import { groupExpenseCategories } from "../../shared/expense-categories";
 import { useToast } from "../components/toast";
 import { useToday } from "../lib/business";
 import { money } from "../lib/format";
@@ -46,9 +50,10 @@ import { documentRef, OriginalDocument } from "./document-inbox";
 import type { InboxItem } from "./document-inbox";
 import { DecimalInput } from "../components/decimal-input";
 import {
-  formatCurrencyMinor,
   moneyScale,
+  moneyText,
   QTY_DECIMALS,
+  settleAmountText,
   storedMoney,
   UNIT_COST_DECIMALS,
 } from "../../shared/money";
@@ -209,7 +214,7 @@ export function useBillForm({
   const taxesQuery = useResourceList<GenericRow & { name?: string | null; amount?: string | null }>(
     "taxes",
   );
-  const categoriesQuery = useResourceList<GenericRow>("expenseCategories");
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories");
   // A new bill form makes one bill however often Save is clicked.
   const createBill = useCreateResource("bills", { idempotent: !bill });
   const updateBill = useUpdateResource("bills");
@@ -235,16 +240,8 @@ export function useBillForm({
         .filter((t) => t.name),
     [taxesQuery.data],
   );
-  const categoryNames = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          (categoriesQuery.data ?? [])
-            .filter(visible)
-            .map((c) => String(c.title ?? "").trim())
-            .filter(Boolean),
-        ),
-      ).sort((a, b) => a.localeCompare(b)),
+  const normalizedCategories = useMemo(
+    () => normalizeExpenseCategoryRows(categoriesQuery.data),
     [categoriesQuery.data],
   );
   const vendorOptions: Option[] = useMemo(() => {
@@ -259,9 +256,25 @@ export function useBillForm({
     }
     return out;
   }, [vendorsQuery.data]);
+  const toCategoryComboOptions = (query?: string): Option[] =>
+    groupExpenseCategories(normalizedCategories, {
+      uncategorizedMode: "canonical",
+      query,
+    }).flat.map((o) => ({
+      id: o.sourceId ?? o.key,
+      value: o.label,
+      label: o.label,
+      group: o.group,
+      indent: o.isSubcategory,
+      srParent: o.parentName,
+      icon: !o.isSubcategory ? (
+        <ExpenseCategoryIcon category={o.label} isCogs={o.isCogs} size={15} />
+      ) : undefined,
+    }));
   const categoryOptions: Option[] = useMemo(
-    () => categoryNames.map((c) => ({ value: c, label: c })),
-    [categoryNames],
+    () => toCategoryComboOptions(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [normalizedCategories],
   );
 
   const editing = Boolean(bill);
@@ -284,7 +297,8 @@ export function useBillForm({
   const [dueDateInput, setDueDate] = useState(String(cols.dueDate ?? raw.due_date ?? ""));
   const issueDate = issueDateInput || today;
   const dueDate = dueDateInput || addDays(issueDate, 30);
-  const [currency, setCurrency] = useState(String(cols.currencyCode ?? raw.currency_code ?? ""));
+  const savedCurrency = String(cols.currencyCode ?? raw.currency_code ?? "");
+  const [currency, setCurrency] = useState(savedCurrency);
   const [notes, setNotes] = useState(String(cols.notes ?? raw.notes ?? ""));
   const [linesState, setLines] = useState<BillLineDraft[] | null>(null);
   // An edited bill's lines are read once the taxes are known (a tax at its rate stays automatic).
@@ -296,9 +310,10 @@ export function useBillForm({
             (bill as Json).amount as string | null,
             taxes,
             categoriesQuery.data,
+            savedCurrency || baseCurrency,
           )
         : [blankBillLine()],
-    [bill, taxes, categoriesQuery.data],
+    [bill, taxes, categoriesQuery.data, savedCurrency, baseCurrency],
   );
   const lines = linesState ?? initialLines;
   const updateLine = (key: string, patch: Partial<BillLineDraft>) =>
@@ -313,6 +328,8 @@ export function useBillForm({
   // In the bill currency's minor units: fils for KWD and the other three-decimal currencies (#601).
   const scale = moneyScale(cur);
   const totals = billTotalsMinor(lines, taxes, cur);
+  // Untouched lines aren't sent, so a bill keeps its amounts when only its notes or dates change.
+  const keepsLines = editing && !linesState && cur === (savedCurrency || baseCurrency);
   // Until the taxes load, a named tax has no known rate: its amount is only known if typed.
   const unknownTax = (name: string, typed: string) =>
     !taxesQuery.data && Boolean(name) && !typed.trim();
@@ -320,7 +337,7 @@ export function useBillForm({
     (l) => unknownTax(l.taxName, l.taxAmount) || unknownTax(l.taxName2, l.taxAmount2),
   );
   const major = (minor: number) => fromMinor(minor, scale);
-  const zeroText = formatCurrencyMinor(0, cur);
+  const zeroText = moneyText(0, cur);
 
   const selectedVendor = useMemo(
     () =>
@@ -425,7 +442,7 @@ export function useBillForm({
             rate: storedMoney(fromMinor(totalMills - taxMills, 3), scanCurrency),
             quantity: "1",
             taxName: "",
-            taxAmount: taxMills ? storedMoney(fromMinor(taxMills, 3), scanCurrency) : "",
+            taxAmount: taxMills ? settleAmountText(fromMinor(taxMills, 3), scanCurrency) : "",
             taxName2: "",
             taxAmount2: "",
           },
@@ -495,7 +512,7 @@ export function useBillForm({
         dueDate,
         currencyCode: cur,
         notes: notes.trim() || null,
-        lines: body,
+        ...(keepsLines ? {} : { lines: body }),
         ...(inboxItem ? { inboxDocument: documentRef(inboxItem) } : {}),
       };
       let savedId: string;
@@ -681,8 +698,20 @@ export function useBillForm({
                 ariaLabel={`Category${n}`}
                 placeholder="Category"
                 value={l.category}
+                selectedId={l.savedCategory?.sourceId}
                 options={categoryOptions}
+                filterOptions={(_opts, q, isFiltering) =>
+                  isFiltering && q.trim() ? toCategoryComboOptions(q) : categoryOptions
+                }
                 onChange={(v) => updateLine(l.key, { category: v })}
+                onPick={(opt) =>
+                  updateLine(l.key, {
+                    category: opt.value,
+                    savedCategory: opt.id
+                      ? { sourceId: opt.id, name: opt.value, label: opt.value }
+                      : undefined,
+                  })
+                }
               />
               <input
                 className="input"
@@ -771,7 +800,7 @@ export function useBillForm({
                     unknownTax(l.taxName, l.taxAmount)
                       ? "—"
                       : autoTax[0]
-                        ? formatCurrencyMinor(autoTax[0], cur)
+                        ? moneyText(major(autoTax[0]), cur)
                         : zeroText
                   }
                   value={l.taxAmount}
@@ -786,7 +815,7 @@ export function useBillForm({
                       unknownTax(l.taxName2, l.taxAmount2)
                         ? "—"
                         : autoTax[1]
-                          ? formatCurrencyMinor(autoTax[1], cur)
+                          ? moneyText(major(autoTax[1]), cur)
                           : zeroText
                     }
                     value={l.taxAmount2}
@@ -836,7 +865,7 @@ export function useBillForm({
               : "Couldn't load the tax rates. Enter the tax amount, or save to calculate it."}
           </div>
         ) : null}
-        {paidCents > 0 && totals.total < paidCents ? (
+        {!keepsLines && paidCents > 0 && totals.total < paidCents ? (
           <div className="notice" role="alert">
             The total can't be less than the {money(major(paidCents), cur)} already paid. Delete a
             payment first.

@@ -10,6 +10,7 @@
  */
 import { useRef, useState } from "react";
 import { apiGet, apiSend, errorMessage } from "../../lib/api";
+import { useCanRequest } from "../../lib/can";
 import { MOVING_CARDS_GUIDE_URL } from "../../lib/docs-links";
 import { ClientPicker } from "../../components/client-picker";
 import { useToast } from "../../components/toast";
@@ -112,6 +113,7 @@ export function linkable(r: LinkRow): boolean {
 }
 
 export function StripeSavedCardsLink() {
+  const can = useCanRequest();
   const toast = useToast();
   const [rows, setRows] = useState<LinkRow[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -242,6 +244,8 @@ export function StripeSavedCardsLink() {
     : 0;
   const ready = rows?.filter((r) => r.status === "ready").length ?? 0;
 
+  if (!can("POST", "/api/settings/stripe-saved-cards/preview")) return null;
+
   return (
     <div
       style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 20 }}
@@ -264,7 +268,7 @@ export function StripeSavedCardsLink() {
         card on the matching client (by the client id in the customer's metadata, else by email), so
         Charge card, AutoPay and the client portal can use it. You see the matches first. Nothing is
         charged.{" "}
-        <a href={MOVING_CARDS_GUIDE_URL} target="_blank" rel="noreferrer">
+        <a className="text-link" href={MOVING_CARDS_GUIDE_URL} target="_blank" rel="noreferrer">
           How to copy the cards
         </a>
       </div>
@@ -403,7 +407,7 @@ export function StripeSavedCardsLink() {
                     <td>
                       {result ? (
                         result.status === "linked" ? (
-                          <span style={{ color: "var(--green)" }}>Linked</span>
+                          <span style={{ color: "var(--success)" }}>Linked</span>
                         ) : (
                           <span style={{ color: "var(--amber)" }}>Skipped: {result.reason}</span>
                         )

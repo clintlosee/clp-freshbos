@@ -10,17 +10,19 @@
  * Changing the provider turns it off again (server side, src/server/settings-store.ts).
  */
 import { useEffect, useMemo, useState } from "react";
-import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, FlaskConical, Play, Sparkles, X } from "lucide-react";
+import { Check, FlaskConical, Play, Sparkles, X } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { apiGet, apiSend, errorMessage, useResourceList } from "../lib/api";
 import type { GenericRow } from "../lib/api";
 import { LoadError, Loading } from "../components/ui";
 import { FreeTextCombobox } from "../components/inputs";
 import type { Option } from "../components/inputs";
+import { ExpenseCategoryPicker } from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
 import { EXPENSE_CATEGORY_CHANGE_KEYS } from "../lib/expense-query-keys";
 import { useToast } from "../components/toast";
+import { SettingsPageFrame } from "./settings/settings-nav";
 
 type ProviderInfo = {
   id: string;
@@ -130,7 +132,7 @@ export function AiSettingsPage() {
         (r) => r.items,
       ),
   });
-  const categoriesQuery = useResourceList<GenericRow>("expenseCategories");
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories");
   const scanQuery = useQuery({
     queryKey: ["receipt-scan-status"],
     queryFn: () => apiGet<ReceiptScanStatus>("/api/expenses/scan-receipt"),
@@ -168,18 +170,6 @@ export function AiSettingsPage() {
   );
   const keySaved =
     Boolean(settingsQuery.data?.apiKeySet) && settingsQuery.data?.provider === provider;
-
-  const categories = useMemo(() => {
-    const list: Array<{ id: string; name: string }> = [];
-    for (const c of categoriesQuery.data ?? []) {
-      const id = String(c.sourceId ?? "");
-      const name = String((c as Record<string, unknown>).category ?? c.title ?? "");
-      // Hidden (archived) and deleted categories aren't offered for expenses.
-      if (id && name && Number((c as Record<string, unknown>).visibilityState ?? 0) === 0)
-        list.push({ id, name });
-    }
-    return list.sort((a, b) => a.name.localeCompare(b.name));
-  }, [categoriesQuery.data]);
 
   const refresh = () =>
     Promise.all([
@@ -328,7 +318,16 @@ export function AiSettingsPage() {
     if (rows.length) toast(`Accepted ${rows.length} suggestion(s)`, "success");
   };
 
-  if (statusQuery.isLoading || settingsQuery.isLoading) return <Loading />;
+  if (statusQuery.isLoading || settingsQuery.isLoading)
+    return (
+      <SettingsPageFrame
+        section="ai"
+        title="AI Categorization"
+        description="Categorize expenses the rules can't place, with a decision model that picks from your own categories."
+      >
+        <Loading />
+      </SettingsPageFrame>
+    );
   const status = statusQuery.data;
   const suggestions = suggestionsQuery.data ?? [];
   const savedProvider = settingsQuery.data?.provider ?? "";
@@ -349,24 +348,11 @@ export function AiSettingsPage() {
         : "the AI provider";
 
   return (
-    <div style={{ maxWidth: 900, display: "grid", gap: 20 }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-        <Link
-          to="/settings"
-          className="btn btn-secondary"
-          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-        >
-          <ArrowLeft size={14} /> Settings
-        </Link>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 22 }}>AI Categorization</h1>
-          <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Categorize expenses the rules can't place, with a decision model that picks from your
-            own categories.
-          </p>
-        </div>
-      </div>
-
+    <SettingsPageFrame
+      section="ai"
+      title="AI Categorization"
+      description="Categorize expenses the rules can't place, with a decision model that picks from your own categories."
+    >
       {error ? (
         <div className="notice warn" role="alert">
           {error}
@@ -520,36 +506,38 @@ export function AiSettingsPage() {
                     ~{report.averageMs} ms each · {report.model}
                   </div>
                 </div>
-                <table className="tbl" style={{ fontSize: 13, textAlign: "left" }}>
-                  <thead>
-                    <tr>
-                      <th>
-                        <span className="sr-only">Correct</span>
-                      </th>
-                      <th>Merchant</th>
-                      <th>Your category</th>
-                      <th>Model</th>
-                      <th style={{ textAlign: "right" }}>Sure</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {report.items.map((i, idx) => (
-                      <tr key={idx}>
-                        <td>
-                          {i.correct ? (
-                            <Check size={14} color="var(--success)" aria-label="Correct" />
-                          ) : (
-                            <X size={14} color="var(--danger)" aria-label="Wrong" />
-                          )}
-                        </td>
-                        <td>{i.vendor}</td>
-                        <td>{i.actual}</td>
-                        <td>{i.predicted}</td>
-                        <td style={{ textAlign: "right" }}>{pct(i.probability)}</td>
+                <div className="table-wrap">
+                  <table className="tbl" style={{ fontSize: 13, textAlign: "left" }}>
+                    <thead>
+                      <tr>
+                        <th>
+                          <span className="sr-only">Correct</span>
+                        </th>
+                        <th>Merchant</th>
+                        <th>Your category</th>
+                        <th>Model</th>
+                        <th style={{ textAlign: "right" }}>Sure</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {report.items.map((i, idx) => (
+                        <tr key={idx}>
+                          <td>
+                            {i.correct ? (
+                              <Check size={14} color="var(--success)" aria-label="Correct" />
+                            ) : (
+                              <X size={14} color="var(--danger)" aria-label="Wrong" />
+                            )}
+                          </td>
+                          <td>{i.vendor}</td>
+                          <td>{i.actual}</td>
+                          <td>{i.predicted}</td>
+                          <td style={{ textAlign: "right" }}>{pct(i.probability)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : null}
           </section>
@@ -738,7 +726,7 @@ export function AiSettingsPage() {
               }}
             >
               <h2 style={{ margin: 0, fontSize: 16 }}>Status</h2>
-              <div style={{ display: "flex", gap: 8 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                 {status.counts.failed ? (
                   <button
                     type="button"
@@ -823,76 +811,82 @@ export function AiSettingsPage() {
                 about show up here.
               </p>
             ) : (
-              <table className="tbl" style={{ fontSize: 13, textAlign: "left" }}>
-                <thead>
-                  <tr>
-                    <th>Date</th>
-                    <th>Merchant</th>
-                    <th style={{ textAlign: "right" }}>Amount</th>
-                    <th>Category</th>
-                    <th style={{ textAlign: "right" }}>Sure</th>
-                    <th>
-                      <span className="sr-only">Actions</span>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {suggestions.map((s) => (
-                    <tr key={s.expenseSourceId}>
-                      <td>{s.date}</td>
-                      <td title={s.notes ?? undefined}>{s.vendor || "—"}</td>
-                      <td style={{ textAlign: "right" }}>{money(s.amount, s.currencyCode)}</td>
-                      <td>
-                        <select
-                          className="input"
-                          style={{ minWidth: 180 }}
-                          value={chosen[s.expenseSourceId] ?? s.categorySourceId ?? ""}
-                          onChange={(e) =>
-                            setChosen((c) => ({ ...c, [s.expenseSourceId]: e.target.value }))
-                          }
-                        >
-                          <option value="">
-                            {s.status === "none" ? "No category fits: pick one" : "Pick a category"}
-                          </option>
-                          {categories.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.name}
-                            </option>
-                          ))}
-                        </select>
-                      </td>
-                      <td style={{ textAlign: "right" }}>
-                        {s.status === "none" ? "—" : pct(s.probability)}
-                      </td>
-                      <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => decideRow(s, "accept")}
-                          disabled={
-                            busyRow === s.expenseSourceId ||
-                            !(chosen[s.expenseSourceId] || s.categorySourceId)
-                          }
-                        >
-                          <Check size={13} /> Accept
-                        </button>{" "}
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => decideRow(s, "reject")}
-                          disabled={busyRow === s.expenseSourceId}
-                        >
-                          <X size={13} /> Skip
-                        </button>
-                      </td>
+              <div className="table-wrap">
+                <table className="tbl" style={{ fontSize: 13, textAlign: "left" }}>
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Merchant</th>
+                      <th style={{ textAlign: "right" }}>Amount</th>
+                      <th>Category</th>
+                      <th style={{ textAlign: "right" }}>Sure</th>
+                      <th>
+                        <span className="sr-only">Actions</span>
+                      </th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {suggestions.map((s) => (
+                      <tr key={s.expenseSourceId}>
+                        <td>{s.date}</td>
+                        <td title={s.notes ?? undefined}>{s.vendor || "—"}</td>
+                        <td style={{ textAlign: "right" }}>{money(s.amount, s.currencyCode)}</td>
+                        <td>
+                          <ExpenseCategoryPicker
+                            compact
+                            style={{ minWidth: 200 }}
+                            ariaLabel={`Category for ${s.vendor || "expense"}, ${s.date}`}
+                            categories={categoriesQuery.data}
+                            value={chosen[s.expenseSourceId] ?? s.categorySourceId ?? ""}
+                            onChange={(val) =>
+                              setChosen((c) => ({ ...c, [s.expenseSourceId]: val }))
+                            }
+                            leadingOption={{
+                              value: "",
+                              label:
+                                s.status === "none"
+                                  ? "No category fits: pick one"
+                                  : "Pick a category",
+                            }}
+                            placeholder={
+                              s.status === "none" ? "No category fits: pick one" : "Pick a category"
+                            }
+                            uncategorizedMode="none"
+                          />
+                        </td>
+                        <td style={{ textAlign: "right" }}>
+                          {s.status === "none" ? "—" : pct(s.probability)}
+                        </td>
+                        <td style={{ whiteSpace: "nowrap", textAlign: "right" }}>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => decideRow(s, "accept")}
+                            disabled={
+                              busyRow === s.expenseSourceId ||
+                              !(chosen[s.expenseSourceId] || s.categorySourceId)
+                            }
+                          >
+                            <Check size={13} /> Accept
+                          </button>{" "}
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => decideRow(s, "reject")}
+                            disabled={busyRow === s.expenseSourceId}
+                          >
+                            <X size={13} /> Skip
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </section>
         </>
       ) : null}
-    </div>
+    </SettingsPageFrame>
   );
 }

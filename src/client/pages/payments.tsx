@@ -64,7 +64,7 @@ import type {
 } from "../components/kit";
 import type { PaymentListRow } from "../../shared/payment-list";
 import { paymentGatewayInfo, paymentNote } from "../../shared/payment-list";
-import { Dropdown, EmptyState, Loading, PageHeader, StatusBadge } from "../components/ui";
+import { Dropdown, EmptyState, Loading, PageHeader, rowKeys, StatusBadge } from "../components/ui";
 import { DatePicker, FileButton } from "../components/inputs";
 import { creditLabel } from "../lib/credits";
 import { useClientsByIds, usePickedClient } from "../lib/client-picker";
@@ -1285,6 +1285,7 @@ export function PaymentsPage() {
                   <button
                     type="button"
                     className="btn ghost sm"
+                    aria-label="Close"
                     onClick={() => {
                       setInlinePaymentOpen(false);
                       setEditingPaymentId(null);
@@ -1294,6 +1295,7 @@ export function PaymentsPage() {
                   </button>
                 </div>
                 <div
+                  className="phone-stack"
                   style={{
                     display: "grid",
                     gridTemplateColumns: "1.6fr 1fr 1fr 1.3fr 1fr auto",
@@ -1334,8 +1336,9 @@ export function PaymentsPage() {
                     />
                   </div>
                   <div className="field">
-                    <label>Payment Method</label>
+                    <label htmlFor="pay-method">Payment Method</label>
                     <select
+                      id="pay-method"
                       className="select"
                       value={payMethod}
                       disabled={Boolean(editingGateway)}
@@ -1349,8 +1352,9 @@ export function PaymentsPage() {
                     </select>
                   </div>
                   <div className="field">
-                    <label>Internal Notes</label>
+                    <label htmlFor="pay-notes">Internal Notes</label>
                     <input
+                      id="pay-notes"
                       type="text"
                       className="input"
                       placeholder="Add payment notes…"
@@ -1379,6 +1383,7 @@ export function PaymentsPage() {
                       />
                       <select
                         className="select"
+                        aria-label="Currency"
                         style={{ width: 74, padding: "0 6px" }}
                         value={payCurrency}
                         disabled={Boolean(editingGateway)}
@@ -2099,7 +2104,7 @@ function CreditNotePreviewModal({
             <button type="button" className="btn primary sm" onClick={onApplyToInvoice}>
               <DollarSign size={14} /> Apply to Invoice
             </button>
-            <button type="button" className="icon-x" onClick={onClose}>
+            <button type="button" className="icon-x" onClick={onClose} aria-label="Close">
               <X size={18} />
             </button>
           </div>
@@ -3211,8 +3216,9 @@ export function OnlinePaymentsPage() {
           <div className="adv-panel" style={{ marginBottom: 14 }}>
             <div className="adv-grid">
               <div className="field">
-                <label>Client / Invoice / Transaction ID</label>
+                <label htmlFor="payments-filter-text">Client / Invoice / Transaction ID</label>
                 <input
+                  id="payments-filter-text"
                   type="text"
                   className="input"
                   placeholder="Search client, invoice # or transaction ID"
@@ -3224,8 +3230,9 @@ export function OnlinePaymentsPage() {
                 />
               </div>
               <div className="field">
-                <label>Currency</label>
+                <label htmlFor="payments-filter-currency">Currency</label>
                 <select
+                  id="payments-filter-currency"
                   className="select"
                   value={currencyFilter}
                   onChange={(e) => {
@@ -3332,7 +3339,7 @@ export function OnlinePaymentsPage() {
                   const cur = tx.currencyCode ?? undefined;
                   const sourceSub = [tx.cardType, tx.gateway].filter(Boolean).join(" · ");
                   return (
-                    <tr key={tx.sourceId} onClick={() => setSelectedTx(tx)}>
+                    <tr key={tx.sourceId} {...rowKeys(() => setSelectedTx(tx))}>
                       <td style={{ fontWeight: 500 }}>{formatDateShort(tx.transactionDate)}</td>
                       <td>
                         <div className="cell-main">{clientName}</div>

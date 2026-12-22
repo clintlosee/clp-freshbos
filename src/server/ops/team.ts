@@ -23,7 +23,10 @@ import {
   listTeamMembers,
   normalizeRoleName,
   parseRoleName,
+  permissionsExceedEditor,
+  resolveMemberPermissions,
   resolveNextTeamMemberStatus,
+  sanitizeCustomPermissions,
   updateTeamMemberRecord,
 } from "../services/auth-service";
 import type { ResolvedPermissions, TeamMemberRecord } from "../services/auth-service";
@@ -47,7 +50,10 @@ import { pauseRecurringExpensesOf, stopRecurringExpensesOf } from "../recurring/
 import { deleteUserSubscriptions } from "../notifications/push";
 import { getBusinessProfile, readSettings } from "../settings-store";
 import { businessLinkParam } from "../business-context";
+import { isUnscoped } from "../services/record-scope";
 import { requirePermission } from "./domain-shared";
+import { FreshAuthInput, requireFreshOwnerAuth } from "./fresh-auth";
+import { filterVisible, scopeOf } from "./record-scope";
 import { emailLinkBase, INACTIVE_STATUSES } from "./session";
 import {
   applyProfileRatesToProjects,
@@ -105,6 +111,24 @@ function requireCapability(ctx: OpContext, capability: Capability, message: stri
   const auth = ctx.session!;
   if (!auth.member.permissions.capabilities[capability]) throw new OpError(403, message);
   return auth;
+}
+
+/** Confirms owner password (and 2FA code, when enabled) before assigning or inviting an owner. */
+async function confirmOwnerRoleAction(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+  opts: { what: string; feature: string },
+): Promise<void> {
+  const reauth = FreshAuthInput.safeParse({
+    password: body.password ?? "",
+    code: body.code || undefined,
+  });
+  if (!reauth.success) throw new OpError(400, "Enter your password");
+  await requireFreshOwnerAuth(ctx, reauth.data, {
+    ...opts,
+    failedEvent: "team_members.owner_password_check_failed",
+    source: "team-api",
+  });
 }
 
 /** 400 for a role that isn't one (instead of quietly making the member an employee). */
@@ -226,6 +250,20 @@ const clientAccessLimitOf = (auth: AuthInfo): ClientAccess | null =>
 const WIDER_CLIENT_ACCESS = "You can't give someone access to clients you can't see yourself";
 
 /**
+ * Being on a project shows it to the member, so nobody puts someone on a project they can't open
+ * themselves. Projects the member is already on (`before`) stay. An unknown id is refused alike.
+ */
+function assertProjectsVisible(ctx: OpContext, before: string[], ids: unknown): void {
+  if (!Array.isArray(ids) || isUnscoped(scopeOf(ctx))) return;
+  const added = ids.map(String).filter((id) => !before.includes(id));
+  if (added.length === 0) return;
+  const rows = ctx.db.select().from(projects).where(inJsonArray(projects.sourceId, added)).all();
+  const visible = new Set(filterVisible(ctx, "projects", rows).map((p) => p.sourceId));
+  if (added.some((id) => !visible.has(id)))
+    throw new OpError(403, "You can't put someone on a project you can't see yourself");
+}
+
+/**
  * Whether the inviter already has everything the member will have: role level, permissions and
  * clients. The invite link signs whoever opens it in as the member, so it's shown to the inviter
  * (the copy-link fallback) only then.
@@ -233,14 +271,7 @@ const WIDER_CLIENT_ACCESS = "You can't give someone access to clients you can't 
 function inviterCovers(ctx: OpContext, inviter: TeamMemberRecord, member: TeamMemberRecord) {
   if (inviter.role === "owner") return true;
   if (member.role === "owner" || member.level > inviter.level) return false;
-  if (ALL_MODULE_KEYS.some((k) => member.permissions.modules[k] && !inviter.permissions.modules[k]))
-    return false;
-  if (
-    ALL_CAPABILITY_KEYS.some(
-      (k) => member.permissions.capabilities[k] && !inviter.permissions.capabilities[k],
-    )
-  )
-    return false;
+  if (permissionsExceedEditor(inviter, member.permissions)) return false;
   return clientAccessWithin(effectiveClientAccess(ctx.db, member), inviter.clientAccess);
 }
 
@@ -391,11 +422,29 @@ export const create = defineOp({
     const role = normalizeRoleName(body.role ?? body.type);
     if (role === "owner" && auth.member.role !== "owner")
       throw new OpError(403, "Only an owner can assign the Owner role");
+    if (role === "owner") {
+      await confirmOwnerRoleAction(ctx, body, {
+        what: "assign the Owner role",
+        feature: "Owner role changes",
+      });
+    }
     if (auth.member.role !== "owner" && ROLE_DEFINITIONS[role].level > auth.member.level) {
       throw new OpError(403, "You cannot assign a role higher than your own");
     }
+    if (auth.member.role !== "owner") {
+      const requestedCustom = sanitizeCustomPermissions(body.customPermissions ?? body.permissions);
+      const effectivePerms = resolveMemberPermissions(role, requestedCustom);
+      if (permissionsExceedEditor(auth.member, effectivePerms)) {
+        throw new OpError(
+          403,
+          "You cannot grant access to modules or permissions you do not have yourself",
+        );
+      }
+    }
     const fields: Record<string, unknown> = { ...body };
     delete fields.message;
+    delete fields.password;
+    delete fields.code;
     if (!seesTeamRates(ctx)) delete fields.costRate;
     // Inviting a deleted member's email again brings that member back (Invited), so their past
     // time, expenses and name stay linked to one person instead of a new user.
@@ -430,6 +479,7 @@ export const create = defineOp({
       )
         throw new OpError(403, WIDER_CLIENT_ACCESS);
     }
+    assertProjectsVisible(ctx, [], body.assignedProjectIds);
     // Re-inviting a deleted member resets Client Access to the new invite's access (explicit value
     // or the team's current Default Client Access, capped at the inviter's scope) rather than
     // carrying forward the deleted record's previous Client Access. The default is read again when
@@ -500,8 +550,12 @@ export const create = defineOp({
 /** POST /api/team-members/:sourceId/invite: send a fresh invite link to a member who has no password yet. */
 export const invite = defineOp({
   access: "session",
-  input: MemberIdInput.extend({ message: z.string().max(4000).optional() }),
-  run: async (ctx, { sourceId, message }) => {
+  input: MemberIdInput.extend({
+    message: z.string().max(4000).optional(),
+    password: z.string().max(1024).optional(),
+    code: z.string().trim().max(64).optional(),
+  }),
+  run: async (ctx, { sourceId, message, password, code }) => {
     const auth = requireCapability(
       ctx,
       "canInviteTeamMembers",
@@ -513,6 +567,19 @@ export const invite = defineOp({
       throw new OpError(403, "Only an owner can invite another owner");
     if (auth.member.role !== "owner" && member.level > auth.member.level) {
       throw new OpError(403, "You cannot invite a member with a higher role than yours");
+    }
+    if (permissionsExceedEditor(auth.member, member.permissions)) {
+      throw new OpError(
+        403,
+        "You cannot invite a member with modules or permissions you do not have yourself",
+      );
+    }
+    if (member.role === "owner") {
+      await confirmOwnerRoleAction(
+        ctx,
+        { password, code },
+        { what: "resend an Owner invitation", feature: "Owner invitations" },
+      );
     }
     if (member.hasPassword)
       throw new OpError(
@@ -623,6 +690,8 @@ export const update = defineOp({
       "canEditTeamRoles",
       "You do not have permission to edit team members",
     );
+    const { password, code, ...cleanBody } = body;
+    body = cleanBody;
     assertValidRole(body.role);
     const member = findMember(ctx, sourceId);
     // An update that sets the deleted state is a delete: same permission, guards and result as DELETE.
@@ -634,6 +703,20 @@ export const update = defineOp({
     }
     const denied = authorizeTeamMemberChange(ctx.db, auth.member, member, body);
     if (denied) throw new OpError(403, denied);
+    if (
+      body.role !== undefined &&
+      body.role !== null &&
+      body.role !== "" &&
+      normalizeRoleName(body.role) === "owner" &&
+      member.role !== "owner"
+    ) {
+      await confirmOwnerRoleAction(
+        ctx,
+        { password, code },
+        { what: "promote a member to Owner", feature: "Owner role changes" },
+      );
+    }
+    assertProjectsVisible(ctx, member.assignedProjectIds, body.assignedProjectIds);
     // A login's sign-in email is the person's own: they change it in My Account (#729).
     const newEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : null;
     if (
@@ -709,6 +792,8 @@ export const updatePermissions = defineOp({
       "canEditTeamRoles",
       "You do not have permission to modify member access",
     );
+    const { password, code, ...cleanBody } = body;
+    body = cleanBody;
     assertValidRole(body.role);
     const member = findMember(ctx, sourceId);
     const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -724,6 +809,19 @@ export const updatePermissions = defineOp({
     };
     const denied = authorizeTeamMemberChange(ctx.db, auth.member, member, change);
     if (denied) throw new OpError(403, denied);
+    if (
+      body.role !== undefined &&
+      body.role !== null &&
+      body.role !== "" &&
+      normalizeRoleName(body.role) === "owner" &&
+      member.role !== "owner"
+    ) {
+      await confirmOwnerRoleAction(
+        ctx,
+        { password, code },
+        { what: "promote a member to Owner", feature: "Owner role changes" },
+      );
+    }
     const updated = asBadRequest(() =>
       updateTeamMemberRecord(ctx.db, member.userSourceId, change, { ceiling: ceilingFor(auth) }),
     );

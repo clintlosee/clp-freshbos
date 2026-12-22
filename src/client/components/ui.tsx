@@ -358,6 +358,20 @@ export type Column<T> = {
   sortValue?: (row: T) => string | number;
 };
 
+/** Props of a table row that opens something: by click, or by focus and Enter. */
+export function rowKeys(open: () => void) {
+  return {
+    tabIndex: 0,
+    onClick: () => open(),
+    onKeyDown: (e: ReactKeyboardEvent<HTMLTableRowElement>) => {
+      // Enter on a button or link inside the row is that control's own.
+      if (e.key !== "Enter" || e.target !== e.currentTarget) return;
+      e.preventDefault();
+      open();
+    },
+  };
+}
+
 export function DataTable<T>({
   columns,
   rows,
@@ -439,7 +453,7 @@ export function DataTable<T>({
         </thead>
         <tbody>
           {sorted.map((row, i) => (
-            <tr key={rowKey(row, i)} onClick={() => onRowClick?.(row)}>
+            <tr key={rowKey(row, i)} {...(onRowClick ? rowKeys(() => onRowClick(row)) : {})}>
               {columns.map((c) => (
                 <td key={c.key} className={c.num ? "num" : ""}>
                   {c.render(row)}
@@ -487,19 +501,39 @@ export function PaginationFooter({
           </option>
         ))}
       </select>
-      <button className="page-btn" disabled={page <= 1} onClick={() => onPage(1)}>
+      <button
+        className="page-btn"
+        disabled={page <= 1}
+        onClick={() => onPage(1)}
+        aria-label="First page"
+      >
         «
       </button>
-      <button className="page-btn" disabled={page <= 1} onClick={() => onPage(page - 1)}>
+      <button
+        className="page-btn"
+        disabled={page <= 1}
+        onClick={() => onPage(page - 1)}
+        aria-label="Previous page"
+      >
         ‹
       </button>
       <span style={{ margin: "0 4px" }}>
         Page {page} of {pageCount || 1}
       </span>
-      <button className="page-btn" disabled={page >= pageCount} onClick={() => onPage(page + 1)}>
+      <button
+        className="page-btn"
+        disabled={page >= pageCount}
+        onClick={() => onPage(page + 1)}
+        aria-label="Next page"
+      >
         ›
       </button>
-      <button className="page-btn" disabled={page >= pageCount} onClick={() => onPage(pageCount)}>
+      <button
+        className="page-btn"
+        disabled={page >= pageCount}
+        onClick={() => onPage(pageCount)}
+        aria-label="Last page"
+      >
         »
       </button>
     </div>
