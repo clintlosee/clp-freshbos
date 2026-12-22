@@ -1239,6 +1239,7 @@ export function PaymentsPage() {
           title="All Invoice Payments"
           rows={paymentRows}
           columns={paymentColumns}
+          defaultSortKey="date"
           rowKey={(p) => p.sourceId}
           onQuickAdd={openInlineAddPayment}
           quickAddTitle="Add a new payment"
@@ -1571,6 +1572,7 @@ export function PaymentsPage() {
             title="All Checkout Link Payments"
             rows={checkoutPaymentsQuery.data?.rows ?? []}
             columns={paymentColumns}
+            defaultSortKey="date"
             rowKey={(p) => p.sourceId}
             onQuickAdd={() => navigate({ to: "/checkout-links" })}
             quickAddTitle="Create a Checkout Link"

@@ -56,6 +56,12 @@ describe("list URL state", () => {
         defaults,
       ),
     ).toEqual({ sort: "client", dir: "asc" });
+    expect(
+      toListUrlState(
+        { search: "", sortKey: "name", sortDir: 1, page: 1, pageSize: 30, view: "active" },
+        { sortKey: "name", pageSize: 30, sortDir: 1 },
+      ),
+    ).toEqual({});
   });
 
   it("round-trips through the URL", () => {

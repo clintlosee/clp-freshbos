@@ -616,6 +616,7 @@ export function EstimatesPage() {
             onQuickAdd={() => navigate({ to: "/estimates/new" })}
             rows={pageData?.rows ?? []}
             columns={columns}
+            defaultSortKey="date"
             rowKey={(e) => e.sourceId}
             loading={tableQuery === null || estimatesPage.isLoading}
             loadError={estimatesPage.data ? undefined : estimatesPage.error}

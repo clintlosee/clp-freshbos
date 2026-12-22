@@ -312,6 +312,8 @@ export interface ListTableProps<T> {
   server?: ListServerMode<T>;
   /** The column sorted first (newest first), when it isn't the first sortable one. */
   defaultSortKey?: string;
+  /** Starting direction: -1 (newest / Z–A, the usual default) or 1 (A–Z). */
+  defaultSortDir?: 1 | -1;
   /**
    * Keep the search, sort, page and page size in the URL (list-url-state.ts): `values` are the
    * URL's, `onChange` gets the table's whenever they change (write them with `replace`).
@@ -382,6 +384,7 @@ export function ListTable<T>({
   confirmDelete = false,
   server,
   defaultSortKey,
+  defaultSortDir = -1,
   urlState,
 }: ListTableProps<T>) {
   const toast = useToast();
@@ -397,7 +400,9 @@ export function ListTable<T>({
       ? initialUrl.sort
       : firstSortableKey,
   );
-  const [sortDir, setSortDir] = useState<1 | -1>(initialUrl.dir === "asc" ? 1 : -1);
+  const [sortDir, setSortDir] = useState<1 | -1>(
+    initialUrl.dir === "asc" ? 1 : initialUrl.dir === "desc" ? -1 : defaultSortDir,
+  );
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [openMoreRowKey, setOpenMoreRowKey] = useState<string | null>(null);
   // On narrow touch screens the last cell is off to the right, so the row's action pill goes under
@@ -417,7 +422,7 @@ export function ListTable<T>({
   const tableUrlKey = listUrlStateKey(
     toListUrlState(
       { search, sortKey, sortDir, page, pageSize, view: viewMode },
-      { sortKey: firstSortableKey, pageSize: pageSizeDefault },
+      { sortKey: firstSortableKey, pageSize: pageSizeDefault, sortDir: defaultSortDir },
     ),
   );
   const urlKey = urlState ? listUrlStateKey(urlState.values) : null;
@@ -441,7 +446,7 @@ export function ListTable<T>({
     setSortKey(
       v.sort && columns.some((c) => c.sortable && c.key === v.sort) ? v.sort : firstSortableKey,
     );
-    setSortDir(v.dir === "asc" ? 1 : -1);
+    setSortDir(v.dir === "asc" ? 1 : v.dir === "desc" ? -1 : defaultSortDir);
     setPage(v.page ?? 1);
     setPageSize(v.per ?? pageSizeDefault);
     setViewMode(v.view ?? "active");
@@ -455,7 +460,7 @@ export function ListTable<T>({
     onUrlChange(
       toListUrlState(
         { search, sortKey, sortDir, page, pageSize, view: viewMode },
-        { sortKey: firstSortableKey, pageSize: pageSizeDefault },
+        { sortKey: firstSortableKey, pageSize: pageSizeDefault, sortDir: defaultSortDir },
       ),
     );
     // tableUrlKey covers every value read here.

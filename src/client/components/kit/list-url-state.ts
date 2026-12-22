@@ -65,11 +65,12 @@ export function toListUrlState(
     pageSize: number;
     view: "active" | "archived" | "deleted";
   },
-  defaults: { sortKey: string | null; pageSize: number },
+  defaults: { sortKey: string | null; pageSize: number; sortDir?: 1 | -1 },
 ): ListUrlState {
   const out: ListUrlState = {};
   if (table.search.trim()) out.q = table.search;
-  if (table.sortKey && (table.sortKey !== defaults.sortKey || table.sortDir !== -1)) {
+  const defaultDir = defaults.sortDir ?? -1;
+  if (table.sortKey && (table.sortKey !== defaults.sortKey || table.sortDir !== defaultDir)) {
     out.sort = table.sortKey;
     out.dir = table.sortDir === 1 ? "asc" : "desc";
   }

@@ -991,6 +991,7 @@ export function ClientsPage() {
             title="All Clients"
             rows={pageData?.rows ?? []}
             columns={columns}
+            defaultSortDir={1}
             rowKey={(c) => c.sourceId}
             loading={tableQuery === null || clientsPage.isLoading}
             loadError={clientsPage.data ? undefined : clientsPage.error}
