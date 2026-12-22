@@ -14,6 +14,7 @@ import {
   mergeUncategorizedCategories,
 } from "../db/merge-uncategorized";
 import { isUncategorizedName } from "../shared/uncategorized";
+import { ALL_STARTER_CATEGORY_NAMES } from "../shared/expense-categories";
 import { validBankMatchOn } from "../server/repositories/lock-date";
 import { importLockDate } from "./records";
 
@@ -128,13 +129,16 @@ export function importExpense(ctx: ImportContext, raw: JsonRecord) {
       rawJson: JSON.stringify(raw),
     });
 
-  if (isRecord(raw.category)) importExpenseCategory(ctx, raw.category);
   // include[]=expense_profile: the recurring expense this one was created from.
   if (isRecord(raw.expense_profile))
-    importExpenseProfile(ctx, {
-      ...raw.expense_profile,
-      profileid: raw.expense_profile.profileid ?? raw.expense_profile.id ?? raw.profileid,
-    });
+    importExpenseProfile(
+      ctx,
+      {
+        ...raw.expense_profile,
+        profileid: raw.expense_profile.profileid ?? raw.expense_profile.id ?? raw.profileid,
+      },
+      !ctx.overwrites,
+    );
   importExpenseTax(ctx, expenseSourceId, 1, raw.taxName1, raw.taxPercent1, raw.taxAmount1);
   importExpenseTax(ctx, expenseSourceId, 2, raw.taxName2, raw.taxPercent2, raw.taxAmount2);
   if (isRecord(raw.attachment)) importExpenseAttachment(ctx, expenseSourceId, raw.attachment);
@@ -258,27 +262,10 @@ function ensureImportedBankConnection(
 }
 
 /**
- * The starter categories a fresh install seeds (src/server/repositories/expense-categories.ts),
- * by normalized name. Kept here (not imported) so the importer doesn't load the resources
- * repository that file depends on.
+ * The starter categories a fresh install seeds (legacy 13 + FreshBooks' starter set, #1179),
+ * by normalized name.
  */
-const SEEDED_CATEGORY_NAMES = new Set(
-  [
-    "Advertising & Marketing",
-    "Bank Fees",
-    "Cost of Goods Sold",
-    "Equipment",
-    "Insurance",
-    "Meals & Entertainment",
-    "Office Supplies",
-    "Professional Services",
-    "Rent",
-    "Software & Subscriptions",
-    "Telephone & Internet",
-    "Travel",
-    "Utilities",
-  ].map(normalizeCategoryName),
-);
+const SEEDED_CATEGORY_NAMES = new Set(ALL_STARTER_CATEGORY_NAMES.map(normalizeCategoryName));
 
 /** "Meals & Entertainment" and "meals and entertainment" are the same category. */
 export function normalizeCategoryName(name: string): string {
@@ -316,27 +303,58 @@ function moveCategoryReferences(ctx: ImportContext, from: string, to: string) {
  * Only untouched seeded rows (a starter name, never imported) are changed; categories the owner
  * created or renamed are left alone, and a real clash is still reported by the import.
  */
-export function foldSeededExpenseCategory(ctx: ImportContext, raw: JsonRecord): void {
+export function foldSeededExpenseCategory(ctx: ImportContext, raw: JsonRecord): boolean {
   const categorySourceId = sourceId(raw);
   const name = stringOrNull(raw.category);
+  const rawIsCogs = Boolean(raw.is_cogs);
+  const rawHasParent = Boolean(stringOrNull(raw.parentid));
   const seeded = (
     ctx.sqlite
       .prepare(
-        `SELECT source_id AS sourceId, category FROM expense_categories c
+        `SELECT source_id AS sourceId, category, is_cogs AS isCogs, parent_source_id AS parentSourceId
+         FROM expense_categories c
          WHERE NOT EXISTS (
            SELECT 1 FROM source_records r
            WHERE r.endpoint_id = 'expenseCategories' AND r.source_id = c.source_id
          )`,
       )
-      .all() as Array<{ sourceId: string; category: string | null }>
+      .all() as Array<{
+      sourceId: string;
+      category: string | null;
+      isCogs: number | null;
+      parentSourceId: string | null;
+    }>
   ).filter((row) => row.category && SEEDED_CATEGORY_NAMES.has(normalizeCategoryName(row.category)));
-  if (seeded.length === 0) return;
+  if (seeded.length === 0) return false;
 
   const sameId = seeded.find((row) => row.sourceId === categorySourceId);
-  const sameName = name
-    ? seeded.find((row) => normalizeCategoryName(row.category!) === normalizeCategoryName(name))
-    : undefined;
-  if (sameName?.sourceId === categorySourceId) return; // the upsert turns it into the import
+  const nameMatches = name
+    ? seeded.filter(
+        (row) =>
+          normalizeCategoryName(row.category!) === normalizeCategoryName(name) &&
+          Boolean(row.isCogs) === rawIsCogs,
+      )
+    : [];
+  const sameName =
+    nameMatches.find((row) => Boolean(row.parentSourceId) === rawHasParent) ?? nameMatches[0];
+  if (sameName?.sourceId === categorySourceId) return true; // the upsert turns it into the import
+  // A category created or renamed here sits on this id: don't fold another starter row into it.
+  if (
+    !sameId &&
+    ctx.sqlite
+      .prepare(
+        `SELECT 1 FROM expense_categories c
+         WHERE c.source_id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM source_records r
+             WHERE r.endpoint_id = 'expenseCategories' AND r.source_id = c.source_id
+           )
+         LIMIT 1`,
+      )
+      .get(categorySourceId)
+  ) {
+    return false;
+  }
 
   if (sameId) {
     // Another starter category sits on the FreshBooks id: give it the next free id.
@@ -356,6 +374,7 @@ export function foldSeededExpenseCategory(ctx: ImportContext, raw: JsonRecord): 
     moveCategoryReferences(ctx, sameName.sourceId, categorySourceId);
     ctx.sqlite.prepare("DELETE FROM expense_categories WHERE source_id = ?").run(sameName.sourceId);
   }
+  return false;
 }
 
 export function importExpenseCategory(ctx: ImportContext, raw: JsonRecord) {
@@ -537,8 +556,13 @@ function importExpenseAttachment(ctx: ImportContext, expenseSourceId: string, ra
  * Imports Paused, like recurring invoice templates: Freshbos creates expenses on its own schedule, so
  * a profile only runs here once the owner turns it on, after stopping it in FreshBooks. A re-import
  * never changes the status, schedule or count of a template the owner has set running.
+ *
+ * `keepExisting`: one that is already here stays as the owner has it. Only while it is Paused here and
+ * isn't deleted in FreshBooks do its next date and count move forward, so that turning it on later
+ * doesn't create expenses FreshBooks already made. After the last one FreshBooks may send no next
+ * date: the count still moves, and the date here stays.
  */
-export function importExpenseProfile(ctx: ImportContext, raw: JsonRecord) {
+export function importExpenseProfile(ctx: ImportContext, raw: JsonRecord, keepExisting = false) {
   const id = stringOrNull(raw.profileid ?? raw.id);
   if (!id) return;
   const amount = money(raw.amount);
@@ -549,6 +573,22 @@ export function importExpenseProfile(ctx: ImportContext, raw: JsonRecord) {
   // create again every expense FreshBooks already made.
   const nextDate = stringOrNull(raw.next_issue_date ?? raw.next_date);
   const deleted = numberOrNull(raw.vis_state) === 1;
+  const occurrences = numberOrNull(raw.occurrences_to_date) ?? 0;
+  if (
+    keepExisting &&
+    ctx.sqlite.prepare("SELECT 1 FROM recurring_expenses WHERE source_id = ?").get(id)
+  ) {
+    if (!deleted)
+      ctx.sqlite
+        .prepare(
+          `UPDATE recurring_expenses SET
+            next_date = MAX(COALESCE(next_date, @nextDate), COALESCE(@nextDate, next_date)),
+            occurrences = MAX(occurrences, @occurrences)
+          WHERE source_id = @id AND imported = 1 AND status = 'paused'`,
+        )
+        .run({ id, nextDate, occurrences });
+    return;
+  }
   const template = {
     vendor: stringOrNull(raw.vendor),
     notes: stringOrNull(raw.notes),
@@ -605,7 +645,7 @@ export function importExpenseProfile(ctx: ImportContext, raw: JsonRecord) {
       startDate: stringOrNull(raw.start_date),
       nextDate: deleted ? null : nextDate,
       endDate: stringOrNull(raw.end_date),
-      occurrences: numberOrNull(raw.occurrences_to_date) ?? 0,
+      occurrences,
       totalOccurrences: numberOrNull(raw.number_recurring ?? raw.numberRecurring) ?? 0,
       staffSourceId: stringOrNull(raw.staffid),
       vendor: template.vendor,

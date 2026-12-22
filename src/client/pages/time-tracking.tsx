@@ -2268,9 +2268,9 @@ export function TimeTrackingPage() {
       {/* ==================== 2. WEEK VIEW ==================== */}
       {view === "Week" && (
         <section className="card">
-          <div className="card-head">
+          <div className="card-head" style={{ flexWrap: "wrap" }}>
             <h2>Weekly Timesheet</h2>
-            <div className="actions">
+            <div className="actions" style={{ flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="btn sm"
@@ -2300,7 +2300,7 @@ export function TimeTrackingPage() {
 
           {showAddRow && (
             <div
-              className="pad"
+              className="phone-stack pad"
               style={{
                 display: "grid",
                 gridTemplateColumns: "1fr 1fr 1fr auto",
@@ -2697,7 +2697,7 @@ export function TimeTrackingPage() {
                     {cell.totalSec > 0 && (
                       <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 6 }}>
                         {cell.billedSec > 0 && (
-                          <div style={{ color: "var(--green)", fontWeight: 600 }}>
+                          <div style={{ color: "var(--success)", fontWeight: 600 }}>
                             Billed: {formatHMM(cell.billedSec)}
                           </div>
                         )}

@@ -14,7 +14,9 @@ import {
   useResourceList,
 } from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
-import { isUncategorizedName, UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
+import { UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
+import { ExpenseCategoryPicker } from "../../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../../components/expense-category-picker";
 import { PageHeader, StatusBadge } from "../../components/ui";
 import { Field, Modal } from "../../components/form-bits";
 import { DatePicker, MoneyInput } from "../../components/inputs";
@@ -188,7 +190,10 @@ export function ReconciliationsPage() {
           <Landmark size={36} color="var(--text-faint)" />
           <p className="muted">
             Add a bank account and import its transactions first, on{" "}
-            <Link to="/banking">Bank Connections</Link>.
+            <Link className="text-link" to="/banking">
+              Bank Connections
+            </Link>
+            .
           </p>
         </section>
       ) : (
@@ -829,13 +834,9 @@ function MatchModal({
   });
   const [busy, setBusy] = useState(false);
   // An expense refund lowers an expense category (FreshBooks asks which); blank: Uncategorized.
-  const categoriesQuery = useResourceList<GenericRow & { category?: string | null }>(
-    "expenseCategories",
-  );
-  const refundCategories = (categoriesQuery.data ?? [])
-    .map((c) => ({ id: String(c.sourceId), name: String(c.category ?? c.title ?? "").trim() }))
-    .filter((c) => c.name && !isUncategorizedName(c.name))
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories", undefined, {
+    list: { includeArchived: true },
+  });
   const currentRefundCategory =
     tx.match?.type === "expense_refund" ? (tx.match.sourceId ?? "") : "";
   const [refundCategory, setRefundCategory] = useState(currentRefundCategory);
@@ -1070,19 +1071,14 @@ function MatchModal({
       {amount < 0 ? (
         <div className="field" style={{ marginBottom: 8, maxWidth: 320 }}>
           <label htmlFor="expense-refund-category">Expense refund category</label>
-          <select
+          <ExpenseCategoryPicker
             id="expense-refund-category"
-            className="select"
+            categories={categoriesQuery.data}
             value={refundCategory}
-            onChange={(e) => setRefundCategory(e.target.value)}
-          >
-            <option value="">{UNCATEGORIZED_LABEL}</option>
-            {refundCategories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
+            keepHiddenId={currentRefundCategory}
+            onChange={(val) => setRefundCategory(val)}
+            placeholder={UNCATEGORIZED_LABEL}
+          />
         </div>
       ) : null}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

@@ -20,6 +20,8 @@ import { apiGet, apiSend, invalidateFinancialViews, useResourceList } from "../l
 import type { GenericRow } from "../lib/api";
 import { useClientNames } from "../lib/client-picker";
 import { ClientPicker } from "../components/client-picker";
+import { ExpenseCategoryPicker } from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
 import { useToday } from "../lib/business";
 import { formatDate, money } from "../lib/format";
 import { CUSTOM_RATE_ID, periodFor } from "../../shared/mileage";
@@ -57,6 +59,14 @@ export type MileageTrip = {
 
 type RatesResponse = { data: MileageSettings; canEdit: boolean };
 
+/** Saving or deleting a trip can change what the driver's later trips in the year are worth. */
+type TripSaved = { laterTripsChanged: number };
+
+function withLaterTrips(message: string, { laterTripsChanged: n }: TripSaved): string {
+  if (!n) return message;
+  return `${message}. The yearly distance changed the amount of ${n} later ${n === 1 ? "trip" : "trips"}.`;
+}
+
 const TRIPS_KEY = ["mileage-trips"];
 const RATES_KEY = ["mileage-rates"];
 
@@ -93,11 +103,14 @@ export function MileagePage() {
     )
       return;
     try {
-      await apiSend(`/api/expenses/mileage/${encodeURIComponent(t.source_id)}`, "DELETE");
+      const result = await apiSend<TripSaved>(
+        `/api/expenses/mileage/${encodeURIComponent(t.source_id)}`,
+        "DELETE",
+      );
       await qc.invalidateQueries({ queryKey: TRIPS_KEY });
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await invalidateFinancialViews(qc);
-      toast("Trip deleted", "success");
+      toast(withLaterTrips("Trip deleted", result), "success");
     } catch (err) {
       toast((err as Error).message, "error");
     }
@@ -271,7 +284,9 @@ function TripModal({
   const today = useToday();
   const baseCurrency = useBaseCurrency();
   const projects = useResourceList<GenericRow>("projects");
-  const categories = useResourceList<GenericRow>("expenseCategories");
+  const categories = useResourceList<RawExpenseCategoryRow>("expenseCategories", undefined, {
+    list: { includeArchived: true },
+  });
   const locked = trip ? tripInvoiced(trip) : false;
   const [f, setF] = useState<TripForm>(() => ({
     date: trip?.date ?? today,
@@ -338,13 +353,20 @@ function TripModal({
     }
     setSaving(true);
     try {
-      if (trip)
-        await apiSend(`/api/expenses/mileage/${encodeURIComponent(trip.source_id)}`, "PUT", body);
-      else await apiSend("/api/expenses/mileage", "POST", body);
+      const result = trip
+        ? await apiSend<TripSaved>(
+            `/api/expenses/mileage/${encodeURIComponent(trip.source_id)}`,
+            "PUT",
+            body,
+          )
+        : await apiSend<TripSaved>("/api/expenses/mileage", "POST", body);
       await qc.invalidateQueries({ queryKey: TRIPS_KEY });
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await invalidateFinancialViews(qc);
-      toast(trip ? "Trip saved" : "Trip logged and added to Expenses", "success");
+      toast(
+        withLaterTrips(trip ? "Trip saved" : "Trip logged and added to Expenses", result),
+        "success",
+      );
       onClose();
     } catch (err) {
       toast((err as Error).message, "error");
@@ -377,7 +399,10 @@ function TripModal({
             This trip's expense is on an invoice, so the trip can't change.
           </div>
         ) : null}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+        <div
+          className="phone-stack"
+          style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}
+        >
           <div className="field">
             <label htmlFor="trip-date">Date</label>
             <DatePicker id="trip-date" value={f.date} onChange={(v) => set("date", v)} />
@@ -504,19 +529,19 @@ function TripModal({
           </div>
           <div className="field">
             <label htmlFor="trip-category">Expense category</label>
-            <select
+            <ExpenseCategoryPicker
               id="trip-category"
-              className="select"
+              categories={categories.data}
               value={f.categorySourceId}
-              onChange={(e) => set("categorySourceId", e.target.value)}
-            >
-              <option value="">{trip?.category_name ? trip.category_name : "Automatic"}</option>
-              {(categories.data ?? []).map((c) => (
-                <option key={c.sourceId} value={c.sourceId}>
-                  {String(c.title ?? c.sourceId)}
-                </option>
-              ))}
-            </select>
+              keepHiddenId={trip?.category_source_id}
+              onChange={(v) => set("categorySourceId", v)}
+              leadingOption={{
+                value: "",
+                label: trip?.category_name ? trip.category_name : "Automatic",
+              }}
+              placeholder={trip?.category_name ? trip.category_name : "Automatic"}
+              uncategorizedMode="none"
+            />
           </div>
           <div className="field">
             <label htmlFor="trip-client">Client</label>

@@ -330,6 +330,53 @@ describe("agreements", () => {
     expect(res.status).toBe(409);
   });
 
+  it("makes a missing signed PDF again only when it's the same file, and keeps its fingerprint", async () => {
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    const token = tokenFor("sam@example.com");
+    t.setCookie("");
+    expect((await sign(token, { type: "typed", text: "Sam Client" })).status).toBe(200);
+    const key = `agreements/${a.sourceId}/signed.pdf`;
+    const pdf = t.storage.objects.get(key)!;
+    const fingerprint = async () =>
+      (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data.signedPdfHash;
+    const download = () =>
+      t.app.request(`https://books.example.com/api/public/agreements/${token}/pdf`);
+    const signedHash = await sha256Hex(pdf);
+    expect(await fingerprint()).toBe(signedHash);
+
+    // Nothing it's made from has changed: the same file is made and stored again.
+    t.storage.objects.delete(key);
+    expect((await download()).status).toBe(200);
+    expect(await sha256Hex(t.storage.objects.get(key)!)).toBe(signedHash);
+
+    // The client's name, which the PDF shows, has changed since: a new file would be another one.
+    await as(owner).request("PUT", `/api/resources/clients/${clientId}`, {
+      organization: "Globex Holdings",
+    });
+    t.storage.objects.delete(key);
+    const refused = await download();
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { code: string }).code).toBe("pdf_missing");
+    expect(t.storage.objects.has(key)).toBe(false);
+    expect(await fingerprint()).toBe(signedHash);
+    // The agreement's page still shows what was signed, by whom and when.
+    const page = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data;
+    expect(page).toMatchObject({ status: "completed", intact: true });
+    expect(page.contentHtml).toContain("Globex Corp hires Acme Inc. for $1,500.00");
+    expect(page.signers[0]).toMatchObject({
+      name: "Sam Client",
+      status: "signed",
+      signedAt: expect.any(String),
+      signature: { type: "typed", text: "Sam Client" },
+    });
+    expect(page.trail.map((e: any) => e.text)).toContain("Signed by Sam Client (typed signature)");
+
+    // The signed file is back in storage (from a backup): it's served again.
+    t.storage.objects.set(key, pdf);
+    expect((await download()).status).toBe(200);
+  });
+
   it("won't send with an unknown merge field, and a sent agreement can't be edited", async () => {
     const a = await draft({ bodyHtml: "<p>Hello {{client.nmae}}</p>" });
     const res = await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
@@ -510,6 +557,56 @@ describe("agreements", () => {
     expect(sends.some((s) => s.to.includes("sam@example.com") && /invoice/i.test(s.subject))).toBe(
       true,
     );
+  });
+
+  it("doesn't email a linked invoice that was archived before the client signed", async () => {
+    const invoice = any(
+      createTypedResource(t.db, "invoices", {
+        clientSourceId: clientId,
+        lines: [{ name: "First month", qty: 1, unitCost: 1500 }],
+      }),
+    );
+    const a = await draft({
+      signers: [{ name: "Sam Client", email: "sam@example.com" }],
+      invoiceSourceId: invoice.sourceId,
+      onSignedSendInvoice: true,
+    });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    const path = `/api/resources/invoices/${invoice.sourceId}`;
+    expect((await as(owner).request("PUT", path, { visibilityState: 2 })).status).toBe(200);
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    expect(sends.some((s) => /invoice/i.test(s.subject))).toBe(false);
+    const d = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data;
+    expect(d.onSignedResult.invoice.ok).toBe(false);
+    expect(d.onSignedResult.invoice.error).toMatch(/is archived.*Unarchive it first/);
+  });
+
+  it("doesn't email a linked invoice that was deleted before the client signed", async () => {
+    const invoice = any(
+      createTypedResource(t.db, "invoices", {
+        clientSourceId: clientId,
+        lines: [{ name: "First month", qty: 1, unitCost: 1500 }],
+      }),
+    );
+    const a = await draft({
+      signers: [{ name: "Sam Client", email: "sam@example.com" }],
+      invoiceSourceId: invoice.sourceId,
+      onSignedSendInvoice: true,
+    });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    await as(owner).request("DELETE", `/api/resources/invoices/${invoice.sourceId}`);
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    const d = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data;
+    expect(d.onSignedResult).toMatchObject({
+      invoice: { ok: false, error: "The invoice no longer exists." },
+    });
+    expect(sends.some((s) => /invoice/i.test(s.subject))).toBe(false);
   });
 });
 

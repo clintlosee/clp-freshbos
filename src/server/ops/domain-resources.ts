@@ -21,7 +21,13 @@ import {
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { diffValues } from "../../shared/audit-changes";
-import { bankConnections, bankTransactions, businessResources, clients } from "../../db/schema";
+import {
+  bankConnections,
+  bankTransactions,
+  businessResources,
+  clients,
+  timeEntries,
+} from "../../db/schema";
 import type { DatabaseClient } from "../../db/client";
 import {
   assertInvoiceTakesPayments,
@@ -36,6 +42,8 @@ import {
   listPageFromSql,
   listResources,
   normalizeVisibilityFields,
+  recurringTemplatePricingChanged,
+  unwrapBody,
   updateTypedResource,
 } from "../repositories/resources";
 import {
@@ -57,18 +65,22 @@ import {
 import { copyPreviousWeek } from "../repositories/time-copy";
 import { addTypedLinesToItems } from "../repositories/typed-line-items";
 import { canSeeProject } from "../services/record-scope";
-import type { ListPageScope, ResourceName } from "../repositories/resources";
+import type { ListPageScope, ResourceLookupOptions, ResourceName } from "../repositories/resources";
 import {
   assertBankTransactionUnlocked,
   forgetBankTransaction,
   removeBankMatch,
   transferCounterpart,
 } from "../repositories/reconciliation-lock";
-import { assertAccountTypeChangeable } from "../services/reconciliation-service";
+import {
+  assertAccountCurrencyChangeable,
+  assertAccountTypeChangeable,
+} from "../services/reconciliation-service";
 import { revokePublicToken } from "../services/auth-store";
 import {
   BLOCKED_GENERIC_RESOURCES,
   isValidEmail,
+  ROLE_DEFINITIONS,
   updateTeamMemberRecord,
 } from "../services/auth-service";
 import { generateNow, resumeClientTemplates, resumeTemplateSchedule } from "../recurring/recurring";
@@ -319,16 +331,51 @@ function seesEveryRecord(ctx: OpContext, resource: string): boolean {
   return !SCOPED_RESOURCES.has(resource) || isUnscoped(scopeOf(ctx));
 }
 
-export const ResourceRefInput = z.object({ resource: PathId, sourceId: PathId });
+export const ResourceRefInput = z.object({
+  resource: PathId,
+  sourceId: PathId,
+  clientSourceId: optionalText,
+});
+
+function lookupOptionsFor(
+  resource: string,
+  clientSourceId?: string,
+  body?: Record<string, unknown>,
+): ResourceLookupOptions | undefined {
+  if (resource !== "clientContacts") return undefined;
+  const explicit = clientSourceId?.trim() || null;
+  let fromBody: string | null = null;
+  if (body) {
+    const flat = stripProtectedKeys(body, resource);
+    fromBody =
+      stringOrNull(
+        flat.clientSourceId ?? flat.client_source_id ?? flat.clientid ?? flat.userid,
+      )?.trim() || null;
+  }
+  if (!explicit && !fromBody) return undefined;
+  return { clientSourceId: explicit, bodyClientSourceId: fromBody };
+}
+
+function resolvedLookupFor(
+  resource: string,
+  existing: unknown,
+  fallback?: ResourceLookupOptions,
+): ResourceLookupOptions | undefined {
+  if (resource !== "clientContacts") return fallback;
+  const clientId = isRecord(existing)
+    ? stringOrNull(existing.clientSourceId)?.trim() || null
+    : null;
+  return clientId ? { clientSourceId: clientId } : fallback;
+}
 
 export const get = defineOp({
   access: "session",
   input: ResourceRefInput,
-  run: (ctx, { resource, sourceId }) => {
+  run: (ctx, { resource, sourceId, clientSourceId }) => {
     const { db } = ctx;
     const name = readableResource(ctx, resource);
     assertNotBusinessWide(ctx, name);
-    const data = getResource(db, name, sourceId);
+    const data = getResource(db, name, sourceId, lookupOptionsFor(name, clientSourceId));
     if (!data) throw new OpError(404, "Not found");
     assertVisible(ctx, name, data);
     // Members without Invoices don't see a client's balances (#681).
@@ -354,11 +401,11 @@ export const get = defineOp({
 export const history = defineOp({
   access: "session",
   input: ResourceRefInput,
-  run: (ctx, { resource, sourceId }) => {
+  run: (ctx, { resource, sourceId, clientSourceId }) => {
     const name = readableResource(ctx, resource);
     assertNotBusinessWide(ctx, name);
     if (!isAuditedResource(name)) throw new OpError(404, "This record type has no change history");
-    const existing = getResource(ctx.db, name, sourceId);
+    const existing = getResource(ctx.db, name, sourceId, lookupOptionsFor(name, clientSourceId));
     if (existing) assertVisible(ctx, name, existing);
     else if (!isUnscoped(scopeOf(ctx))) throw new OpError(404, "Not found");
     return { data: recordHistory(ctx.sqlite, ctx.db, name, sourceId) };
@@ -743,9 +790,159 @@ function recordNewItems(ctx: OpContext, sourceIds: string[]) {
     });
 }
 
+/** Whether the signed-in member has Owner or Admin level (matching direct card charging). */
+function isOwnerOrAdmin(ctx: OpContext): boolean {
+  return (ctx.session?.member.permissions.level ?? 0) >= ROLE_DEFINITIONS.admin.level;
+}
+
+const isRecurringResource = (resource: string) =>
+  resource === "recurringProfiles" || resource === "invoiceProfiles";
+
+function firstDefined(body: Record<string, unknown>, keys: readonly string[]): unknown {
+  for (const key of keys) {
+    if (body[key] !== undefined) return body[key];
+  }
+  return undefined;
+}
+
+function normalizeUnbilledOption(raw: unknown): Record<string, unknown> | null {
+  if (!isRecord(raw) || (!raw.time && !raw.expenses)) return null;
+  return {
+    time: Boolean(raw.time),
+    expenses: Boolean(raw.expenses),
+    format: raw.format === "grouped" || raw.format === "simple" ? raw.format : "detailed",
+  };
+}
+
+/**
+ * Lifting a `portalRestricted` marker on a client or contact is an explicit owner-only action.
+ * Non-owner admins and other roles cannot clear it by passing `portalRestricted: false`.
+ */
+function assertPortalRestrictionLiftAllowed(
+  ctx: OpContext,
+  resource: ResourceName,
+  body: Record<string, unknown>,
+): void {
+  if (ctx.session?.member.role === "owner") return;
+  const flat = unwrapBody(body, resource);
+  if (flat.portalRestricted === false) {
+    throw new OpError(
+      403,
+      "Only the account owner can authorize portal access for a restricted contact",
+    );
+  }
+  if (resource === "clients" && Array.isArray(flat.contacts)) {
+    for (const contact of flat.contacts) {
+      if (isRecord(contact) && contact.portalRestricted === false) {
+        throw new OpError(
+          403,
+          "Only the account owner can authorize portal access for a restricted contact",
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Automatic card billing on recurring templates charges a client's saved payment method on issue,
+ * matching POST /api/invoices/:id/charge and /autopay: only owners and admins can turn it on,
+ * change the billed client, amount, lines, discount, currency or schedule on an AutoPay template,
+ * or resume a paused/deleted AutoPay template.
+ */
+function assertRecurringAutoBillAllowed(
+  ctx: OpContext,
+  resource: ResourceName,
+  body: Record<string, unknown>,
+  existing?: Record<string, unknown>,
+): void {
+  if (isOwnerOrAdmin(ctx)) return;
+  const flat = unwrapBody(body, resource);
+  const autoBillField = firstDefined(flat, ["autoBill", "auto_bill"]);
+  if (!existing) {
+    if (autoBillField ?? false) {
+      throw new OpError(
+        403,
+        "Only owners and admins can turn on automatic card billing for recurring templates",
+      );
+    }
+    return;
+  }
+
+  const wasAutoBill = Boolean(existing.autoBill);
+  const nextAutoBill = autoBillField !== undefined ? Boolean(autoBillField) : wasAutoBill;
+  if (!wasAutoBill && nextAutoBill) {
+    throw new OpError(
+      403,
+      "Only owners and admins can turn on automatic card billing for recurring templates",
+    );
+  }
+  if (!wasAutoBill) return;
+
+  const billingError =
+    "Only owners and admins can change billing or schedule details on a recurring template with automatic card billing";
+
+  const nextClient = firstDefined(flat, ["clientSourceId", "customerid", "clientid"]);
+  if (
+    nextClient !== undefined &&
+    stringOrNull(nextClient) !== stringOrNull(existing.clientSourceId)
+  )
+    throw new OpError(403, billingError);
+
+  const nextCurrency = firstDefined(flat, ["currencyCode", "currency_code"]);
+  if (
+    nextCurrency !== undefined &&
+    (stringOrNull(nextCurrency)?.toUpperCase() ?? null) !==
+      (stringOrNull(existing.currencyCode)?.toUpperCase() ?? null)
+  )
+    throw new OpError(403, billingError);
+
+  if (
+    flat.frequency !== undefined &&
+    stringOrNull(flat.frequency) !== stringOrNull(existing.frequency)
+  )
+    throw new OpError(403, billingError);
+
+  const nextDate = firstDefined(flat, ["nextDate", "next_date", "nextIssueDate"]);
+  if (nextDate !== undefined && stringOrNull(nextDate) !== stringOrNull(existing.nextDate))
+    throw new OpError(403, billingError);
+
+  if (
+    flat.totalOccurrences !== undefined &&
+    Math.max(0, Math.round(Number(flat.totalOccurrences) || 0)) !==
+      Number(existing.totalOccurrences ?? 0)
+  )
+    throw new OpError(403, billingError);
+
+  const wasActive = String(existing.status ?? "active").toLowerCase() === "active";
+  if (
+    flat.status !== undefined &&
+    !wasActive &&
+    String(flat.status ?? "").toLowerCase() === "active"
+  )
+    throw new OpError(403, billingError);
+
+  const nextVis = firstDefined(flat, ["visibilityState", "visibility_state", "vis_state"]);
+  if (Number(existing.visibilityState ?? 0) === 1 && nextVis !== undefined && Number(nextVis) !== 1)
+    throw new OpError(403, billingError);
+
+  const currentRaw = isRecord(existing.rawJson) ? existing.rawJson : {};
+  if (flat.onlinePaymentsEnabled === true && currentRaw.onlinePaymentsEnabled === false)
+    throw new OpError(403, billingError);
+
+  if (
+    "unbilled" in flat &&
+    JSON.stringify(normalizeUnbilledOption(flat.unbilled)) !==
+      JSON.stringify(normalizeUnbilledOption(currentRaw.unbilled))
+  )
+    throw new OpError(403, billingError);
+
+  if (recurringTemplatePricingChanged(ctx.db, resource, existing, body))
+    throw new OpError(403, billingError);
+}
+
 async function createResource(ctx: OpContext, input: z.infer<typeof CreateResourceInput>) {
   const resource = writableResource(ctx, "POST", input);
-  const body = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body));
+  const body = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body, resource));
   if (resource === "expenses") assertReceiptAllowed(ctx, body);
   const sendClientInvite = resource === "projects" && takeSendClientInvite(body, ctx);
   // Duplicate Project (#615): the copy keeps the source's settings, team and team rates.
@@ -762,6 +959,7 @@ async function createResource(ctx: OpContext, input: z.infer<typeof CreateResour
   }
   if (resource === "estimates") assertProposalImagesReadable(ctx, body);
   if (resource === "invoices" || resource === "estimates") assertClientBillable(ctx.db, body);
+  if (isRecurringResource(resource)) assertRecurringAutoBillAllowed(ctx, resource, body);
   if (resource === "clients") assertClientEmail(body);
   if (resource === "billVendors") assertVendorEmail(body);
   if (resource === "projects") {
@@ -787,9 +985,10 @@ async function createResource(ctx: OpContext, input: z.infer<typeof CreateResour
       // Settings → Accounting → Lock Date: a transaction dated in the locked period is rolled back.
       inTransaction(ctx.db, () => {
         inbox = prepareInboxDocument(ctx, resource, body);
-        const row = createTypedResource(ctx.db, resource, body, { actor: actorOf(ctx) }) as
-          | Record<string, unknown>
-          | undefined;
+        const row = createTypedResource(ctx.db, resource, body, {
+          actor: actorOf(ctx),
+          portalHolderAuthorized: isOwnerOrAdmin(ctx),
+        }) as Record<string, unknown> | undefined;
         assertTransactionUnlocked(ctx.db, resource, stringOrNull(row?.sourceId));
         if (inbox && row) fileInboxDocument(ctx, resource, inbox, row);
         newItems = addedItems(ctx.db, resource, stringOrNull(row?.sourceId), body);
@@ -852,6 +1051,7 @@ export const UpdateResourceInput = z.object({
   resource: PathId,
   sourceId: PathId,
   body: JsonObject,
+  clientSourceId: optionalText,
 });
 
 export const update = defineOp({
@@ -862,8 +1062,9 @@ export const update = defineOp({
     // loaded; a record that changed since is not overwritten.
     const { [EXPECTED_VERSION_KEY]: expected, ...body } = input.body;
     const resource = writableResource(ctx, "PUT", input);
+    const lookup = lookupOptionsFor(resource, input.clientSourceId, body);
     if (typeof expected === "string" && expected) {
-      const current = getResource(ctx.db, resource, input.sourceId);
+      const current = getResource(ctx.db, resource, input.sourceId, lookup);
       if (current) {
         assertVisible(ctx, resource, current);
         if (recordVersion(current) !== expected)
@@ -871,7 +1072,10 @@ export const update = defineOp({
       }
     }
     const result = await updateResource(ctx, { ...input, body });
-    const saved = result.data ? getResource(ctx.db, resource, input.sourceId) : undefined;
+    const savedLookup = resolvedLookupFor(resource, result.data, lookup);
+    const saved = result.data
+      ? getResource(ctx.db, resource, input.sourceId, savedLookup)
+      : undefined;
     return { ...result, ...(saved ? { version: recordVersion(saved) } : {}) };
   },
 });
@@ -886,11 +1090,13 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
   const { db } = ctx;
   const resource = writableResource(ctx, "PUT", input);
   const { sourceId } = input;
-  const existing = getResource(db, resource, sourceId);
+  const lookup = lookupOptionsFor(resource, input.clientSourceId, input.body);
+  const existing = getResource(db, resource, sourceId, lookup);
   if (!existing) throw new OpError(404, "Not found");
   assertVisible(ctx, resource, existing);
+  const exactLookup = resolvedLookupFor(resource, existing, lookup);
 
-  const scoped = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body), existing);
+  const scoped = scopeWriteBody(ctx, resource, stripProtectedKeys(input.body, resource), existing);
   delete scoped.sourceId;
   const { body } = await asClientError(() => normalizeVisibilityFields(scoped));
   const sendClientInvite = resource === "projects" && takeSendClientInvite(body, ctx);
@@ -903,10 +1109,14 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
   const projectServiceList = resource === "projects" ? takeProjectServiceIds(ctx, body) : null;
   if (setsDeleted(body)) {
     requirePermission(ctx, "DELETE", `/api/resources/${resource}/${encodeURIComponent(sourceId)}`);
-    await removeResource(ctx, resource, sourceId);
-    return { ok: true as const, data: getResource(db, resource, sourceId) };
+    await removeResource(ctx, resource, sourceId, exactLookup);
+    return { ok: true as const, data: getResource(db, resource, sourceId, exactLookup) };
   }
   const existingRecord = existing as Record<string, unknown>;
+  if (isRecurringResource(resource))
+    assertRecurringAutoBillAllowed(ctx, resource, body, existingRecord);
+  if (resource === "clients" || resource === "clientContacts")
+    assertPortalRestrictionLiftAllowed(ctx, resource, body);
   if (resource === "clients") assertClientEmail(body);
   if (resource === "billVendors") assertVendorEmail(body, existingRecord);
   if (
@@ -946,6 +1156,15 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
         rawJson: currentRaw,
       },
       accountType,
+    );
+    assertAccountCurrencyChangeable(
+      db,
+      {
+        sourceId,
+        currencyCode: stringOrNull(existingRecord.currencyCode),
+        rawJson: currentRaw,
+      },
+      currencyCode,
     );
     // Set on the Accounting page; it has no column of its own. It posts an opening entry (#757).
     const nextRaw = nextOpeningBalanceRaw(
@@ -1086,7 +1305,11 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
     } | null = null;
     const updated = await asClientError(() =>
       inTransaction(db, () => {
-        let row = updateTypedResource(db, resource, sourceId, body);
+        let row = updateTypedResource(db, resource, sourceId, body, exactLookup, {
+          actor: actorOf(ctx),
+          portalHolderAuthorized: isOwnerOrAdmin(ctx),
+          canLiftPortalRestriction: ctx.session?.member.role === "owner",
+        });
         if (isRecord(row) && "expensesKeptWithPreviousClient" in row) {
           const {
             expensesKeptWithPreviousClient,
@@ -1240,22 +1463,32 @@ function setsDeleted(body: Record<string, unknown>): boolean {
 export const remove = defineOp({
   access: "session",
   input: ResourceRefInput,
-  run: (ctx, input) => removeResource(ctx, writableResource(ctx, "DELETE", input), input.sourceId),
+  run: (ctx, input) => {
+    const resource = writableResource(ctx, "DELETE", input);
+    return removeResource(
+      ctx,
+      resource,
+      input.sourceId,
+      lookupOptionsFor(resource, input.clientSourceId),
+    );
+  },
 });
 
 async function removeResource(
   ctx: OpContext,
   resource: ReturnType<typeof writableResource>,
   sourceId: string,
+  lookup?: ResourceLookupOptions,
 ) {
   {
     const { db } = ctx;
-    const existing = getResource(db, resource, sourceId);
+    const existing = getResource(db, resource, sourceId, lookup);
     if (!existing) throw new OpError(404, "Not found");
     assertVisible(ctx, resource, existing);
     assertMayDelete(ctx, resource, existing);
     // Contractors only view their assigned projects; deleting one is a change too.
     scopeWriteBody(ctx, resource, {}, existing);
+    const exactLookup = resolvedLookupFor(resource, existing, lookup);
     const before = auditSnapshot(db, resource, sourceId);
 
     if (resource === "bankConnections") {
@@ -1271,7 +1504,7 @@ async function removeResource(
     } else if (isTypedResource(resource)) {
       assertTransactionUnlocked(db, resource, sourceId);
       // Repository errors keep their own status (e.g. 409 for an invoice that has payments).
-      deleteTypedResource(db, resource, sourceId);
+      deleteTypedResource(db, resource, sourceId, exactLookup);
     } else {
       db.update(businessResources)
         .set({ status: "deleted", visibilityState: 1, updatedAt: new Date().toISOString() })
@@ -1429,9 +1662,10 @@ export const action = defineOp({
       invoicesAsProjectManager(ctx, input.sourceId);
     const alsoNeeds = ACTION_ALSO_NEEDS[input.action];
     if (alsoNeeds && !asManager) requirePermission(ctx, alsoNeeds[0], alsoNeeds[1]);
-    let body = stripProtectedKeys(input.body);
+    let body = stripProtectedKeys(input.body, resource);
     let expenseCounts: { expensesAdded: number; expensesOtherCurrency: number } | null = null;
     if (input.action === "generate_invoice" && resource === "projects") {
+      assertClientRefsVisible(ctx, body, { resource });
       const prepared = projectInvoiceBody(ctx, input.sourceId, body, asManager);
       body = prepared.body;
       expenseCounts = {
@@ -1439,6 +1673,7 @@ export const action = defineOp({
         expensesOtherCurrency: prepared.expensesOtherCurrency,
       };
     } else if (input.action === "generate_invoice" && resource === "timeEntries") {
+      assertClientRefsVisible(ctx, body, { resource });
       const prepared = clientInvoiceBody(ctx, body);
       body = prepared.body;
       if (prepared.expensesAdded || prepared.expensesOtherCurrency)
@@ -1505,7 +1740,6 @@ export const action = defineOp({
       // members who can see everyone's time; ids given in the body are checked one by one below.
       if (scopeOf(ctx).timeEntries !== "all")
         throw new OpError(403, "Invoicing time across entries needs access to everyone's time");
-      assertClientRefsVisible(ctx, body);
     } else {
       throw new OpError(404, "Not found");
     }
@@ -1520,11 +1754,66 @@ export const action = defineOp({
         assertVisible(ctx, "timeEntries", getResource(ctx.db, "timeEntries", String(id)));
       }
     }
-    // The client an invoice is made out to (a project without one takes it from the body).
-    if (input.action === "generate_invoice") assertClientRefsVisible(ctx, body);
+    // Caller-supplied client/project/expense refs for generate_invoice were already checked above
+    // before projectInvoiceBody / clientInvoiceBody appended server-derived extraLines.
+    if (input.action === "apply_credit") {
+      assertClientRefsVisible(ctx, body, { resource });
+      if (resource === "creditNotes") {
+        const invId = stringOrNull(
+          body.invoiceSourceId ?? body.invoice_source_id ?? body.invoiceid ?? body.invoice_id,
+        )?.trim();
+        if (invId) {
+          const inv = getResource(ctx.db, "invoices", invId);
+          if (inv) assertVisible(ctx, "invoices", inv);
+        }
+      } else if (resource === "invoices") {
+        const cnId = stringOrNull(
+          body.creditNoteSourceId ?? body.credit_note_source_id ?? body.creditid ?? body.credit_id,
+        )?.trim();
+        if (cnId) {
+          const cn = getResource(ctx.db, "creditNotes", cnId);
+          if (cn) assertVisible(ctx, "creditNotes", cn);
+        }
+      }
+    }
+    if (input.action === "stop_timer" && resource === "timeEntries") {
+      const mine = actorOf(ctx).userSourceId;
+      const activeTimer =
+        (existing as Record<string, unknown> | undefined) ??
+        ctx.db
+          .select()
+          .from(timeEntries)
+          .where(and(eq(timeEntries.activeTimer, true), eq(timeEntries.isLogged, false)))
+          .all()
+          .find((t) => !mine || !t.identitySourceId || t.identitySourceId === mine);
+      if (activeTimer) {
+        assertVisible(ctx, "timeEntries", activeTimer);
+        const raw = isRecord(activeTimer.rawJson) ? activeTimer.rawJson : {};
+        const syncTimer = isRecord(raw.timer) && raw.timer.sync === true ? raw.timer : null;
+        const resumeId =
+          syncTimer && typeof syncTimer.resume_entry_id === "string"
+            ? syncTimer.resume_entry_id.trim()
+            : "";
+        if (resumeId) {
+          const target = getResource(ctx.db, "timeEntries", resumeId);
+          if (target) {
+            assertVisible(ctx, "timeEntries", target);
+            scopeWriteBody(ctx, "timeEntries", {}, target);
+          }
+        }
+      }
+    }
     if (input.action === "convert_to_project")
       return convertEstimateToProject(ctx, input.sourceId, body);
     if (input.action === "generate_now") {
+      if (
+        Boolean((existing as Record<string, unknown> | undefined)?.autoBill) &&
+        !isOwnerOrAdmin(ctx)
+      )
+        throw new OpError(
+          403,
+          "Only owners and admins can generate and charge an automatic-billing recurring invoice",
+        );
       // Recurring template → invoice now (src/server/recurring), dated today and delivered as the
       // template says (emailed or a draft; AutoPay charges the saved card).
       try {
@@ -1650,6 +1939,25 @@ export const action = defineOp({
       if (!result.ok) ctx.setStatus(400);
       return result;
     }
+    if (
+      isRecurringResource(resource) &&
+      Boolean((existing as Record<string, unknown> | undefined)?.autoBill) &&
+      !isOwnerOrAdmin(ctx)
+    ) {
+      if (input.action === "duplicate")
+        throw new OpError(
+          403,
+          "Only owners and admins can duplicate a recurring template with automatic card billing",
+        );
+      if (
+        RESTORE_ACTIONS.has(input.action) &&
+        Number((existing as Record<string, unknown> | undefined)?.visibilityState ?? 0) === 1
+      )
+        throw new OpError(
+          403,
+          "Only owners and admins can restore a deleted recurring template with automatic card billing",
+        );
+    }
     const before = auditSnapshot(ctx.db, resource, input.sourceId);
     const clientWasDeleted =
       resource === "clients" &&
@@ -1670,7 +1978,12 @@ export const action = defineOp({
       input.sourceId,
       input.action,
       body,
-      { actor: actorOf(ctx), emailAttachments },
+      {
+        actor: actorOf(ctx),
+        emailAttachments,
+        canSeeClient: clientFilterOf(ctx),
+        portalHolderAuthorized: isOwnerOrAdmin(ctx),
+      },
     );
     // A restored template picks up from today, without billing the dates it missed (#325).
     if (templateBefore && result.ok) resumeTemplateSchedule(ctx.db, input.sourceId, templateBefore);

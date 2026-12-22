@@ -179,6 +179,68 @@ test("the timer stays with the business it was filled in", async ({ page, browse
   await owner.context.close();
 });
 
+test("the popped-out timer shows the business it was popped out from", async ({
+  page,
+  browser,
+}) => {
+  const owner = await newLogin(page, browser, { role: "owner", businessId: "primary" });
+  const betaName = uniq("Beta Studio");
+  await createBusiness(owner.page, betaName, owner.home.id);
+  const alpha = owner.page;
+  await alpha.goto("/timer");
+  const work = uniq("Alpha work");
+  await alpha.getByLabel("Note", { exact: true }).fill(work);
+
+  const openTimer = async (tab: typeof alpha) => {
+    await tab.getByRole("button", { name: "Help" }).click();
+    await tab.getByRole("button", { name: "Open timer" }).click();
+  };
+  const popOut = async (tab: typeof alpha) => {
+    await openTimer(tab);
+    const opened = tab.context().waitForEvent("page");
+    await tab.getByRole("button", { name: "Pop out timer" }).click();
+    return opened;
+  };
+  await alpha.goto("/");
+  const win = await popOut(alpha);
+  await expect(win.getByLabel("Note", { exact: true })).toHaveValue(work);
+
+  // The same tab switches to Beta and pops out again into the same window: Beta's timer, not Alpha's.
+  await switchTo(alpha, betaName);
+  await openTimer(alpha);
+  await alpha.getByRole("button", { name: "Pop out timer" }).click();
+  await expect(win).toHaveURL(/\/timer/);
+  await expect(win.getByLabel("Note", { exact: true })).toHaveValue("");
+  expect(owner.context.pages()).toHaveLength(2);
+  await owner.context.close();
+});
+
+test("a new expense starts in the currency last used in that business", async ({
+  page,
+  browser,
+}) => {
+  const owner = await newLogin(page, browser, { role: "owner" });
+  const p = owner.page;
+  const name = uniq("Maple Studio");
+  const made = await p.request.post("/api/businesses", {
+    data: { name, country: "CA", currency: "CAD", timezone: "UTC" },
+    headers: { Origin: new URL(p.url()).origin, "X-Freshbos-Business": owner.home.id },
+  });
+  expect(made.status()).toBe(201);
+  const total = p.getByRole("textbox", { name: /^Total \(tax included\)/ });
+  // An expense in USD, in the first business.
+  await p.goto("/expenses/new");
+  await p.getByRole("combobox", { name: "Merchant / Vendor *" }).fill("Paper Supply Co");
+  await total.fill("10");
+  await p.getByRole("button", { name: "Save Expense" }).click();
+  await expect(p).toHaveURL(/\/expenses(\/\d+)?$/);
+
+  await switchTo(p, name);
+  await p.goto("/expenses/new");
+  await expect(total).toHaveAccessibleName(/CAD/);
+  await owner.context.close();
+});
+
 test("an existing login is invited to a second business: accept, roles per business, leave", async ({
   page,
   browser,
@@ -280,6 +342,7 @@ test("accepting needs a confirmed sign-in email; an invitation can be declined",
   await apiIn(olivia.page, quiet, "PUT", "/api/settings/emails", {
     provider: "smtp",
     smtpHost: "",
+    password: olivia.password,
   });
   const sam = await newLogin(olivia.page, browser, {
     role: "employee",
@@ -711,7 +774,10 @@ test("a portal sign-in keeps its business through cleanup, sign-out and expired 
 }) => {
   const beta = await createBusiness(page, uniq("Studio"));
   const email = `buyer-${beta}@example.com`;
-  await apiIn(page, beta, "PUT", "/api/settings/emails", { provider: "cloudflare" });
+  await apiIn(page, beta, "PUT", "/api/settings/emails", {
+    provider: "cloudflare",
+    password: OWNER.password,
+  });
   const { data: client } = await apiIn(page, beta, "POST", "/api/resources/clients", {
     organization: "Studio Client",
     email,

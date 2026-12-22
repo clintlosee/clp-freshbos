@@ -13,7 +13,7 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 
 | Variable                                                          | Kind   | Purpose                                                                                                                                                                                                                                                                                     |
 | ----------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `APP_URL`                                                         | var    | Public URL, e.g. `https://books.example.com`. Used for links in emails, share links and Stripe redirects                                                                                                                                                                                    |
+| `APP_URL`                                                         | var    | Public URL, e.g. `https://books.example.com`. Used for links in emails, share links and Stripe redirects. Anything after the address is ignored                                                                                                                                             |
 | `ENVIRONMENT`                                                     | var    | `development` locally (relaxes origin checks, shows error details). Anything else is production                                                                                                                                                                                             |
 | `ALLOWED_ORIGINS`                                                 | var    | Extra origins allowed to call the API with credentials (comma separated)                                                                                                                                                                                                                    |
 | `APP_EVENTS_RETENTION_DAYS`                                       | var    | Days to keep the activity log. Default 365, `0` keeps it forever. Changes to financial records, settings, banking and team members (the audit trail) are kept at least 7 years (2,562 days) whatever this says, and the log's 100,000-row cap never removes them                            |
@@ -38,7 +38,7 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 | `SENTRY_SAMPLE_RATE`, `SENTRY_TRACES_SAMPLE_RATE`                 | var    | Share of errors (default `1`) and of requests traced (default `0`, no tracing) sent to Sentry, from `0` to `1`                                                                                                                                                                              |
 | `RECEIPTS_EMAIL`                                                  | var    | The address [receipts are emailed to](receipts.md#emailing-receipts-in). When set, mail to any other address is refused                                                                                                                                                                     |
 | `FRESHBOS_REPOSITORY`                                             | var    | Your copy's GitHub repository (`owner/name`) for the update banner's links ([updating.md](updating.md)). When set, it's used instead of the repository found from the build                                                                                                                 |
-| `UPDATE_CHECK`                                                    | var    | `off` stops the check for newer releases and the security release emails ([updating.md](updating.md))                                                                                                                                                                                       |
+| `UPDATE_CHECK`                                                    | var    | `off` (or `false`, `0`, `no`) stops the check for newer releases and the security release emails ([updating.md](updating.md))                                                                                                                                                               |
 | `STRIPE_API_BASE_URL`                                             | var    | Development only (`ENVIRONMENT=development`): sends Stripe API calls to a mock server (see [Stripe](#stripe)). Anywhere else, any value but `https://api.stripe.com` is refused with an error                                                                                               |
 | `FRESHBOOKS_API_BASE_URL`                                         | var    | Development only (`ENVIRONMENT=development`): sends every FreshBooks request (sign-in, API, files) to a [mock server](importing-from-freshbooks.md#trying-the-import-without-a-freshbooks-account-development). Ignored anywhere else                                                       |
 | `OIDC_ALLOW_LOCALHOST`                                            | var    | Development only (`ENVIRONMENT=development`): allows `http://localhost` / `127.0.0.1` OIDC issuers and endpoints for local testing ([oidc.md](oidc.md)). Refused in production                                                                                                              |
@@ -60,8 +60,9 @@ the longest of the CRA's six years and the IRS's seven years for business record
 
 Freshbos supports optional OpenID Connect sign-in (Pocket ID or any standard OIDC provider) with
 PKCE (`S256`), account linking in My Account, and opt-in automatic non-owner user provisioning.
-Configure it in **Settings → Single Sign-On (OIDC)** as the account owner. Local email and password
-sign-in always stays available as a break-glass fallback. See [docs/oidc.md](oidc.md).
+Configure it in **Settings → Single Sign-On (OIDC)** as the account owner of the first business.
+Local email and password sign-in always stays available as a break-glass fallback. See
+[docs/oidc.md](oidc.md).
 
 ## Email
 
@@ -122,8 +123,9 @@ A single-business install works as before with the business's own email.
 
 Freshbos supports optional OpenID Connect sign-in (Pocket ID or any standard OIDC provider) with
 PKCE (`S256`), account linking in My Account, and opt-in automatic non-owner user provisioning.
-Configure it in **Settings → Single Sign-On (OIDC)** as the account owner. Local email and password
-sign-in always stays available as a break-glass fallback. See [docs/oidc.md](oidc.md).
+Configure it in **Settings → Single Sign-On (OIDC)** as the account owner of the first business.
+Local email and password sign-in always stays available as a break-glass fallback. See
+[docs/oidc.md](oidc.md).
 
 ## Email templates
 
