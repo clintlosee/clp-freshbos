@@ -1,3 +1,4 @@
+import { sha256Hex } from "../security/passwords";
 import { EMAIL_PROVIDER_NAMES } from "../../shared/email-providers";
 import { formatBusinessDate } from "../../shared/field-date-format";
 import type { EmailProvider } from "../../shared/email-providers";
@@ -334,6 +335,13 @@ function normalizeProvider(value: string | null): EmailProvider | null {
   return v === "smtp" || v === "cloudflare" || v === "resend" || v === "postmark" ? v : null;
 }
 
+/** Whether mail goes out from the business email: no EMAIL_FROM, SMTP_FROM or Settings → Email From address. */
+export function fromAddressIsBusinessEmail(db: DatabaseClient): boolean {
+  const settings = readSettings(db) as Record<string, any>;
+  const emails = isRecord(settings.emails) ? settings.emails : {};
+  return !(str(readEnv("EMAIL_FROM")) ?? str(readEnv("SMTP_FROM")) ?? str(emails.smtpFrom));
+}
+
 /** SMTP config from env (SMTP_*) first, then Settings → Email. Sender defaults to the business email. */
 export function resolveSmtpConfig(db: DatabaseClient): SmtpConfig {
   const settings = readSettings(db) as Record<string, any>;
@@ -381,6 +389,20 @@ export function resolveEmailTransportConfig(db: DatabaseClient): EmailTransportC
   if (!apiKey && provider === "postmark") apiKey = str(readEnv("POSTMARK_SERVER_TOKEN"));
   if (!apiKey) apiKey = str(emails.apiKey);
   return { ...smtp, provider, apiKey };
+}
+
+/**
+ * A fingerprint of where this business's email goes and the account it signs in with (provider,
+ * server, port, user, password, key). Recorded in the directory with whoever saved it, so a later
+ * restore that points the same record at another server no longer matches (account-mail.ts).
+ */
+export function emailTransportFingerprint(db: DatabaseClient): string {
+  const cfg = resolveEmailTransportConfig(db) as Record<string, unknown>;
+  const pick = ["provider", "host", "port", "secure", "user", "pass", "apiKey"].map((k) => [
+    k,
+    cfg[k] ?? null,
+  ]);
+  return sha256Hex(JSON.stringify(pick));
 }
 
 /**
@@ -454,7 +476,17 @@ export function businessEmailIsInstallOwned(db: DatabaseClient): boolean {
   if (!isEmailConfigured(db)) return false;
   const cfg = resolveEmailTransportConfig(db);
   if (cfg.provider === "cloudflare") return true;
-  if (cfg.provider === "smtp") return str(readEnv("SMTP_HOST")) !== null;
+  if (cfg.provider === "smtp") {
+    // The Worker's server with a user and password from Settings → Email is the business's own
+    // account on that server (its Sent folder or log may be readable): install-owned only when
+    // the credentials in use come from the Worker too, or there are none.
+    if (str(readEnv("SMTP_HOST")) === null) return false;
+    const envUser = str(readEnv("SMTP_USER"));
+    const envPass = str(readEnv("SMTP_PASS"));
+    return (
+      (cfg.user === null || cfg.user === envUser) && (cfg.pass === null || cfg.pass === envPass)
+    );
+  }
   const envKey =
     str(readEnv("EMAIL_API_KEY")) ??
     (cfg.provider === "resend"
@@ -472,6 +504,14 @@ export function emailTransportChangedByRole(db: DatabaseClient): string | null {
   const emails = isRecord(settings.emails) ? settings.emails : null;
   const role = emails?.transportChangedByRole;
   return typeof role === "string" && role.trim() ? role.trim().toLowerCase() : null;
+}
+
+/** User id of whoever last saved this business's sending setup, or null when unknown. */
+export function emailTransportChangedByUserId(db: DatabaseClient): string | null {
+  const settings = readSettings(db) as Record<string, unknown>;
+  const emails = isRecord(settings.emails) ? settings.emails : null;
+  const id = emails?.transportChangedByUserId;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
 }
 
 /**
@@ -738,7 +778,7 @@ const SEARCHED_COLUMNS = [
 ];
 
 /** The search of GET /api/emails: any of the email's addresses, subject, body, document or status. */
-function matchesSentEmailQuery(
+export function matchesSentEmailQuery(
   row: typeof sentEmails.$inferSelect,
   q: string | undefined,
 ): boolean {
@@ -902,9 +942,9 @@ function withPortalLink(
   if (!url || body.includes(url)) return body;
   const block = `${linkLine}\n${url}`;
   const sig = signature?.trim();
-  const trimmed = body.replace(/\s+$/, "");
+  const trimmed = body.trimEnd();
   if (sig && trimmed.endsWith(sig)) {
-    const before = trimmed.slice(0, trimmed.length - sig.length).replace(/\s+$/, "");
+    const before = trimmed.slice(0, trimmed.length - sig.length).trimEnd();
     return `${before ? `${before}\n\n` : ""}${block}\n\n${sig}`;
   }
   return trimmed ? `${trimmed}\n\n${block}` : block;
@@ -1031,7 +1071,7 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
       if (accountUrl && resolvedBody !== null && !resolvedBody.includes(accountUrl)) {
         const t = documentTranslator(docLocale.language, docLocale);
         const footer = `${t("portalEmailFooter", { business: businessName || APP_NAME })}\n${accountUrl}`;
-        resolvedBody = `${resolvedBody.replace(/\s+$/, "")}\n\n--\n${footer}`;
+        resolvedBody = `${resolvedBody.trimEnd()}\n\n--\n${footer}`;
       }
     }
   } else if (entityType === "credit_note" && entitySourceId && !finished) {

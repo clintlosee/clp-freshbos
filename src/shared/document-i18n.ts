@@ -248,6 +248,15 @@ const EN = {
     "Remove this card? Recurring invoices will then need to be paid with their pay link.",
   cardRemoved: "Your card was removed.",
   removeCardError: "Couldn't remove the card. Please try again.",
+  savedBankAccount: "Saved bank account",
+  savedBankAutoBill: "Your recurring invoices are debited from this bank account automatically.",
+  savedBankNoAutoBill:
+    "This bank account is kept for automatic payments. No recurring invoice debits it right now.",
+  removeBankAccount: "Remove bank account",
+  removeBankConfirm:
+    "Remove this bank account? Recurring invoices will then need to be paid with their pay link.",
+  bankRemoved: "Your bank account was removed.",
+  removeBankError: "Couldn't remove the bank account. Please try again.",
   addPaymentMethod: "Add a payment method",
   updatePaymentMethod: "Update payment method",
   addPaymentMethodIntro:
@@ -471,7 +480,7 @@ const EN = {
     "Unfortunately, your payment of {amount} to {business} for invoice {number} was unsuccessful. We tried {method}.",
   paymentFailedReason: "Reason: {reason}",
   paymentFailedRetry:
-    "We'll try {method} again on {date}. To pay another way, or to use a different card or bank account, pay the invoice online.",
+    "We'll try {method} again on {date}. To pay another way, pay the invoice online.",
   paymentFailedDeclined:
     "Please pay the invoice online, with a different card or bank account if you need to.",
   paymentFailedView: "View and pay the invoice: {link}",
@@ -723,6 +732,16 @@ const FR: Dictionary = {
     "Supprimer cette carte ? Les factures récurrentes devront alors être payées avec leur lien de paiement.",
   cardRemoved: "Votre carte a été supprimée.",
   removeCardError: "Impossible de supprimer la carte. Veuillez réessayer.",
+  savedBankAccount: "Compte bancaire enregistré",
+  savedBankAutoBill:
+    "Vos factures récurrentes sont prélevées automatiquement sur ce compte bancaire.",
+  savedBankNoAutoBill:
+    "Ce compte bancaire est conservé pour les paiements automatiques. Aucune facture récurrente n'y est prélevée pour le moment.",
+  removeBankAccount: "Supprimer le compte bancaire",
+  removeBankConfirm:
+    "Supprimer ce compte bancaire ? Les factures récurrentes devront alors être payées avec leur lien de paiement.",
+  bankRemoved: "Votre compte bancaire a été supprimé.",
+  removeBankError: "Impossible de supprimer le compte bancaire. Veuillez réessayer.",
   addPaymentMethod: "Ajouter un moyen de paiement",
   updatePaymentMethod: "Modifier le moyen de paiement",
   addPaymentMethodIntro:
@@ -954,7 +973,7 @@ const FR: Dictionary = {
     "Malheureusement, votre paiement de {amount} à {business} pour la facture {number} n'a pas abouti. Nous avons essayé {method}.",
   paymentFailedReason: "Motif : {reason}",
   paymentFailedRetry:
-    "Nous essaierons à nouveau {method} le {date}. Pour payer autrement, ou avec une autre carte ou un autre compte bancaire, payez la facture en ligne.",
+    "Nous essaierons à nouveau {method} le {date}. Pour payer autrement, payez la facture en ligne.",
   paymentFailedDeclined:
     "Veuillez payer la facture en ligne, avec une autre carte ou un autre compte bancaire si nécessaire.",
   paymentFailedView: "Consulter et payer la facture : {link}",
@@ -1203,6 +1222,15 @@ const ES: Dictionary = {
     "¿Eliminar esta tarjeta? Las facturas recurrentes tendrán que pagarse con su enlace de pago.",
   cardRemoved: "Su tarjeta se ha eliminado.",
   removeCardError: "No se pudo eliminar la tarjeta. Inténtelo de nuevo.",
+  savedBankAccount: "Cuenta bancaria guardada",
+  savedBankAutoBill: "Sus facturas recurrentes se cargan automáticamente a esta cuenta bancaria.",
+  savedBankNoAutoBill:
+    "Esta cuenta bancaria se guarda para pagos automáticos. Ahora mismo ninguna factura recurrente se carga a ella.",
+  removeBankAccount: "Eliminar cuenta bancaria",
+  removeBankConfirm:
+    "¿Eliminar esta cuenta bancaria? Las facturas recurrentes tendrán que pagarse con su enlace de pago.",
+  bankRemoved: "Su cuenta bancaria se ha eliminado.",
+  removeBankError: "No se pudo eliminar la cuenta bancaria. Inténtelo de nuevo.",
   addPaymentMethod: "Añadir un método de pago",
   updatePaymentMethod: "Actualizar método de pago",
   addPaymentMethodIntro:
@@ -1430,7 +1458,7 @@ const ES: Dictionary = {
     "Lamentablemente, su pago de {amount} a {business} por la factura {number} no se completó. Intentamos cobrar en {method}.",
   paymentFailedReason: "Motivo: {reason}",
   paymentFailedRetry:
-    "Volveremos a intentarlo con {method} el {date}. Para pagar de otra forma, o con otra tarjeta o cuenta bancaria, pague la factura en línea.",
+    "Volveremos a intentarlo con {method} el {date}. Para pagar de otra forma, pague la factura en línea.",
   paymentFailedDeclined:
     "Pague la factura en línea, con otra tarjeta o cuenta bancaria si es necesario.",
   paymentFailedView: "Ver y pagar la factura: {link}",
@@ -1684,6 +1712,16 @@ const DE: Dictionary = {
     "Diese Karte entfernen? Wiederkehrende Rechnungen müssen dann über ihren Zahlungslink bezahlt werden.",
   cardRemoved: "Ihre Karte wurde entfernt.",
   removeCardError: "Die Karte konnte nicht entfernt werden. Bitte versuchen Sie es erneut.",
+  savedBankAccount: "Gespeichertes Bankkonto",
+  savedBankAutoBill:
+    "Ihre wiederkehrenden Rechnungen werden automatisch von diesem Bankkonto abgebucht.",
+  savedBankNoAutoBill:
+    "Dieses Bankkonto ist für automatische Zahlungen gespeichert. Derzeit wird es von keiner wiederkehrenden Rechnung belastet.",
+  removeBankAccount: "Bankkonto entfernen",
+  removeBankConfirm:
+    "Dieses Bankkonto entfernen? Wiederkehrende Rechnungen müssen dann über ihren Zahlungslink bezahlt werden.",
+  bankRemoved: "Ihr Bankkonto wurde entfernt.",
+  removeBankError: "Das Bankkonto konnte nicht entfernt werden. Bitte versuchen Sie es erneut.",
   addPaymentMethod: "Zahlungsmethode hinzufügen",
   updatePaymentMethod: "Zahlungsmethode ändern",
   addPaymentMethodIntro:
@@ -1919,7 +1957,7 @@ const DE: Dictionary = {
     "Leider ist Ihre Zahlung von {amount} an {business} für Rechnung {number} fehlgeschlagen. Wir haben {method} belastet.",
   paymentFailedReason: "Grund: {reason}",
   paymentFailedRetry:
-    "Wir versuchen es am {date} erneut mit {method}. Um anders zu bezahlen oder eine andere Karte oder ein anderes Bankkonto zu verwenden, bezahlen Sie die Rechnung online.",
+    "Wir versuchen es am {date} erneut mit {method}. Um anders zu bezahlen, bezahlen Sie die Rechnung online.",
   paymentFailedDeclined:
     "Bitte bezahlen Sie die Rechnung online, bei Bedarf mit einer anderen Karte oder einem anderen Bankkonto.",
   paymentFailedView: "Rechnung ansehen und bezahlen: {link}",
@@ -2170,6 +2208,16 @@ const IT: Dictionary = {
     "Rimuovere questa carta? Le fatture ricorrenti dovranno poi essere pagate con il relativo link di pagamento.",
   cardRemoved: "La tua carta è stata rimossa.",
   removeCardError: "Impossibile rimuovere la carta. Riprova.",
+  savedBankAccount: "Conto bancario salvato",
+  savedBankAutoBill:
+    "Le tue fatture ricorrenti vengono addebitate automaticamente su questo conto bancario.",
+  savedBankNoAutoBill:
+    "Questo conto bancario è conservato per i pagamenti automatici. Al momento nessuna fattura ricorrente lo addebita.",
+  removeBankAccount: "Rimuovi conto bancario",
+  removeBankConfirm:
+    "Rimuovere questo conto bancario? Le fatture ricorrenti dovranno poi essere pagate con il relativo link di pagamento.",
+  bankRemoved: "Il tuo conto bancario è stato rimosso.",
+  removeBankError: "Impossibile rimuovere il conto bancario. Riprova.",
   addPaymentMethod: "Aggiungi un metodo di pagamento",
   updatePaymentMethod: "Aggiorna il metodo di pagamento",
   addPaymentMethodIntro:
@@ -2397,7 +2445,7 @@ const IT: Dictionary = {
     "Purtroppo il suo pagamento di {amount} a {business} per la fattura {number} non è andato a buon fine. Abbiamo provato con {method}.",
   paymentFailedReason: "Motivo: {reason}",
   paymentFailedRetry:
-    "Riproveremo con {method} il {date}. Per pagare in altro modo, o con un'altra carta o un altro conto bancario, paghi la fattura online.",
+    "Riproveremo con {method} il {date}. Per pagare in altro modo, paghi la fattura online.",
   paymentFailedDeclined:
     "Paghi la fattura online, con un'altra carta o un altro conto bancario se necessario.",
   paymentFailedView: "Visualizza e paga la fattura: {link}",
@@ -2650,6 +2698,16 @@ const NL: Dictionary = {
     "Deze kaart verwijderen? Terugkerende facturen moeten dan met hun betaallink worden betaald.",
   cardRemoved: "Uw kaart is verwijderd.",
   removeCardError: "De kaart kon niet worden verwijderd. Probeer het opnieuw.",
+  savedBankAccount: "Opgeslagen bankrekening",
+  savedBankAutoBill:
+    "Uw terugkerende facturen worden automatisch van deze bankrekening afgeschreven.",
+  savedBankNoAutoBill:
+    "Deze bankrekening is bewaard voor automatische betalingen. Er wordt nu geen terugkerende factuur van afgeschreven.",
+  removeBankAccount: "Bankrekening verwijderen",
+  removeBankConfirm:
+    "Deze bankrekening verwijderen? Terugkerende facturen moeten dan met hun betaallink worden betaald.",
+  bankRemoved: "Uw bankrekening is verwijderd.",
+  removeBankError: "De bankrekening kon niet worden verwijderd. Probeer het opnieuw.",
   addPaymentMethod: "Betaalmethode toevoegen",
   updatePaymentMethod: "Betaalmethode wijzigen",
   addPaymentMethodIntro:
@@ -2875,7 +2933,7 @@ const NL: Dictionary = {
     "Helaas is uw betaling van {amount} aan {business} voor factuur {number} niet gelukt. We hebben {method} geprobeerd.",
   paymentFailedReason: "Reden: {reason}",
   paymentFailedRetry:
-    "We proberen {method} opnieuw op {date}. Wilt u op een andere manier betalen, of met een andere kaart of bankrekening, betaal de factuur dan online.",
+    "We proberen {method} opnieuw op {date}. Wilt u op een andere manier betalen, betaal de factuur dan online.",
   paymentFailedDeclined: "Betaal de factuur online, zo nodig met een andere kaart of bankrekening.",
   paymentFailedView: "Factuur bekijken en betalen: {link}",
   receiptSubject: "{business} heeft uw betaling voor factuur {number} ontvangen",
@@ -3121,6 +3179,16 @@ const PT: Dictionary = {
     "Remover este cartão? As faturas recorrentes terão então de ser pagas com o respetivo link de pagamento.",
   cardRemoved: "O seu cartão foi removido.",
   removeCardError: "Não foi possível remover o cartão. Tente novamente.",
+  savedBankAccount: "Conta bancária guardada",
+  savedBankAutoBill:
+    "As suas faturas recorrentes são debitadas automaticamente nesta conta bancária.",
+  savedBankNoAutoBill:
+    "Esta conta bancária está guardada para pagamentos automáticos. Neste momento nenhuma fatura recorrente a debita.",
+  removeBankAccount: "Remover conta bancária",
+  removeBankConfirm:
+    "Remover esta conta bancária? As faturas recorrentes terão então de ser pagas com o respetivo link de pagamento.",
+  bankRemoved: "A sua conta bancária foi removida.",
+  removeBankError: "Não foi possível remover a conta bancária. Tente novamente.",
   addPaymentMethod: "Adicionar um método de pagamento",
   updatePaymentMethod: "Atualizar método de pagamento",
   addPaymentMethodIntro:
@@ -3345,7 +3413,7 @@ const PT: Dictionary = {
     "Infelizmente, o seu pagamento de {amount} a {business} pela fatura {number} não foi concluído. Tentámos {method}.",
   paymentFailedReason: "Motivo: {reason}",
   paymentFailedRetry:
-    "Voltaremos a tentar {method} em {date}. Para pagar de outra forma, ou com outro cartão ou conta bancária, pague a fatura online.",
+    "Voltaremos a tentar {method} em {date}. Para pagar de outra forma, pague a fatura online.",
   paymentFailedDeclined: "Pague a fatura online, com outro cartão ou conta bancária se necessário.",
   paymentFailedView: "Ver e pagar a fatura: {link}",
   receiptSubject: "{business} recebeu o seu pagamento da fatura {number}",
@@ -3592,6 +3660,15 @@ const SV: Dictionary = {
     "Ta bort det här kortet? Återkommande fakturor måste då betalas via sin betalningslänk.",
   cardRemoved: "Ditt kort har tagits bort.",
   removeCardError: "Det gick inte att ta bort kortet. Försök igen.",
+  savedBankAccount: "Sparat bankkonto",
+  savedBankAutoBill: "Dina återkommande fakturor dras automatiskt från det här bankkontot.",
+  savedBankNoAutoBill:
+    "Det här bankkontot är sparat för automatiska betalningar. Ingen återkommande faktura drar från det just nu.",
+  removeBankAccount: "Ta bort bankkonto",
+  removeBankConfirm:
+    "Ta bort det här bankkontot? Återkommande fakturor måste då betalas via sin betalningslänk.",
+  bankRemoved: "Ditt bankkonto har tagits bort.",
+  removeBankError: "Det gick inte att ta bort bankkontot. Försök igen.",
   addPaymentMethod: "Lägg till en betalningsmetod",
   updatePaymentMethod: "Uppdatera betalningsmetod",
   addPaymentMethodIntro:
@@ -3815,7 +3892,7 @@ const SV: Dictionary = {
     "Tyvärr gick din betalning på {amount} till {business} för faktura {number} inte igenom. Vi försökte med {method}.",
   paymentFailedReason: "Orsak: {reason}",
   paymentFailedRetry:
-    "Vi försöker med {method} igen den {date}. Om du vill betala på annat sätt, eller med ett annat kort eller bankkonto, betala fakturan online.",
+    "Vi försöker med {method} igen den {date}. Om du vill betala på annat sätt, betala fakturan online.",
   paymentFailedDeclined:
     "Betala fakturan online, med ett annat kort eller bankkonto om det behövs.",
   paymentFailedView: "Visa och betala fakturan: {link}",
@@ -4062,6 +4139,15 @@ const DA: Dictionary = {
     "Fjern dette kort? Tilbagevendende fakturaer skal så betales via deres betalingslink.",
   cardRemoved: "Dit kort er fjernet.",
   removeCardError: "Kortet kunne ikke fjernes. Prøv igen.",
+  savedBankAccount: "Gemt bankkonto",
+  savedBankAutoBill: "Dine tilbagevendende fakturaer trækkes automatisk fra denne bankkonto.",
+  savedBankNoAutoBill:
+    "Denne bankkonto er gemt til automatiske betalinger. Ingen tilbagevendende faktura trækker på den lige nu.",
+  removeBankAccount: "Fjern bankkonto",
+  removeBankConfirm:
+    "Fjern denne bankkonto? Tilbagevendende fakturaer skal så betales via deres betalingslink.",
+  bankRemoved: "Din bankkonto er fjernet.",
+  removeBankError: "Bankkontoen kunne ikke fjernes. Prøv igen.",
   addPaymentMethod: "Tilføj en betalingsmetode",
   updatePaymentMethod: "Opdater betalingsmetode",
   addPaymentMethodIntro:
@@ -4285,7 +4371,7 @@ const DA: Dictionary = {
     "Desværre gik din betaling på {amount} til {business} for faktura {number} ikke igennem. Vi forsøgte med {method}.",
   paymentFailedReason: "Årsag: {reason}",
   paymentFailedRetry:
-    "Vi forsøger med {method} igen den {date}. Vil du betale på en anden måde, eller med et andet kort eller en anden bankkonto, så betal fakturaen online.",
+    "Vi forsøger med {method} igen den {date}. Vil du betale på en anden måde, så betal fakturaen online.",
   paymentFailedDeclined:
     "Betal venligst fakturaen online, med et andet kort eller en anden bankkonto om nødvendigt.",
   paymentFailedView: "Se og betal fakturaen: {link}",
@@ -4532,6 +4618,15 @@ const NB: Dictionary = {
     "Fjerne dette kortet? Gjentakende fakturaer må da betales med betalingslenken sin.",
   cardRemoved: "Kortet ditt er fjernet.",
   removeCardError: "Kortet kunne ikke fjernes. Prøv igjen.",
+  savedBankAccount: "Lagret bankkonto",
+  savedBankAutoBill: "De gjentakende fakturaene dine trekkes automatisk fra denne bankkontoen.",
+  savedBankNoAutoBill:
+    "Denne bankkontoen er lagret for automatiske betalinger. Ingen gjentakende faktura trekker fra den nå.",
+  removeBankAccount: "Fjern bankkonto",
+  removeBankConfirm:
+    "Fjerne denne bankkontoen? Gjentakende fakturaer må da betales med betalingslenken sin.",
+  bankRemoved: "Bankkontoen din er fjernet.",
+  removeBankError: "Bankkontoen kunne ikke fjernes. Prøv igjen.",
   addPaymentMethod: "Legg til en betalingsmetode",
   updatePaymentMethod: "Oppdater betalingsmetode",
   addPaymentMethodIntro:
@@ -4752,7 +4847,7 @@ const NB: Dictionary = {
     "Dessverre gikk ikke betalingen din på {amount} til {business} for faktura {number} gjennom. Vi forsøkte med {method}.",
   paymentFailedReason: "Årsak: {reason}",
   paymentFailedRetry:
-    "Vi prøver {method} igjen den {date}. Vil du betale på en annen måte, eller med et annet kort eller en annen bankkonto, kan du betale fakturaen på nett.",
+    "Vi prøver {method} igjen den {date}. Vil du betale på en annen måte, kan du betale fakturaen på nett.",
   paymentFailedDeclined:
     "Betal fakturaen på nett, med et annet kort eller en annen bankkonto om nødvendig.",
   paymentFailedView: "Se og betal fakturaen: {link}",
@@ -5002,6 +5097,15 @@ const HR: Dictionary = {
     "Ukloniti ovu karticu? Ponavljajući računi tada će se morati platiti putem poveznice za plaćanje.",
   cardRemoved: "Vaša kartica je uklonjena.",
   removeCardError: "Karticu nije moguće ukloniti. Pokušajte ponovno.",
+  savedBankAccount: "Spremljeni bankovni račun",
+  savedBankAutoBill: "Vaši ponavljajući računi automatski se terete s ovog bankovnog računa.",
+  savedBankNoAutoBill:
+    "Ovaj bankovni račun spremljen je za automatska plaćanja. Trenutačno ga ne tereti nijedan ponavljajući račun.",
+  removeBankAccount: "Ukloni bankovni račun",
+  removeBankConfirm:
+    "Ukloniti ovaj bankovni račun? Ponavljajući računi tada će se morati platiti putem poveznice za plaćanje.",
+  bankRemoved: "Vaš bankovni račun je uklonjen.",
+  removeBankError: "Bankovni račun nije moguće ukloniti. Pokušajte ponovno.",
   addPaymentMethod: "Dodajte način plaćanja",
   updatePaymentMethod: "Ažurirajte način plaćanja",
   addPaymentMethodIntro:
@@ -5227,7 +5331,7 @@ const HR: Dictionary = {
     "Nažalost, vaše plaćanje od {amount} za {business} za račun {number} nije uspjelo. Pokušali smo s {method}.",
   paymentFailedReason: "Razlog: {reason}",
   paymentFailedRetry:
-    "Ponovno ćemo pokušati s {method} dana {date}. Ako želite platiti drugačije ili drugom karticom ili bankovnim računom, platite račun online.",
+    "Ponovno ćemo pokušati s {method} dana {date}. Ako želite platiti drugačije, platite račun online.",
   paymentFailedDeclined:
     "Platite račun online, prema potrebi drugom karticom ili bankovnim računom.",
   paymentFailedView: "Pregledajte i platite račun: {link}",
@@ -5474,6 +5578,15 @@ const ET: Dictionary = {
     "Kas eemaldada see kaart? Korduvad arved tuleb siis tasuda nende makselingi kaudu.",
   cardRemoved: "Sinu kaart eemaldati.",
   removeCardError: "Kaarti ei õnnestunud eemaldada. Proovi uuesti.",
+  savedBankAccount: "Salvestatud pangakonto",
+  savedBankAutoBill: "Sinu korduvad arved võetakse sellelt pangakontolt automaatselt.",
+  savedBankNoAutoBill:
+    "See pangakonto on salvestatud automaatsete maksete jaoks. Praegu ükski korduv arve seda ei kasuta.",
+  removeBankAccount: "Eemalda pangakonto",
+  removeBankConfirm:
+    "Kas eemaldada see pangakonto? Korduvad arved tuleb siis tasuda nende makselingi kaudu.",
+  bankRemoved: "Sinu pangakonto eemaldati.",
+  removeBankError: "Pangakontot ei õnnestunud eemaldada. Proovi uuesti.",
   addPaymentMethod: "Lisa makseviis",
   updatePaymentMethod: "Uuenda makseviisi",
   addPaymentMethodIntro:
@@ -5694,7 +5807,7 @@ const ET: Dictionary = {
     "Kahjuks ei õnnestunud teie makse summas {amount} ettevõttele {business} arve {number} eest. Proovisime: {method}.",
   paymentFailedReason: "Põhjus: {reason}",
   paymentFailedRetry:
-    "Proovime uuesti ({method}) kuupäeval {date}. Kui soovite maksta muul viisil või teise kaardi või pangakontoga, tasuge arve veebis.",
+    "Proovime uuesti ({method}) kuupäeval {date}. Kui soovite maksta muul viisil, tasuge arve veebis.",
   paymentFailedDeclined: "Palun tasuge arve veebis, vajaduse korral teise kaardi või pangakontoga.",
   paymentFailedView: "Vaata ja tasu arve: {link}",
   receiptSubject: "{business} sai teie makse arve {number} eest",
@@ -5940,6 +6053,16 @@ const EL: Dictionary = {
     "Να αφαιρεθεί αυτή η κάρτα; Τα επαναλαμβανόμενα τιμολόγια θα πρέπει τότε να πληρώνονται με τον σύνδεσμο πληρωμής τους.",
   cardRemoved: "Η κάρτα σας αφαιρέθηκε.",
   removeCardError: "Δεν ήταν δυνατή η αφαίρεση της κάρτας. Δοκιμάστε ξανά.",
+  savedBankAccount: "Αποθηκευμένος τραπεζικός λογαριασμός",
+  savedBankAutoBill:
+    "Τα επαναλαμβανόμενα τιμολόγιά σας χρεώνονται αυτόματα σε αυτόν τον τραπεζικό λογαριασμό.",
+  savedBankNoAutoBill:
+    "Αυτός ο τραπεζικός λογαριασμός φυλάσσεται για αυτόματες πληρωμές. Προς το παρόν κανένα επαναλαμβανόμενο τιμολόγιο δεν τον χρεώνει.",
+  removeBankAccount: "Αφαίρεση τραπεζικού λογαριασμού",
+  removeBankConfirm:
+    "Να αφαιρεθεί αυτός ο τραπεζικός λογαριασμός; Τα επαναλαμβανόμενα τιμολόγια θα πρέπει τότε να πληρώνονται με τον σύνδεσμο πληρωμής τους.",
+  bankRemoved: "Ο τραπεζικός λογαριασμός σας αφαιρέθηκε.",
+  removeBankError: "Δεν ήταν δυνατή η αφαίρεση του τραπεζικού λογαριασμού. Δοκιμάστε ξανά.",
   addPaymentMethod: "Προσθήκη τρόπου πληρωμής",
   updatePaymentMethod: "Ενημέρωση τρόπου πληρωμής",
   addPaymentMethodIntro:
@@ -6174,7 +6297,7 @@ const EL: Dictionary = {
     "Δυστυχώς, η πληρωμή σας ύψους {amount} προς {business} για το τιμολόγιο {number} δεν ολοκληρώθηκε. Δοκιμάσαμε: {method}.",
   paymentFailedReason: "Αιτία: {reason}",
   paymentFailedRetry:
-    "Θα δοκιμάσουμε ξανά ({method}) στις {date}. Για να πληρώσετε διαφορετικά ή με άλλη κάρτα ή τραπεζικό λογαριασμό, πληρώστε το τιμολόγιο online.",
+    "Θα δοκιμάσουμε ξανά ({method}) στις {date}. Για να πληρώσετε διαφορετικά, πληρώστε το τιμολόγιο online.",
   paymentFailedDeclined:
     "Πληρώστε το τιμολόγιο online, με άλλη κάρτα ή τραπεζικό λογαριασμό αν χρειάζεται.",
   paymentFailedView: "Δείτε και πληρώστε το τιμολόγιο: {link}",
@@ -6424,6 +6547,15 @@ const RO: Dictionary = {
     "Eliminați acest card? Facturile recurente vor trebui apoi plătite prin linkul lor de plată.",
   cardRemoved: "Cardul dumneavoastră a fost eliminat.",
   removeCardError: "Cardul nu a putut fi eliminat. Încercați din nou.",
+  savedBankAccount: "Cont bancar salvat",
+  savedBankAutoBill: "Facturile recurente vă sunt debitate automat din acest cont bancar.",
+  savedBankNoAutoBill:
+    "Acest cont bancar este păstrat pentru plăți automate. În prezent nicio factură recurentă nu îl debitează.",
+  removeBankAccount: "Eliminați contul bancar",
+  removeBankConfirm:
+    "Eliminați acest cont bancar? Facturile recurente vor trebui apoi plătite prin linkul lor de plată.",
+  bankRemoved: "Contul dumneavoastră bancar a fost eliminat.",
+  removeBankError: "Contul bancar nu a putut fi eliminat. Încercați din nou.",
   addPaymentMethod: "Adăugați o metodă de plată",
   updatePaymentMethod: "Actualizați metoda de plată",
   addPaymentMethodIntro:
@@ -6655,7 +6787,7 @@ const RO: Dictionary = {
     "Din păcate, plata dvs. de {amount} către {business} pentru factura {number} nu a reușit. Am încercat cu {method}.",
   paymentFailedReason: "Motiv: {reason}",
   paymentFailedRetry:
-    "Vom încerca din nou cu {method} la {date}. Pentru a plăti altfel sau cu alt card ori alt cont bancar, plătiți factura online.",
+    "Vom încerca din nou cu {method} la {date}. Pentru a plăti altfel, plătiți factura online.",
   paymentFailedDeclined:
     "Vă rugăm să plătiți factura online, cu alt card sau alt cont bancar dacă este nevoie.",
   paymentFailedView: "Vizualizați și plătiți factura: {link}",
@@ -6905,6 +7037,15 @@ const RU: Dictionary = {
     "Удалить эту карту? Тогда регулярные счета нужно будет оплачивать по ссылке на оплату.",
   cardRemoved: "Ваша карта удалена.",
   removeCardError: "Не удалось удалить карту. Попробуйте ещё раз.",
+  savedBankAccount: "Сохранённый банковский счёт",
+  savedBankAutoBill: "Ваши регулярные счета автоматически списываются с этого банковского счёта.",
+  savedBankNoAutoBill:
+    "Этот банковский счёт сохранён для автоматических платежей. Сейчас ни один регулярный счёт с него не списывается.",
+  removeBankAccount: "Удалить банковский счёт",
+  removeBankConfirm:
+    "Удалить этот банковский счёт? Тогда регулярные счета нужно будет оплачивать по ссылке на оплату.",
+  bankRemoved: "Ваш банковский счёт удалён.",
+  removeBankError: "Не удалось удалить банковский счёт. Попробуйте ещё раз.",
   addPaymentMethod: "Добавить способ оплаты",
   updatePaymentMethod: "Изменить способ оплаты",
   addPaymentMethodIntro:
@@ -7128,7 +7269,7 @@ const RU: Dictionary = {
     "К сожалению, ваш платёж на сумму {amount} для {business} по счёту {number} не прошёл. Мы пытались списать оплату: {method}.",
   paymentFailedReason: "Причина: {reason}",
   paymentFailedRetry:
-    "Мы попробуем снова ({method}) {date}. Чтобы оплатить иначе или другой картой либо банковским счётом, оплатите счёт онлайн.",
+    "Мы попробуем снова ({method}) {date}. Чтобы оплатить иначе, оплатите счёт онлайн.",
   paymentFailedDeclined:
     "Пожалуйста, оплатите счёт онлайн, при необходимости другой картой или банковским счётом.",
   paymentFailedView: "Просмотреть и оплатить счёт: {link}",

@@ -36,18 +36,34 @@ To see which FreshBooks features Freshbos has, and which are still missing, see
   of accounts. FreshBooks' chart of accounts is also kept for reference.
 - Team members, without access: they get no password and no invite email, and
   keep their FreshBooks role (admin, manager, employee, accountant or
-  contractor). Send each one an invite from Team Members when they should sign
-  in. People who are no longer active in FreshBooks come in archived. You (the
-  owner running the import) and anyone already on your team aren't added again.
-  This needs the `user:teams:read` scope, like every Read scope (see below).
+  contractor; a FreshBooks owner comes in as an admin). They can't sign in or
+  reset a password until you send them an invite from Team Members. People who
+  are no longer active in FreshBooks come in archived. You (the owner running
+  the import) and anyone already on your team aren't added again. An admin
+  running the import adds no one with more than they have themselves (role,
+  modules, permissions and clients, as with their invites), and none at all
+  without Invite Team Members. A role or status you change here stays when you
+  import again. People imported before Freshbos marked them this way are
+  marked when you update (an invite already emailed to them still works), and
+  an imported Owner who never signed in becomes an Admin. This needs the
+  `user:teams:read` scope, like every Read scope (see below).
 - FreshBooks reports (invoice details, manual journal entries, payments collected, profit and loss,
   tax summary, trial balance), kept for reference
 - Your business details and logo, used only to fill settings that are still
   empty in Freshbos
 
 Not imported: **retainers**. FreshBooks' API has no endpoint that lists them.
-Clients only say that they have one (`has_retainer`, `retainer_id`). Set them
-up again in Freshbos under Clients → client → Set Up Retainer.
+Clients only say that they have one (`has_retainer`, `retainer_id`), so after an
+import Freshbos lists **These clients have a retainer in FreshBooks**, in the
+import summary and on the Retainers page. Set Up Retainer next to a client opens
+the form on that client's page (Clients → client → Retainer → Set Up Retainer).
+
+- A client leaves the list once it has a retainer in Freshbos.
+- Owners and admins can take one client off with **No longer needed**, or the
+  whole list with **Dismiss all**. It stays off when you import again. A client
+  that gets a retainer in FreshBooks later is added by the next import.
+- Only team members who can create invoices see the list, and only the clients
+  their Client Access lets them see.
 
 Every record keeps its raw FreshBooks JSON in the `source_records` table.
 Passwords, payment gateway credentials and email settings are never imported.
@@ -112,6 +128,11 @@ cloudflared tunnel --url http://localhost:5173
 Open the `https://….trycloudflare.com` address it prints, sign in there, and
 register that address's redirect URI in your FreshBooks app (or set `APP_URL`
 to it in `.dev.vars`). The address changes each time the quick tunnel starts.
+
+Anyone with the tunnel's address reaches your dev server. It won't serve the
+checkout's `data/` and `backups/` folders (where `pnpm run freshbooks:import`
+keeps its database and FreshBooks token, and `pnpm run backup` its copies), or
+any `.sqlite`, `*token*.json` or `.env` file. Stop the tunnel when you're done.
 
 ## 2. Connect
 
@@ -193,7 +214,14 @@ run already rewrote every record imported earlier, so a first import makes no
 extra calls.
 If a FreshBooks record happens to have the same ID as a record you created in
 Freshbos, that FreshBooks record is not imported and the import lists it in
-its messages.
+its messages. So are the records that belong to it: when a FreshBooks client is
+skipped this way, its invoices, estimates, payments, credits, projects, time
+and expenses are skipped too, so none of them (or their contacts) land on your
+client with that ID.
+
+In the default mode, the contacts of a client imported earlier stay as you left
+them: a contact you removed or changed doesn't come back with a new invoice. A
+contact you kept out of the client portal stays out in both modes.
 
 Receipts that were already downloaded are not downloaded again.
 

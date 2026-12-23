@@ -161,7 +161,7 @@ import {
   overpaymentInvoiceSourceId,
 } from "../../shared/credits";
 import { billLineCategory } from "../../shared/bill-category";
-import { isEntryStart, validateResourceBody } from "./validation";
+import { isEntryStart, MAX_TOTAL_OCCURRENCES, validateResourceBody } from "./validation";
 import {
   billPaymentMismatch,
   billPaymentProblem,
@@ -201,6 +201,7 @@ import {
 import { emptyUnbilledTime, monthlyProfitLoss, summarizeUnbilledTime } from "./reports";
 import { expenseCost, loadRecoverableExpenseTaxMinor } from "./income";
 import { bankTransactionListRow } from "../services/reconciliation-service";
+import type { TransactionMatch } from "../services/reconciliation-service";
 import {
   canonicalUncategorized,
   isUncategorizedName,
@@ -328,6 +329,8 @@ export type ListResourcesOptions = {
   limit?: number | null;
   /** Rows to skip before the page starts. */
   offset?: number | null;
+  /** Bank transactions: the match as the reader may see it (Client Access hides other clients'). */
+  visibleMatch?: (match: TransactionMatch | null) => TransactionMatch | null;
 };
 
 type Body = Record<string, unknown>;
@@ -439,9 +442,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** How far back a recurring schedule may start: each missed period is caught up when it is saved. */
+export const MAX_SCHEDULE_LOOKBACK_YEARS = 10;
+
+/** Refuses a schedule whose next run is more than MAX_SCHEDULE_LOOKBACK_YEARS before today. */
+export function assertRecentScheduleStart(date: string | null | undefined, today: string): void {
+  if (!date) return;
+  const year = Number(today.slice(0, 4)) - MAX_SCHEDULE_LOOKBACK_YEARS;
+  const earliest = `${String(year).padStart(4, "0")}${today.slice(4, 10)}`;
+  if (date.slice(0, 10) < earliest)
+    throw httpError(
+      400,
+      `The next date can't be more than ${MAX_SCHEDULE_LOOKBACK_YEARS} years in the past`,
+    );
+}
+
 /** Keys that hold credentials. Matched case-insensitively against the end of the key (after dropping `_`/`-`). */
 const CREDENTIAL_KEY_RE =
-  /(pass|password|passwordhash|hash|salt|secret|apikey|token|accesstoken|accessurl|privatekey|credentials?)$/i;
+  /(pass|password|passwordhash|hash|salt|secret|apikey|token|accesstoken|accessurl|privatekey|credentials?|jwt)$/i;
+
+/** Omits the remote attachment token once the file has been stored locally. */
+function formatExpenseAttachment<T extends { jwt?: string | null; fileSourceId?: string | null }>(
+  row: T,
+): Omit<T, "jwt"> & { jwt?: string | null } {
+  if (!row.fileSourceId) return row;
+  const { jwt: _jwt, ...rest } = row;
+  return rest;
+}
 
 /**
  * Drops credential-like keys (tokens, access URLs, secrets, password hashes) from a JSON value.
@@ -1120,11 +1147,17 @@ export function recordSystemOtherIncome(
     amountMinor: number;
     currency: string;
     note: string;
+    /**
+     * The client of the invoice it came from: the record names them and their invoice, so Client
+     * Access must see it as theirs.
+     */
+    clientSourceId?: string | null;
     /** Kept on the record's raw JSON: what it was booked for (a Card Rounding's payment). */
     extra?: Record<string, unknown>;
   },
 ): Record<string, unknown> {
   const currency = input.currency.toUpperCase();
+  const clientSourceId = input.clientSourceId?.trim() || null;
   const sourceId = nextNumericSourceId(db, otherIncomes);
   const amountVal = formatCurrencyMinor(Math.max(0, Math.trunc(input.amountMinor)), currency);
   const nowFb = fbTimestamp();
@@ -1138,7 +1171,7 @@ export function recordSystemOtherIncome(
     amount: { amount: amountVal, code: currency },
     note: input.note,
     taxes: [],
-    clientid: null,
+    clientid: clientSourceId === null ? null : Number(clientSourceId) || clientSourceId,
     vis_state: 0,
     updated: nowFb,
     ...input.extra,
@@ -1146,7 +1179,7 @@ export function recordSystemOtherIncome(
   db.insert(otherIncomes)
     .values({
       sourceId,
-      clientSourceId: null,
+      clientSourceId,
       categoryName: input.categoryName,
       paymentType: input.paymentType,
       sourceName: input.sourceName,
@@ -2902,7 +2935,12 @@ function listResourcesUnpaged(
     }
 
     case "expenseAttachments": {
-      const rows = db.select().from(expenseAttachments).orderBy(desc(expenseAttachments.id)).all();
+      const rows = db
+        .select()
+        .from(expenseAttachments)
+        .orderBy(desc(expenseAttachments.id))
+        .all()
+        .map(formatExpenseAttachment);
       return applyCommonFilters(rows, query, { ...opts, visibilityState: "all" });
     }
 
@@ -3392,7 +3430,7 @@ function listResourcesUnpaged(
         .orderBy(desc(bankTransactions.date), desc(bankTransactions.id))
         .all();
       return applyCommonFilters(
-        rows.map((r) => bankTransactionListRow(db, r)),
+        rows.map((r) => bankTransactionListRow(db, r, opts?.visibleMatch)),
         query,
         { ...opts, visibilityState: "all" },
       );
@@ -3701,7 +3739,8 @@ export function getResource(
         .select()
         .from(expenseAttachments)
         .where(eq(expenseAttachments.expenseSourceId, sourceId))
-        .all();
+        .all()
+        .map(formatExpenseAttachment);
       // The stored amount is the total paid; the subtotal is what is left after the expense's taxes.
       const expCurrency = exp.currencyCode || loadReportBusinessInfo(db).baseCurrency;
       const taxMinor = taxesRows.reduce((s, t) => s + minorOf(t.taxAmount, expCurrency), 0);
@@ -3724,12 +3763,14 @@ export function getResource(
         .from(expenseCategories)
         .where(eq(expenseCategories.sourceId, sourceId))
         .get();
-    case "expenseAttachments":
-      return db
+    case "expenseAttachments": {
+      const row = db
         .select()
         .from(expenseAttachments)
         .where(eq(expenseAttachments.sourceId, sourceId))
         .get();
+      return row ? formatExpenseAttachment(row) : undefined;
+    }
     case "files":
       return db.select().from(files).where(eq(files.sourceId, sourceId)).get();
     case "items": {
@@ -9909,7 +9950,10 @@ function createTypedResourceImpl(
           nextDate,
           frequency,
           occurrences: Number(body.occurrences ?? 0),
-          totalOccurrences: Number(body.totalOccurrences ?? 0),
+          totalOccurrences: Math.min(
+            MAX_TOTAL_OCCURRENCES,
+            Math.max(0, Math.round(num(body.totalOccurrences ?? 0))),
+          ),
           sendEmail: Boolean(body.sendEmail ?? true),
           includePdf: Boolean(body.includePdf ?? true),
           autoBill: Boolean(body.autoBill ?? false),
@@ -9942,6 +9986,7 @@ function createTypedResourceImpl(
       if (!(num(amountVal) > 0)) throw httpError(400, "Retainer fee must be greater than zero");
       const startDate = str(body.startDate ?? body.start_date) ?? today;
       const nextIssueDate = str(body.nextIssueDate ?? body.next_issue_date) ?? startDate;
+      assertRecentScheduleStart(nextIssueDate, today);
       const rawJson = {
         id: sourceId,
         client_source_id: clientSourceId,
@@ -12899,7 +12944,7 @@ function updateTypedResourceImpl(
           : (existing.autoBill as boolean | null);
       const totalOccurrences =
         body.totalOccurrences !== undefined
-          ? Math.max(0, Math.round(num(body.totalOccurrences)))
+          ? Math.min(MAX_TOTAL_OCCURRENCES, Math.max(0, Math.round(num(body.totalOccurrences))))
           : (existing.totalOccurrences as number | null);
       const dueOffsetDays =
         body.dueOffsetDays !== undefined
@@ -12986,6 +13031,8 @@ function updateTypedResourceImpl(
       const frequency = pick(["frequency"], existing.frequency);
       const startDate = pick(["startDate", "start_date"], existing.startDate);
       const nextIssueDate = pick(["nextIssueDate", "next_issue_date"], existing.nextIssueDate);
+      if (nextIssueDate && nextIssueDate !== existing.nextIssueDate)
+        assertRecentScheduleStart(nextIssueDate, businessToday(loadReportBusinessInfo(db)));
       const hoursBudget = pick(
         ["hoursBudget", "hours_budget", "monthlyHours"],
         existing.hoursBudget,
@@ -15986,6 +16033,11 @@ function executeSyncResourceAction(
       const exp = db.select().from(expenses).where(eq(expenses.sourceId, sourceId)).get();
       if (!exp) return { ok: false, error: "Expense not found" };
       const shouldArchive = Boolean(body.archive ?? body.resolution === "archive");
+      // Archiving a deleted expense brings it back into the books, as archive does above.
+      if (shouldArchive && Number(exp.visibilityState ?? 0) === 1) {
+        const problem = expensePaidAsBillProblem(db, exp as unknown as Record<string, unknown>);
+        if (problem) return { ok: false, error: problem };
+      }
       const raw: Record<string, unknown> = isRecord(exp.rawJson)
         ? { ...exp.rawJson, isduplicate: false }
         : { isduplicate: false };

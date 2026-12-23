@@ -35,7 +35,7 @@ Each template has:
 
 ## Charging a saved card or bank account automatically
 
-Like FreshBooks AutoPay, a template can charge the client's saved card or bank account each time it issues an invoice. Tick **Charge the client's saved card automatically** on the template. Stripe must be set up first (Settings → Payments, and the webhook events listed in the [Stripe configuration](configuration.md#stripe)). Turning on AutoPay, changing billing or schedule details on an AutoPay template, and running **Generate Invoice Now** on an AutoPay template require Owner or Admin access.
+Like FreshBooks AutoPay, a template can charge the client's saved card or bank account each time it issues an invoice. Tick **Charge the client's saved card automatically** on the template (it says "saved bank account" when the client's saved method is one, or "saved payment method" before the client has one). Stripe must be set up first (Settings → Payments, and the webhook events listed in the [Stripe configuration](configuration.md#stripe)). Turning on AutoPay, changing billing or schedule details on an AutoPay template, and running **Generate Invoice Now** on an AutoPay template require Owner or Admin access.
 
 **How the card or bank account gets saved.** The FreshBooks import can't bring payment details. If you used FreshBooks Payments, Stripe can copy the saved cards to your own Stripe account, and **Settings → Payments → Link saved cards from Stripe** links them to your clients ([Moving saved cards from FreshBooks Payments](moving-saved-cards-from-freshbooks.md)). Otherwise each client saves theirs once. While any of a client's templates has auto-bill on (Active or Paused), paying one of their invoices with **Pay now** also saves the card or bank account in Stripe for later charges. Stripe's checkout page tells the client it will be kept for future payments, and for a bank account it asks them to accept a debit mandate. The client's page in Freshbos then shows it (for example "Visa ending 4242, expires 04/30" or "Bank account ending 6789") with a **Remove** button.
 
@@ -63,7 +63,7 @@ The client emails go out in the client's language. Edit them in **Settings → E
 
 **Good to know.**
 
-- Only one card or bank account is kept per client. Paying online again replaces it.
+- Only one card or bank account is kept per client. To replace it, the client's account holder adds a new one in their client account, or pays an invoice there. Paying through an invoice's share link saves a card only when the client has none, so whoever a link was forwarded to can't replace it.
 - **Remove** also removes it from the client's Stripe customer. A card you delete in Stripe is forgotten by Freshbos too, and so is a bank account whose debit mandate the client revokes.
 - When issue dates were missed, only the most recent invoice is charged, the same rule as email.
 - **Generate Invoice Now** charges the card too, like a scheduled invoice.

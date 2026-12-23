@@ -67,7 +67,7 @@ import type { AppServices } from "../app-context";
 import { freshbooksHosts } from "../freshbooks/client";
 import { pendingAlarmAt, runImportStep } from "../freshbooks/import-job";
 import { directoryStub } from "../directory/directory-do";
-import { forwardAuthRequest, PRIMARY_DO_NAME } from "../directory/identity";
+import { forwardAuthRequest, PRIMARY_DO_NAME, recordMemberAuthEvent } from "../directory/identity";
 import type { DirectoryClient } from "../directory/service";
 import {
   enterRecovery,
@@ -75,7 +75,7 @@ import {
   holdApplies,
   holdBusinessForDoName,
   r2HoldStore,
-  RECOVERY_MESSAGE,
+  recoveryMessage,
   recoveryOpResult,
 } from "../backups/recovery";
 import type {
@@ -216,6 +216,26 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     }
   }
 
+  /**
+   * Recovery mode's state, or null. At Cloudflare's free daily limit nothing is broken, so a request
+   * a minute or more after the last try, or the first one after the reset at 00:00 UTC, starts the
+   * object again (#1178).
+   */
+  private async inRecovery(): Promise<RecoveryState | null> {
+    const last = this.recovery?.dailyLimit ? this.recovery.at : null;
+    const now = new Date();
+    if (
+      last &&
+      (now.getTime() - Date.parse(last) >= 60_000 ||
+        now.toISOString().slice(0, 10) !== last.slice(0, 10))
+    )
+      await this.ctx.blockConcurrencyWhile(() => {
+        this.recovery = null;
+        return this.start();
+      });
+    return this.recovery;
+  }
+
   private startServices(): void {
     const sqlite = this.sqlite!;
     prepareDatabase({ db: this.db, sqlite, env: this.config.runtimeEnv });
@@ -247,6 +267,10 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       stopPushIn: async (doName, userSourceId, endpoint) => {
         const businesses = exports.FreshbosDatabaseDO;
         await businesses.get(businesses.idFromName(doName)).stopPush(userSourceId, endpoint);
+      },
+      recordAuthEventIn: async (doName, event) => {
+        const businesses = exports.FreshbosDatabaseDO;
+        await businesses.get(businesses.idFromName(doName)).recordAuthEvent(event);
       },
     });
 
@@ -485,7 +509,7 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
 
   /** Durable Object alarm: one step of the in-app FreshBooks import, one AI batch, any due recurring invoices and expenses, reminders and late fees, and queued notification emails, then the next alarm. */
   async alarm(): Promise<void> {
-    if (this.recovery) return;
+    if (await this.inRecovery()) return;
     tagErrors({ op: "alarm" });
     // Background work may change the books (recurring invoices, late fees, an import step).
     booksChanged(this.db);
@@ -734,10 +758,12 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
 
   /** Workers RPC: run one registered op. Never throws; errors come back as `{ ok: false, status }`. */
   async call(op: string, input: unknown, meta: RequestMeta): Promise<OpResult> {
-    if (this.recovery) return recoveryOpResult();
+    const recovery = await this.inRecovery();
+    if (recovery) return recoveryOpResult(recovery);
     const misrouted = await this.checkRoute(meta.doName);
     if (misrouted) return misrouted;
-    tagErrors({ op, route: `${meta.method} ${routeOf(meta.url)}` });
+    // Lazy: the route is built (and its URL scrubbed) only when error tracking is on.
+    tagErrors(() => ({ op, route: `${meta.method} ${routeOf(meta.url)}` }));
     const result = await executeOp(
       {
         services: this.services,
@@ -791,11 +817,12 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         headers: [["content-type", "application/json; charset=utf-8"]],
         body: JSON.stringify({ ok: false, error: misrouted.ok ? "" : misrouted.error }),
       };
-    if (this.recovery)
+    const recovery = await this.inRecovery();
+    if (recovery)
       return {
         status: 503,
         headers: [["content-type", "application/json; charset=utf-8"]],
-        body: JSON.stringify({ ok: false, recovery: true, error: RECOVERY_MESSAGE }),
+        body: JSON.stringify({ ok: false, recovery: true, error: recoveryMessage(recovery) }),
       };
     return forwardAuthRequest(this.services, request);
   }
@@ -805,7 +832,8 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
    * emailed in by a team member becomes an expense draft to review, or an upload.
    */
   async receiveReceiptEmail(email: InboundReceiptEmail): Promise<IngestResult> {
-    if (this.recovery) return { ok: false, reason: RECOVERY_MESSAGE };
+    const recovery = await this.inRecovery();
+    if (recovery) return { ok: false, reason: recoveryMessage(recovery) };
     return ingestReceiptEmail(this.services, email);
   }
 
@@ -814,8 +842,21 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
    * browser's push subscription) or their password changed (null: all of theirs).
    */
   async stopPush(userSourceId: string, endpoint: string | null): Promise<void> {
-    if (this.recovery) return;
+    if (await this.inRecovery()) return;
     stopPush(this.db, userSourceId, endpoint);
+  }
+
+  /**
+   * Workers RPC from another business's object: a sign-in event (two-factor, app consent) of
+   * someone the request there named this business for. Recorded only if they're on this team.
+   */
+  async recordAuthEvent(event: {
+    type: string;
+    source: string;
+    payload: Record<string, unknown>;
+  }): Promise<void> {
+    if (this.recovery) return;
+    recordMemberAuthEvent(this.services, event);
   }
 
   /** Workers RPC for /api/recovery (src/routes/api/recovery.ts): GET with no input, POST with input. */
@@ -823,27 +864,42 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     input: RecoveryInput | null,
     meta: Pick<RequestMeta, "clientIp">,
   ): Promise<RecoveryResponse> {
-    return handleRecovery(this.recovery, input, {
+    return handleRecovery(await this.inRecovery(), input, {
       sqlite: this.sqlite,
       clientIp: meta.clientIp,
       setupToken: this.config.runtimeEnv.setupToken,
       hold: this.hold,
       current: { appVersion: APP_VERSION, commit: APP_COMMIT },
+      doName: this.doName,
     });
   }
 
   /**
    * Workers RPC: restarts the object, which applies a restore set with
-   * `onNextSessionRestoreBookmark`. Only called by routes after an op allowed it. The call itself
+   * `onNextSessionRestoreBookmark`. Only called by routes after an op allowed it, naming the object
+   * whose op scheduled the restore (`carry.doName`): any other object refuses. The call itself
    * rejects (the object is gone); the caller ignores that.
    */
-  async restart(): Promise<void> {
+  async restart(doName: string): Promise<void> {
+    if (doName !== this.doName) {
+      console.error(`[${APP_NAME}] A restart meant for ${doName} reached ${this.doName}: refused.`);
+      return;
+    }
     this.ctx.abort("Restarting to restore the database");
   }
 
-  /** Workers RPC, on the restarted object: puts back the restore points list and logs the restore. */
+  /**
+   * Workers RPC, on the restarted object: puts back the restore points list and logs the restore.
+   * Only the carry this object's own op made (`carry.doName`): another business's is refused.
+   */
   async afterRestore(carry: RestoreCarry): Promise<void> {
     if (!this.sqlite) return;
+    if (carry.doName !== this.doName) {
+      console.error(
+        `[${APP_NAME}] A restore carry from ${carry.doName} reached ${this.doName}: refused.`,
+      );
+      return;
+    }
     applyRestoreCarry(this.sqlite, carry, this.recovery ? undefined : this.services.recordEvent);
   }
 }
