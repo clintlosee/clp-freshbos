@@ -33,7 +33,18 @@ pnpm install
 pnpm run deploy
 ```
 
+`pnpm run deploy` also restarts the database on the new version straight away (see [Right after an update](#right-after-an-update)).
+
 `npm run update:freshbos` updates to the latest release. To follow every commit on `main` instead, run it with `FRESHBOS_UPSTREAM_BRANCH=main`.
+
+## Right after an update
+
+The books live in a Durable Object. By default, Cloudflare lets a busy one [keep running its old code for up to 5 minutes](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/) after a deploy, while the web app is already new. Until it switches, new features can fail and security fixes in the database aren't active yet. The app says the update is finishing.
+
+- **`pnpm run deploy`** passes `--durable-objects-code-update-mode immediate`, so the database switches straight away. Work under way is interrupted, and background jobs continue on the new version.
+- **Workers Builds (Deploy button copies)** that deploy with `npx cf deploy --prebuilt` don't. To switch straight away there too, change the deploy command under the Worker → **Settings → Build** to `npx cf deploy --prebuilt --durable-objects-code-update-mode immediate`.
+
+To check, open `/api/health`: `version` is the database's and `worker.version` the web app's. When they match, the update is done. If they still differ after 5 minutes, [open an issue](https://github.com/wesbos/freshbos/issues).
 
 ## Restore points
 
@@ -68,9 +79,11 @@ Each migration runs in its own transaction, so a migration that throws undoes it
 3. Roll the Worker back to the version before the update (dashboard → **Deployments**). The older version starts on the restored database. A different version (the rollback, or a later fixed release) ignores the marker.
 4. Please [open an issue](https://github.com/wesbos/freshbos/issues) with the error, without any of your data.
 
-When an update's migrations have all run, its restore point is marked completed. If start-up fails later with the database up to date (no migrations pending), it isn't a failed update: `/recovery` shows the error but offers no restore point, since restoring wouldn't fix it. If it started after a deploy, roll the Worker back to the previous version (dashboard → **Deployments**) and [open an issue](https://github.com/wesbos/freshbos/issues) with the error. Earlier restore points are still in **Settings → Backups** once the site starts again.
+When an update's migrations have all run, its restore point is marked completed. If start-up fails later with the database up to date (no migrations pending), it isn't a failed update: `/recovery` shows the error and a **Try again** button, but offers no restore point, since restoring wouldn't fix it. If it started after a deploy, roll the Worker back to the previous version (dashboard → **Deployments**) and [open an issue](https://github.com/wesbos/freshbos/issues) with the error. Earlier restore points are still in **Settings → Backups** once the site starts again.
 
 Without an R2 bucket there's no marker: the restore happens when the database next restarts, so roll the Worker back straight after. **Try the update again instead** (shown after a restore) removes that business's marker and restarts it.
+
+**On the Workers Free plan**, Cloudflare stops the database once the day's [reads or writes](https://developers.cloudflare.com/durable-objects/platform/pricing/) are used up, which a large FreshBooks import can do. Freshbos then says so, with the time the limit resets (00:00 UTC). Nothing needs restoring, and no code is needed: open it again after that time, or sooner if you move to the Workers Paid plan.
 
 ## Moving from Wrangler to the cf CLI (one time)
 
@@ -82,7 +95,7 @@ Freshbos now uses the [`cf` CLI](https://developers.cloudflare.com/cf/) and `clo
   2. Keep a copy of your `wrangler.jsonc` (`cp wrangler.jsonc ../my-wrangler.jsonc`). Then put the original back and commit it. `<old>` is the first commit in the update's `Applying Freshbos changes <old>..<new>` line: `curl -fsSL https://github.com/wesbos/freshbos/raw/<old>/wrangler.jsonc -o wrangler.jsonc && git commit -am "Restore the original wrangler.jsonc"`.
   3. Run `npm run update:freshbos` again. It applies now.
   4. Copy your names from `../my-wrangler.jsonc` into `cloudflare.config.ts` as described above, then commit and push.
-- **Deploy button copies:** this update changes GitHub workflow files, so the Update Freshbos Action asks you to update by hand once (see above). Workers Builds keeps the commands it was set up with. The build and deploy defaults (`npm run build`, `npm run deploy`) now run `cf`; the preview command for other branches (`npx wrangler preview` by default) doesn't, so change it to `npx cf previews deploy` under the Worker → **Settings → Build**. While you're there, set the build and deploy commands to `npx cf build` and `npx cf deploy --prebuilt`, as in a new copy, so deploys don't build twice.
+- **Deploy button copies:** this update changes GitHub workflow files, so the Update Freshbos Action asks you to update by hand once (see above). Workers Builds keeps the commands it was set up with. The build and deploy defaults (`npm run build`, `npm run deploy`) now run `cf`; the preview command for other branches (`npx wrangler preview` by default) doesn't, so change it to `npx cf previews deploy` under the Worker → **Settings → Build**. While you're there, set the build command to `npx cf build` and the deploy command to `npx cf deploy --prebuilt --durable-objects-code-update-mode immediate`, so deploys don't build twice and [the database switches straight away](#right-after-an-update).
 - **CLI deploys:** `cf` has its own login. Run `pnpm exec cf auth login` once before `pnpm run deploy`.
 - **pnpm:** Freshbos now uses pnpm instead of npm. [Install pnpm](https://pnpm.io/installation) (on Node 22 and 24, `corepack enable` does it), then run `pnpm install`. Workers Builds picks pnpm up from `pnpm-lock.yaml`.
 - **Local development:** local data moves from `.wrangler/state/` to `.cloudflare/state/`. To keep it, run `mkdir -p .cloudflare && mv .wrangler/state .cloudflare/state` before the first `pnpm run dev`.
