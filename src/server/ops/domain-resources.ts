@@ -780,23 +780,34 @@ function addedItems(
 
 /**
  * A client's email, when one is sent, must be an address (#691): the main client form checks it,
- * and the editor's Edit Client dialog, the API and MCP get the same rule here.
+ * and the editor's Edit Client dialog, the API and MCP get the same rule here. So must a new or
+ * changed email in its `contacts`; one a contact already holds stays, as for vendors below.
  */
-function assertClientEmail(body: Record<string, unknown>): void {
-  const email = body.email;
-  if (email === undefined || email === null) return;
-  if (typeof email !== "string" || (email.trim() !== "" && !isValidEmail(email)))
+function assertClientEmail(
+  body: Record<string, unknown>,
+  existing?: Record<string, unknown>,
+): void {
+  const { email } = body;
+  if (typeof email !== "string" ? email != null : email.trim() !== "" && !isValidEmail(email))
     throw new OpError(400, "Enter a valid email address, like jane@example.com.", {
       code: "invalid_email",
     });
+  const { contacts } = unwrapBody(body, "clients");
+  if (!Array.isArray(contacts)) return;
+  const stored = Array.isArray(existing?.contacts) ? existing.contacts.filter(isRecord) : [];
+  for (const contact of contacts.filter(isRecord))
+    assertChangedEmail(
+      contact,
+      stored.find((s) => s.sourceId === (contact.sourceId ?? contact.id)),
+    );
 }
 
 /**
- * A vendor's email, when set or changed, must be an address (#1091), matching clients (#691).
- * Vendors already holding a malformed email (e.g. from an import) can still be edited when the
- * email isn't being changed.
+ * A vendor's or contact's email, when set or changed, must be an address (#1091), matching clients
+ * (#691). Records already holding a malformed email (e.g. from an import) can still be edited when
+ * the email isn't being changed.
  */
-function assertVendorEmail(
+function assertChangedEmail(
   body: Record<string, unknown>,
   existing?: Record<string, unknown>,
 ): void {
@@ -1015,6 +1026,14 @@ function assertRecurringAutoBillAllowed(
   )
     throw new OpError(403, billingError);
 
+  // Which saved card AutoPay charges (#1252).
+  const nextMethod = firstDefined(flat, ["savedPaymentMethodId", "saved_payment_method_id"]);
+  if (
+    nextMethod !== undefined &&
+    stringOrNull(nextMethod) !== stringOrNull(existing.savedPaymentMethodId)
+  )
+    throw new OpError(403, billingError);
+
   const nextCurrency = firstDefined(flat, ["currencyCode", "currency_code"]);
   if (
     nextCurrency !== undefined &&
@@ -1076,7 +1095,7 @@ async function createResource(ctx: OpContext, input: z.infer<typeof CreateResour
   const sendClientInvite = resource === "projects" && takeSendClientInvite(body, ctx);
   // Duplicate Project (#615): the copy keeps the source's settings, team and team rates.
   const duplicateOf = resource === "projects" ? takeDuplicateOf(ctx, body) : null;
-  // Only Freshbos' own Stripe and PayPal code records a payment as online. One sent through the
+  // Only BosBooks' own Stripe and PayPal code records a payment as online. One sent through the
   // API or MCP with a gateway had no charge behind it, so it could never be edited, deleted or
   // refunded (#360): it is recorded by hand instead.
   if (resource === "payments") {
@@ -1093,7 +1112,7 @@ async function createResource(ctx: OpContext, input: z.infer<typeof CreateResour
     assertTemplateUnbilledAllowed(ctx, unwrapBody(body, resource).unbilled);
   }
   if (resource === "clients") assertClientEmail(body);
-  if (resource === "billVendors") assertVendorEmail(body);
+  if (resource === "billVendors" || resource === "clientContacts") assertChangedEmail(body);
   if (resource === "projects") {
     assertProjectClientExists(ctx.db, body);
     checkProjectManager(ctx, body);
@@ -1265,8 +1284,9 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
   }
   if (resource === "clients" || resource === "clientContacts")
     assertPortalRestrictionLiftAllowed(ctx, resource, body);
-  if (resource === "clients") assertClientEmail(body);
-  if (resource === "billVendors") assertVendorEmail(body, existingRecord);
+  if (resource === "clients") assertClientEmail(body, existingRecord);
+  if (resource === "billVendors" || resource === "clientContacts")
+    assertChangedEmail(body, existingRecord);
   if (
     (resource === "invoices" || resource === "estimates") &&
     clientIdOf(body) !== null &&
@@ -1290,9 +1310,10 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
         );
       status = manualAccountStatus(body.status, current ?? "manual");
     }
-    const currencyCode = stringOrNull(
-      body.currencyCode ?? body.currency_code ?? existingRecord.currencyCode,
-    );
+    const currencyCode =
+      stringOrNull(
+        body.currencyCode ?? body.currency_code ?? existingRecord.currencyCode,
+      )?.toUpperCase() ?? null;
     const accountType = stringOrNull(
       body.accountType ?? body.account_type ?? existingRecord.accountType,
     );
@@ -1403,7 +1424,8 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
     // An expense match replaces any other match (payment, transfer, ...).
     if (newExpenseMatch && newExpenseMatch !== existingRecord.matchedExpenseSourceId)
       assertExpenseUnmatched(db, newExpenseMatch, sourceId);
-    const currencyCode = stringOrNull(body.currencyCode ?? existingRecord.currencyCode);
+    const currencyCode =
+      stringOrNull(body.currencyCode ?? existingRecord.currencyCode)?.toUpperCase() ?? null;
     const amount =
       body.amount !== undefined
         ? storedMoney(Number(body.amount) || 0, currencyCode)
@@ -2112,7 +2134,7 @@ export const action = defineOp({
       // The next retainer period, invoiced now (src/server/recurring/retainers.ts).
       const { early } = input.body as { early?: unknown };
       const result = await generateRetainerInvoice(
-        { db: ctx.db, sqlite: ctx.sqlite },
+        { db: ctx.db, sqlite: ctx.sqlite, recordEvent: ctx.services.recordEvent },
         input.sourceId,
         { early },
       );

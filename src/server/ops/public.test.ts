@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { documentLines } from "../../client/pages/documents/portal-data";
 import { createTestDirectory } from "../directory/test-directory";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -8,12 +9,14 @@ import {
   clients,
   estimates,
   files,
+  invoiceLines,
   invoices,
   otherIncomes,
   payments,
 } from "../../db/schema";
 import { createServices } from "../app-context";
 import type { RuntimeEnv } from "../app-context";
+import { paymentInProgress } from "../payments/saved-cards";
 import { createTypedResource, executeResourceAction } from "../repositories/resources";
 import { writeSettingsSection } from "../settings-store";
 import { createTeamMemberRecord } from "../services/auth-service";
@@ -25,7 +28,7 @@ import {
 } from "../services/auth-store";
 import { createMemoryStorage, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { executeOp } from "./execute";
-import { appBaseUrl, checkoutLinkPricing, totalsFor } from "./public-shared";
+import { appBaseUrl, checkoutLinkPricing, lineDto, totalsFor } from "./public-shared";
 import type { RequestMeta } from "./types";
 
 const closers: Array<() => void> = [];
@@ -100,7 +103,7 @@ async function setup(envOverrides: Partial<RuntimeEnv> = {}) {
         { status: "Active" },
       );
       const { signed } = await services.identity.startSession(member.userSourceId, null);
-      cookie = `freshbos_session=${encodeURIComponent(signed)}`;
+      cookie = `bosbooks_session=${encodeURIComponent(signed)}`;
     },
   };
 }
@@ -111,6 +114,19 @@ function data<T = any>(res: { ok: boolean } & Record<string, any>): T {
 }
 
 describe("share links", () => {
+  it("distinguishes a missing quantity from zero on a shared document", async () => {
+    const t = await setup();
+    const rows = t.db
+      .insert(invoiceLines)
+      .values([
+        { invoiceSourceId: "1", quantity: null, unitCostAmount: "50", amount: "50", rawJson: {} },
+        { invoiceSourceId: "1", quantity: "0", unitCostAmount: "50", amount: "0", rawJson: {} },
+      ])
+      .returning()
+      .all();
+    expect(documentLines(rows.map(lineDto), {}).map((line) => line.qty)).toEqual([1, 0]);
+  });
+
   it("need a session, and build URLs from APP_URL", async () => {
     const t = await setup();
     t.db
@@ -318,6 +334,55 @@ describe("public invoice portal", () => {
 });
 
 describe("public estimate portal", () => {
+  it("requires the version shown to the signer, including edits that keep the total", async () => {
+    const t = await setup();
+    t.db
+      .insert(estimates)
+      .values({
+        sourceId: "offer",
+        status: "sent",
+        amount: "137.00",
+        currencyCode: "USD",
+        rawJson: {},
+      })
+      .run();
+    const token = getOrCreatePublicToken(t.sqlite, "estimate", "offer");
+    t.signOut();
+    const url = `/api/public/estimates/${token}`;
+    const view = async () =>
+      data(await t.run("public.estimate", { token }, "GET", url)).data.contentHash;
+    const accept = (contentHash?: string) =>
+      t.run(
+        "public.estimateAccept",
+        { token, signerName: "Pat Client", comment: "Thanks", contentHash },
+        "POST",
+        url + "/accept",
+      );
+    const old = await view();
+    t.db.update(estimates).set({ amount: "269.00" }).where(eq(estimates.sourceId, "offer")).run();
+    expect(await accept(old)).toMatchObject({ status: 409, details: { code: "estimate_changed" } });
+    expect(await accept()).toMatchObject({ status: 409 });
+    const priced = await view();
+    t.db
+      .update(estimates)
+      .set({ terms: "Due in ten days" })
+      .where(eq(estimates.sourceId, "offer"))
+      .run();
+    expect(await accept(priced)).toMatchObject({ status: 409 });
+    const current = await view();
+    // Changes around the offer, not to it, don't ask the client to read it again.
+    await t.run("public.estimateViewed", { token }, "POST", url + "/viewed");
+    writeSettingsSection(t.db, "brand", { accentColor: "#ff0000" });
+    writeSettingsSection(t.db, "business", { ...TEST_BUSINESS, dateFormat: "dd/mm/yyyy" });
+    createTypedResource(t.db, "taxes", { name: "HST", amount: "13", number: "123" });
+    expect(await accept(current)).toMatchObject({ status: 200 });
+    expect(
+      t.db.select().from(estimates).where(eq(estimates.sourceId, "offer")).get()!.rawJson,
+    ).toMatchObject({
+      signature: { amount: "269.00", currencyCode: "USD", contentHash: current, comment: "Thanks" },
+    });
+  });
+
   it("only accepts sent estimates, with a typed signer name", async () => {
     const t = await setup();
     t.db
@@ -340,7 +405,15 @@ describe("public estimate portal", () => {
       );
     expect(await accept(draftToken, { signerName: "A" })).toMatchObject({ status: 409 });
     expect(await accept(sentToken, {})).toMatchObject({ status: 400 });
-    expect(await accept(sentToken, { signerName: "Pat Client" })).toMatchObject({
+    const { contentHash } = data(
+      await t.run(
+        "public.estimate",
+        { token: sentToken },
+        "GET",
+        `/api/public/estimates/${sentToken}`,
+      ),
+    ).data;
+    expect(await accept(sentToken, { signerName: "Pat Client", contentHash })).toMatchObject({
       status: 200,
       data: { ok: true, data: { accepted: true } },
     });
@@ -709,8 +782,8 @@ describe("Stripe webhook", () => {
           currency: "usd",
           payment_intent: "pi_1",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: "2001",
           },
         },
@@ -765,8 +838,8 @@ describe("Stripe webhook", () => {
           currency: "usd",
           payment_intent: "pi_2",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: "2002",
           },
         },
@@ -871,8 +944,8 @@ describe("Stripe webhook for checkout links", () => {
             address: { city: "Springfield" },
           },
           metadata: {
-            freshbos_kind: "checkout_link",
-            freshbos_business: "primary",
+            bosbooks_kind: "checkout_link",
+            bosbooks_business: "primary",
             checkout_link_source_id: "cl9",
             base_amount: "40.00",
             tip_amount: "5.00",
@@ -922,8 +995,8 @@ describe("Stripe webhook for checkout links", () => {
           payment_intent: `pi_link_${n}`,
           customer_details: { email, name: "Sam Lee" },
           metadata: {
-            freshbos_kind: "checkout_link",
-            freshbos_business: "primary",
+            bosbooks_kind: "checkout_link",
+            bosbooks_business: "primary",
             checkout_link_source_id: "cl-m",
             base_amount: "40.00",
           },
@@ -1246,19 +1319,42 @@ describe("Stripe Checkout for an invoice", () => {
   it("holds the invoice only while a bank debit clears, and lets it be paid again once it fails", async () => {
     const t = await setup({ stripeSecretKey: "sk_test_x" });
     const token = payable(t, "p2c", "80.00");
+    const clearing = () =>
+      paymentInProgress(t.db.select().from(invoices).where(eq(invoices.sourceId, "p2c")).get()!);
     t.signOut();
     const stripe = fakeStripe();
     const pay = () =>
       t.run("public.invoiceCheckout", { token }, "POST", `/api/public/invoices/${token}/pay`);
     expect(data(await pay()).url).toBe("https://checkout.stripe.com/c/cs_1");
+    expect(clearing()).toBe(false);
     stripe.pay("cs_1", "processing");
     expect(await pay()).toMatchObject({
       ok: false,
       status: 409,
       details: { code: "payment_in_progress" },
     });
+    expect(clearing()).toBe(true);
     stripe.pay("cs_1", "failed");
     expect(data(await pay()).url).toBe("https://checkout.stripe.com/c/cs_2");
+    expect(clearing()).toBe(false);
+  });
+
+  it("stops holding reminders when Stripe says the bank debit failed, even if told twice that it began", async () => {
+    const t = await setup({ stripeSecretKey: "sk_test_x", stripeWebhookSecret: "whsec_test" });
+    const token = payable(t, "p2f", "80.00");
+    const clearing = () =>
+      paymentInProgress(t.db.select().from(invoices).where(eq(invoices.sourceId, "p2f")).get()!);
+    t.signOut();
+    fakeStripe();
+    data(
+      await t.run("public.invoiceCheckout", { token }, "POST", `/api/public/invoices/${token}/pay`),
+    );
+    await webhookPaid(t, "cs_1", "p2f", 8000, "unpaid");
+    expect(clearing()).toBe(true);
+    await webhookPaid(t, "cs_1", "p2f", 8000, "unpaid", "checkout.session.async_payment_failed");
+    expect(clearing()).toBe(false);
+    await webhookPaid(t, "cs_1", "p2f", 8000, "unpaid");
+    expect(clearing()).toBe(false);
   });
 
   it("closes an open Checkout for another amount before starting one, and starts fresh once a payment is recorded", async () => {
@@ -1284,7 +1380,12 @@ describe("Stripe Checkout for an invoice", () => {
     // after the payment was recorded too).
     const view = async () =>
       data(await t.run("public.invoice", { token }, "GET", `/api/public/invoices/${token}`)).data;
+    const clearing = () =>
+      paymentInProgress(t.db.select().from(invoices).where(eq(invoices.sourceId, "p3")).get()!);
     expect((await view()).checkoutPending).toBe(true);
+    expect(clearing()).toBe(false);
+    await webhookPaid(t, "cs_2", "p3", 3000, "unpaid");
+    expect(clearing()).toBe(true);
 
     // cs_2 is paid and recorded; the remaining 50.00 gets a new Checkout.
     stripe.pay("cs_2", "paid");
@@ -1299,8 +1400,8 @@ describe("Stripe Checkout for an invoice", () => {
           currency: "usd",
           payment_intent: "pi_p3",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: "p3",
           },
         },
@@ -1317,6 +1418,8 @@ describe("Stripe Checkout for an invoice", () => {
       ),
     ).toMatchObject({ ok: true });
     expect((await view()).checkoutPending).toBe(false);
+    await webhookPaid(t, "cs_2", "p3", 3000, "unpaid");
+    expect(clearing()).toBe(false);
     expect(data(await pay()).url).toBe("https://checkout.stripe.com/c/cs_3");
     expect(stripe.created).toEqual([8000, 3000, 5000]);
   });
@@ -1374,8 +1477,8 @@ describe("Stripe Checkout for an invoice", () => {
           currency: "usd",
           payment_intent: "pi_p9",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: "p9",
             tip_amount: "5.00",
           },
@@ -1473,20 +1576,22 @@ describe("Stripe Checkout for an invoice", () => {
     sessionId: string,
     invoiceSourceId: string,
     amountMinor: number,
+    paymentStatus = "paid",
+    type = "checkout.session.completed",
   ) {
     const event = JSON.stringify({
       id: `evt_${sessionId}`,
-      type: "checkout.session.completed",
+      type,
       data: {
         object: {
           id: sessionId,
-          payment_status: "paid",
+          payment_status: paymentStatus,
           amount_total: amountMinor,
           currency: "usd",
           payment_intent: `pi_${sessionId}`,
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: invoiceSourceId,
           },
         },
@@ -1805,9 +1910,9 @@ describe("Stripe Checkout for an invoice", () => {
         "POST",
         `/api/public/estimates/${token}/checkout`,
       );
-    const deposit = async () =>
-      data(await t.run("public.estimate", { token }, "GET", `/api/public/estimates/${token}`)).data
-        .deposit;
+    const view = async () =>
+      data(await t.run("public.estimate", { token }, "GET", `/api/public/estimates/${token}`)).data;
+    const deposit = async () => (await view()).deposit;
 
     expect(await deposit()).toMatchObject({
       amount: "30.00",
@@ -1820,7 +1925,7 @@ describe("Stripe Checkout for an invoice", () => {
     expect(
       await t.run(
         "public.estimateAccept",
-        { token, signerName: "Pat Client" },
+        { token, signerName: "Pat Client", contentHash: (await view()).contentHash },
         "POST",
         `/api/public/estimates/${token}/accept`,
       ),

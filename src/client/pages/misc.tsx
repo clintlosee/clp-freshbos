@@ -26,6 +26,7 @@ import {
 } from "../lib/api";
 import { ConfirmAuthModal } from "../components/confirm-auth-modal";
 import type { GenericRow, Raw } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { useClientSearch, useClientsByIds } from "../lib/client-picker";
 import { useDebouncedValue } from "../lib/use-debounced-value";
 import {
@@ -38,7 +39,12 @@ import {
 import { DecimalField, Field, Modal, TextField, focusFirstInvalid } from "../components/form-bits";
 import { MoneyInput, Select, Toggle } from "../components/inputs";
 import type { Option } from "../components/inputs";
-import { ListTable as RecordTable, OnboardingBanner, SegmentedPillSwitch } from "../components/kit";
+import {
+  ListTable as RecordTable,
+  NarrowRowSummary,
+  OnboardingBanner,
+  SegmentedPillSwitch,
+} from "../components/kit";
 import type { BulkAction, ListColumn } from "../components/kit";
 import { useToast } from "../components/toast";
 import { exportCsv, parseCsvRecords, readFileText } from "../lib/csv";
@@ -225,10 +231,7 @@ export function ItemsPage() {
 
   // Map serviceSourceId -> rate details from /api/resources/serviceRates
   const serviceRateMap = useMemo(() => {
-    const map = new Map<
-      string,
-      { rate: number; rateStr: string; currency: string; rateSourceId: string }
-    >();
+    const map = new Map<string, { rate: number; currency: string; rateSourceId: string }>();
     for (const sr of serviceRatesQuery.data ?? []) {
       const raw = (sr.rawJson ?? {}) as any;
       const svcId = String(
@@ -250,7 +253,6 @@ export function ItemsPage() {
       if (svcId) {
         map.set(svcId, {
           rate: rateNum,
-          rateStr: rateNum.toFixed(2),
           currency,
           rateSourceId: sr.sourceId,
         });
@@ -555,6 +557,9 @@ export function ItemsPage() {
                 SKU: {info.sku}
               </div>
             )}
+            <NarrowRowSummary>
+              <span>{money(info.rate, info.currency)}</span>
+            </NarrowRowSummary>
           </div>
         );
       },
@@ -654,9 +659,14 @@ export function ItemsPage() {
       render: (s) => {
         const info = extractService(s);
         return (
-          <span className="cell-main" style={{ fontWeight: 600 }}>
-            {info.name}
-          </span>
+          <div>
+            <span className="cell-main" style={{ fontWeight: 600 }}>
+              {info.name}
+            </span>
+            <NarrowRowSummary>
+              <span>{money(info.rate, info.currency)} / hr</span>
+            </NarrowRowSummary>
+          </div>
         );
       },
     },
@@ -788,7 +798,7 @@ export function ItemsPage() {
   const handleExportCsv = () => {
     if (tab === "items") {
       exportCsv(
-        "freshbos-items",
+        "bosbooks-items",
         allItems.map((r) => {
           const info = extractItem(r);
           return {
@@ -805,7 +815,7 @@ export function ItemsPage() {
       toast(`Exported ${allItems.length} items to CSV`, "success");
     } else {
       exportCsv(
-        "freshbos-services",
+        "bosbooks-services",
         allServices.map((s) => {
           const info = extractService(s);
           return {
@@ -1207,7 +1217,7 @@ export function ItemsPage() {
             return { value: String(t.sourceId), label: `${name} (${rate}%)` };
           })}
           onClose={() => setServiceModalState(null)}
-          onSave={async (values) => {
+          onSave={async (values, opened) => {
             const rate = moneyString(values.rate, values.currency);
             try {
               if (serviceModalState.mode === "create") {
@@ -1224,18 +1234,16 @@ export function ItemsPage() {
                 });
                 toast(`Service "${values.name}" created`, "success");
               } else if (serviceModalState.service) {
-                // Sending rate + currency updates the service's rate in the same request.
+                // Only what changed: the list this opened from can be older than the service.
+                const { rate: newRate, currency, ...changed } = changedFields(opened, values);
                 await updateService.mutateAsync({
                   sourceId: serviceModalState.service.sourceId,
                   body: {
-                    name: values.name,
-                    title: values.name,
-                    description: values.description,
-                    billable: values.billable,
-                    tax1: values.tax1,
-                    tax2: values.tax2,
-                    rate,
-                    currencyCode: values.currency,
+                    ...changed,
+                    // Sending rate + currency updates the service's rate in the same request.
+                    ...(newRate !== undefined || currency !== undefined
+                      ? { rate, currencyCode: values.currency }
+                      : {}),
                   },
                 });
                 toast(`Service "${values.name}" updated`, "success");
@@ -1250,6 +1258,16 @@ export function ItemsPage() {
     </>
   );
 }
+
+type ServiceValues = {
+  name: string;
+  description: string;
+  rate: string;
+  currency: string;
+  billable: boolean;
+  tax1: string;
+  tax2: string;
+};
 
 function ServiceFormModal({
   mode,
@@ -1267,15 +1285,7 @@ function ServiceFormModal({
   rateSourceId?: string;
   taxOptions: Option[];
   onClose: () => void;
-  onSave: (values: {
-    name: string;
-    description: string;
-    rate: string;
-    currency: string;
-    billable: boolean;
-    tax1: string;
-    tax2: string;
-  }) => Promise<void>;
+  onSave: (values: ServiceValues, opened: ServiceValues) => Promise<void>;
 }) {
   const toast = useToast();
   const { canCreateTax, createTax } = useInlineCreateTax();
@@ -1309,6 +1319,17 @@ function ServiceFormModal({
     ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
   ];
 
+  const values: ServiceValues = {
+    name: name.trim(),
+    description: description.trim(),
+    rate: rate || "0.00",
+    currency,
+    billable,
+    tax1,
+    tax2,
+  };
+  const [opened] = useState(values);
+
   const handleSubmit = async () => {
     if (!name.trim()) {
       toast("Please enter a service name", "error");
@@ -1316,15 +1337,7 @@ function ServiceFormModal({
     }
     setSaving(true);
     try {
-      await onSave({
-        name: name.trim(),
-        description: description.trim(),
-        rate: rate || "0.00",
-        currency,
-        billable,
-        tax1,
-        tax2,
-      });
+      await onSave(values, opened);
     } finally {
       setSaving(false);
     }
@@ -1541,7 +1554,7 @@ function ImportItemsCsvModal({
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement("a");
                 a.href = url;
-                a.download = "freshbos-items-template.csv";
+                a.download = "bosbooks-items-template.csv";
                 a.click();
                 URL.revokeObjectURL(url);
               }}
@@ -1742,7 +1755,7 @@ const CAPABILITY_LABELS: Array<{ key: string; label: string }> = [
   { key: "canDeleteRecords", label: "Delete Financial Records" },
   { key: "canManageMultipleBusinesses", label: "Switch & Manage Multiple Businesses" },
   { key: "canCreateBusiness", label: "Create New Business Entities" },
-  // Manage Subscription & Billing (canManageBilling) isn't listed: Freshbos is self-hosted, with
+  // Manage Subscription & Billing (canManageBilling) isn't listed: BosBooks is self-hosted, with
   // no subscription or plan to manage, so the toggle would change nothing (see src/shared/roles.ts).
 ];
 
@@ -1997,7 +2010,7 @@ export function TeamMembersPage() {
       !existing ||
       existing.role !== values.role ||
       JSON.stringify(overrides) !== JSON.stringify(existingOverrides);
-    const payload = {
+    const details = {
       username: values.username.trim().toLowerCase(),
       firstName: values.firstName.trim(),
       lastName: values.lastName.trim(),
@@ -2005,11 +2018,33 @@ export function TeamMembersPage() {
       email: values.email.trim(),
       phone: values.phone.trim(),
       address: values.address.trim(),
+      jobTitle: values.jobTitle.trim(),
+      capacityHours: parseNum(values.capacityHours),
+      ...(existing ? { status: values.status || "Active" } : {}),
+    };
+    const payload = {
+      // An edit sends only what changed: a role or status set elsewhere since isn't put back.
+      ...(existing
+        ? changedFields(
+            {
+              username: existing.username.trim().toLowerCase(),
+              firstName: existing.firstName.trim(),
+              lastName: existing.lastName.trim(),
+              name: `${existing.firstName} ${existing.lastName}`.trim(),
+              email: existing.email.trim(),
+              phone: (existing.phone ?? "").trim(),
+              address: (existing.address ?? "").trim(),
+              jobTitle: existing.jobTitle === "—" ? "" : existing.jobTitle.trim(),
+              capacityHours: existing.capacityHours || 0,
+              status: existing.status,
+            },
+            details,
+          )
+        : details),
       ...(modalState?.mode === "create" && values.message.trim()
         ? { message: values.message.trim() }
         : {}),
-      role: roleKey,
-      jobTitle: values.jobTitle.trim(),
+      ...(permissionsChanged ? { role: roleKey } : {}),
       // Sent only when it changed on an edit: an unchanged rate from before v0.7.2 can have 3
       // decimals (#680), and the server keeps the saved rate when none is sent.
       ...(!existing || parseNum(values.billableRate) !== existing.billableRate
@@ -2019,10 +2054,8 @@ export function TeamMembersPage() {
       ...(parseNum(values.costRate) !== (existing?.costRate ?? 0)
         ? { costRate: parseNum(values.costRate) }
         : {}),
-      capacityHours: parseNum(values.capacityHours),
       // Rate changes apply to new projects only unless the editor chose otherwise (#559).
       ...(values.applyRatesToExistingProjects ? { applyRatesToExistingProjects: true } : {}),
-      ...(modalState?.mode === "create" ? {} : { status: values.status || "Active" }),
       // Invites without changes carry no custom set; edits send it only when access changed
       // (null puts the member back on their role's defaults).
       ...(permissionsChanged && (overrides || existing) ? { customPermissions: overrides } : {}),
@@ -2455,6 +2488,8 @@ export function TeamMembersPage() {
     },
   ];
 
+  const editMember = (member: TeamMemberRow) => setModalState({ mode: "edit", member });
+
   return (
     <>
       <PageHeader
@@ -2492,8 +2527,6 @@ export function TeamMembersPage() {
             illustration: "client-magic",
             description:
               "Manage Team Member information for free. You can also assign roles to collaborate more efficiently.",
-            ctaLabel: "View Roles",
-            onCtaClick: () => setRolesModalOpen(true),
           },
           {
             title: "Track Everything",
@@ -2512,8 +2545,6 @@ export function TeamMembersPage() {
             illustration: "proposal-ribbon",
             description:
               "Control what each person can see and do with roles and per-member permissions.",
-            ctaLabel: "View Roles",
-            onCtaClick: () => setRolesModalOpen(true),
           },
         ]}
       />
@@ -2536,13 +2567,9 @@ export function TeamMembersPage() {
         rowKey={(m) => m.sourceId}
         onQuickAdd={canInvite ? () => setModalState({ mode: "create" }) : undefined}
         quickAddTitle="Invite Team Member"
-        onRowClick={(m) => setModalState({ mode: "edit", member: m })}
-        searchPlaceholder="Search by name, @username, email, or role"
-        headerRightExtra={
-          <button type="button" className="btn ghost sm" onClick={() => setRolesModalOpen(true)}>
-            View Roles
-          </button>
-        }
+        onRowClick={editMember}
+        selectable={canEditTeam || canDeleteTeam}
+        searchPlaceholder="Search members"
         filterPredicate={(m, q) =>
           m.fullName.toLowerCase().includes(q) ||
           m.username.toLowerCase().includes(q) ||
@@ -2566,7 +2593,7 @@ export function TeamMembersPage() {
             match: (m, val) => m.status.toLowerCase() === val.toLowerCase(),
           },
         ]}
-        onEditRow={(m) => setModalState({ mode: "edit", member: m })}
+        onEditRow={editMember}
         onArchiveRow={canEditTeam ? handleArchiveMember : undefined}
         onRestoreRow={canEditTeam ? handleRestoreMember : undefined}
         onDeleteRow={canDeleteTeam ? handleDeleteMember : undefined}

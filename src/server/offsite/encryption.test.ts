@@ -95,7 +95,7 @@ describe("backup encryption", () => {
     flipped[flipped.byteLength - 20] ^= 1;
     await expect(decryptBytes(PASS, flipped)).rejects.toThrow(BackupDecryptError);
     await expect(decryptBytes(PASS, new TextEncoder().encode("-- plain SQL"))).rejects.toThrow(
-      /isn't an encrypted Freshbos backup/,
+      /isn't an encrypted BosBooks backup/,
     );
     // Extra data after the last chunk.
     const extra = new Uint8Array(file.byteLength + 30);
@@ -116,7 +116,7 @@ describe("where a backup file belongs", () => {
   it("refuses a file made for another place, and names its own", async () => {
     const key = await newBackupKey(PASS);
     const plain = new TextEncoder().encode("-- database");
-    const database = backupFileLabel({ kind: "database", folder: "freshbos-2026-12-20" });
+    const database = backupFileLabel({ kind: "database", folder: "bosbooks-2026-12-20" });
     const file = await encryptBytes(key, plain, database);
     expect(await decryptBytes(PASS, file, { expect: database })).toEqual(plain);
     let seen = "";
@@ -128,7 +128,7 @@ describe("where a backup file belongs", () => {
     ).rejects.toThrow(/belongs elsewhere/);
     await expect(
       decryptBytes(PASS, file, {
-        expect: backupFileLabel({ kind: "database", folder: "freshbos-2026-12-21" }),
+        expect: backupFileLabel({ kind: "database", folder: "bosbooks-2026-12-21" }),
       }),
     ).rejects.toThrow(/belongs elsewhere/);
     // A header edited to name another place no longer decrypts.

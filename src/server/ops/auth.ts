@@ -42,6 +42,7 @@ import type { PersonalProfile } from "../directory/service";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import { rateLimitIp } from "../client-ip";
+import { readClosed } from "./closed-banners";
 
 const GENERIC_LOGIN_ERROR = "Invalid email/username or password";
 const INVALID_LINK = "This link is invalid or has expired.";
@@ -82,14 +83,16 @@ export const session = defineOp({
       .touchMembership(ctx.session.userSourceId, ctx.session.member.roleLabel)
       .catch(() => null);
     // A profile changed in another business (#729) shows here too.
+    const closedBanners = readClosed(ctx).closed;
     if (profile && applyPersonalProfile(ctx, ctx.session.member, profile)) {
       const fresh = getTeamMemberByUserId(ctx.db, ctx.session.userSourceId)!;
       return {
         ...(await buildSessionPayload(ctx.services, fresh)),
+        closedBanners,
         businessId: await ctx.services.identity.businessId(),
       };
     }
-    return { ...payload, businessId: await ctx.services.identity.businessId() };
+    return { ...payload, closedBanners, businessId: await ctx.services.identity.businessId() };
   },
 });
 
@@ -590,7 +593,7 @@ export const CheckResetTokenInput = z.object({ token: z.string().max(512).defaul
 /**
  * GET /api/auth/reset-password?token=: is this reset/invite link still valid, and for whom?
  * For invite tokens, returns the same neutral shape (`purpose: "invite"`) whether or not the
- * address already has a Freshbos login (#954), and never reveals membership in another business.
+ * address already has a BosBooks login (#954), and never reveals membership in another business.
  */
 export const checkResetToken = defineOp({
   access: "public",
@@ -1027,6 +1030,7 @@ export const ProfileUpdateInput = z.object({
   lastName: optText(100),
   phone: optText(40),
   timezone: optText(64),
+  timezoneIfUnset: z.boolean().optional(),
   language: optText(35),
   username: optText(60),
   jobTitle: optText(100),
@@ -1100,6 +1104,7 @@ export const updateProfile = defineOp({
     }
     let updated: TeamMemberRecord;
     try {
+      if (body.timezoneIfUnset && toSessionUser(ctx.services, me).timezone) delete updates.timezone;
       updated = updateTeamMemberRecord(db, auth.userSourceId, updates);
     } catch (err) {
       // Validation (email taken) shows its message; anything else is logged and hidden.

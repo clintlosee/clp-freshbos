@@ -150,7 +150,7 @@ describe("emails a member sends", () => {
     const res = await as(payer.cookie, "POST", THANK_YOU, {
       to: "ap@example.com",
       subject: "Thanks",
-      message: "Thank you. Link: {{link}} [[freshbos-share-link:invoice:inv-1]] end",
+      message: "Thank you. Link: {{link}} [[bosbooks-share-link:invoice:inv-1]] end",
     });
     expect(res.status, JSON.stringify(res.json)).toBe(200);
     expect(sends).toHaveLength(1);
@@ -429,6 +429,7 @@ describe("Client Access leftovers", () => {
       tipMinor: 500,
       currency: "USD",
       date: "2026-12-04",
+      type: "Credit Card",
       gateway: "Stripe",
       transactionId: "ch_test",
     });

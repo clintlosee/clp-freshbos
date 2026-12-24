@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * End-to-end smoke test against a running Freshbos (`pnpm run dev`, `pnpm run preview`, or a deploy
+ * End-to-end smoke test against a running BosBooks (`pnpm run dev`, `pnpm run preview`, or a deploy
  * you are willing to set up). It needs an EMPTY database: it runs first-run setup.
  *
  *   pnpm run smoke http://localhost:5173
@@ -44,7 +44,7 @@ async function request(method, path, { body, auth = true, headers = {} } = {}) {
   const setCookie = res.headers.getSetCookie?.() ?? [];
   for (const c of setCookie) {
     const pair = c.split(";")[0];
-    if (pair.startsWith("freshbos_session=")) cookie = pair.endsWith("=") ? "" : pair;
+    if (/^(bosbooks|freshbos)_session=/.test(pair)) cookie = pair.endsWith("=") ? "" : pair;
   }
   const text = await res.text();
   let json = null;

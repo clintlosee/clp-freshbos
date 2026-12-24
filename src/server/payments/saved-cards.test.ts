@@ -11,7 +11,13 @@ import type { EmailBinding } from "../services/email-service";
 import { writeSettingsSection } from "../settings-store";
 import { STRIPE_API_VERSION } from "../stripe";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
-import { getSavedCard, storeSavedCard } from "./saved-cards";
+import {
+  autoBillInvoice,
+  getSavedCard,
+  listSavedCards,
+  savedMethodForInvoice,
+  storeSavedCard,
+} from "./saved-cards";
 
 const WEBHOOK_SECRET = "whsec_test";
 let apps: Array<ReturnType<typeof createTestApp>> = [];
@@ -30,7 +36,7 @@ type Call = {
   stripeVersion: string | null;
 };
 
-/** A stand-in for the parts of Stripe's API that Freshbos calls. */
+/** A stand-in for the parts of Stripe's API that BosBooks calls. */
 function fakeStripe(
   opts: { charge?: "succeed" | "decline" | "authenticate" | "lost-once" | "unreachable" } = {},
 ) {
@@ -262,7 +268,7 @@ const succeeded = (invoiceSourceId: string, id = "pi_auto_1", amount = 150000) =
       amount,
       amount_received: amount,
       currency: "usd",
-      metadata: { freshbos_kind: "autobill", invoice_source_id: invoiceSourceId },
+      metadata: { bosbooks_kind: "autobill", invoice_source_id: invoiceSourceId },
     },
   },
 });
@@ -339,8 +345,8 @@ describe("saving a card at Checkout", () => {
           payment_intent: "pi_checkout_2",
           customer: "cus_1",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: invoiceId,
             save_card: "1",
           },
@@ -369,8 +375,8 @@ describe("saving a card at Checkout", () => {
           amount_received: 8000,
           currency: "usd",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: invoiceId,
           },
         },
@@ -385,7 +391,8 @@ describe("saving a card at Checkout", () => {
       data: { brand: "visa", last4: "4242", expMonth: 4, expYear: 2030 },
       autoBill: { enabled: true, stripeReady: true },
     });
-    expect(JSON.stringify(card.json)).not.toMatch(/pm_1|cus_1/);
+    // Whole Stripe ids only: a saved method's own id (cpm_ and random hex) can contain "pm_1".
+    expect(JSON.stringify(card.json)).not.toMatch(/"(pm_1|cus_1)"/);
 
     // With a card on file, a share link (whoever holds it) pays without replacing it.
     const next = s.sentInvoice(20);
@@ -478,8 +485,8 @@ describe("saving a card at Checkout", () => {
           payment_intent: "pi_checkout_keep",
           customer: "cus_2",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: invoiceId,
             save_card: "1",
           },
@@ -512,7 +519,7 @@ describe("auto-bill on recurring invoices", () => {
     expect(charge[0].params.get("customer")).toBe("cus_1");
     expect(charge[0].params.get("payment_method")).toBe("pm_1");
     expect(charge[0].params.get("off_session")).toBe("true");
-    expect(charge[0].params.get("metadata[freshbos_kind]")).toBe("autobill");
+    expect(charge[0].params.get("metadata[bosbooks_kind]")).toBe("autobill");
     expect(charge[0].idempotencyKey).toBe(`freshbos-autobill-${result.invoiceSourceId}`);
     expect(charge[0].stripeVersion).toBe(STRIPE_API_VERSION);
 
@@ -551,6 +558,21 @@ describe("auto-bill on recurring invoices", () => {
     // A retried run for the same date never charges again.
     expect(await s.run(tpl.sourceId)).toEqual([]);
     expect(stripe.posts("/v1/payment_intents")).toHaveLength(1);
+  });
+
+  it("records an auto-bill charge made before the rename, whose metadata says freshbos_kind", async () => {
+    const s = await setup();
+    fakeStripe();
+    s.saveCard();
+    const tpl = await s.template({ autoBill: true, sendEmail: false });
+    const [result] = await s.run(tpl.sourceId);
+    const invoiceId = result.invoiceSourceId!;
+    const old = succeeded(invoiceId);
+    old.data.object.metadata = { freshbos_kind: "autobill", invoice_source_id: invoiceId } as never;
+    expect((await s.webhook(old)).status).toBe(200);
+    expect((await s.webhook(old)).json).toMatchObject({ duplicate: true });
+    expect(s.payments(invoiceId)).toHaveLength(1);
+    expect(s.invoice(invoiceId)).toMatchObject({ v3Status: "paid", outstanding: "0.00" });
   });
 
   it("is issued, not a draft, when the card is charged and the email fails", async () => {
@@ -629,7 +651,7 @@ describe("auto-bill on recurring invoices", () => {
         object: {
           id: "pi_declined",
           last_payment_error: { message: "Your card has insufficient funds." },
-          metadata: { freshbos_kind: "autobill", invoice_source_id: invoiceId },
+          metadata: { bosbooks_kind: "autobill", invoice_source_id: invoiceId },
         },
       },
     };
@@ -690,7 +712,7 @@ describe("auto-bill on recurring invoices", () => {
       checkoutEnabled: false,
     });
     expect(s.events("invoice.autobill_failed")[0].message).toContain(
-      "Freshbos is confirming it with Stripe",
+      "BosBooks is confirming it with Stripe",
     );
     expect(s.events("invoice.autobill_failed")[0].unknown).toBe(true);
   });
@@ -706,7 +728,7 @@ describe("auto-bill on recurring invoices", () => {
           id: "pi_gone",
           amount_received: 1000,
           currency: "usd",
-          metadata: { freshbos_kind: "autobill", invoice_source_id: "deleted" },
+          metadata: { bosbooks_kind: "autobill", invoice_source_id: "deleted" },
         },
       },
     });
@@ -802,5 +824,235 @@ describe("removing a saved card", () => {
   it("is 404 for an unknown client", async () => {
     const s = await setup();
     expect((await s.t.request("GET", "/api/clients/nope/saved-card")).status).toBe(404);
+  });
+});
+
+describe("several saved cards per client (#1252)", () => {
+  const VISA = {
+    customerId: "cus_1",
+    paymentMethodId: "pm_1",
+    brand: "visa",
+    last4: "4242",
+    expMonth: 4,
+    expYear: 2030,
+  };
+  const MC = {
+    customerId: "cus_1",
+    paymentMethodId: "pm_2",
+    brand: "mastercard",
+    last4: "4444",
+    expMonth: 9,
+    expYear: 2031,
+  };
+
+  it("keeps every card, one default: a new card is the default unless asked otherwise", async () => {
+    const s = await setup();
+    const c = s.client.sourceId;
+    storeSavedCard(s.t.db, c, VISA);
+    storeSavedCard(s.t.db, c, MC, { makeDefault: false });
+    expect(listSavedCards(s.t.db, c).map((m) => [m.last4, m.isDefault])).toEqual([
+      ["4242", true],
+      ["4444", false],
+    ]);
+    storeSavedCard(s.t.db, c, { ...MC, paymentMethodId: "pm_3", last4: "1881" });
+    expect(getSavedCard(s.t.db, c)?.last4).toBe("1881");
+    expect(listSavedCards(s.t.db, c).filter((m) => m.isDefault)).toHaveLength(1);
+    // The same Stripe method saved again is updated, not added twice.
+    storeSavedCard(s.t.db, c, { ...VISA, expYear: 2032 }, { makeDefault: false });
+    expect(listSavedCards(s.t.db, c)).toHaveLength(3);
+    expect(listSavedCards(s.t.db, c).find((m) => m.paymentMethodId === "pm_1")?.expYear).toBe(2032);
+  });
+
+  it("lists them, sets the default and removes one through the API; the next one becomes the default", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const c = s.client.sourceId;
+    storeSavedCard(s.t.db, c, VISA);
+    storeSavedCard(s.t.db, c, MC, { makeDefault: false });
+    const base = `/api/clients/${c}`;
+    const got = await s.t.request("GET", `${base}/saved-card`);
+    expect(got.json.data).toMatchObject({ last4: "4242", isDefault: true });
+    expect(got.json.methods.map((m: { last4: string }) => m.last4)).toEqual(["4242", "4444"]);
+    const mc = got.json.methods[1] as { id: string };
+
+    const set = await s.t.request("POST", `${base}/saved-cards/${mc.id}/default`, {});
+    expect(set.status, JSON.stringify(set.json)).toBe(200);
+    expect(getSavedCard(s.t.db, c)?.last4).toBe("4444");
+
+    expect((await s.t.request("DELETE", `${base}/saved-cards/${mc.id}`)).status).toBe(200);
+    expect(stripe.posts("/v1/payment_methods/pm_2/detach")).toHaveLength(1);
+    expect(listSavedCards(s.t.db, c)).toMatchObject([{ last4: "4242", isDefault: true }]);
+    expect((await s.t.request("DELETE", `${base}/saved-cards/${mc.id}`)).status).toBe(404);
+    expect((await s.t.request("POST", `${base}/saved-cards/nope/default`, {})).status).toBe(404);
+
+    // A card removed in Stripe goes too, and the client is left with none.
+    await s.webhook({
+      id: "evt_detach_1",
+      type: "payment_method.detached",
+      data: { object: { id: "pm_1" } },
+    });
+    expect(listSavedCards(s.t.db, c)).toEqual([]);
+  });
+
+  it("charges the card the recurring template names, else the client's default", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const c = s.client.sourceId;
+    storeSavedCard(s.t.db, c, VISA);
+    storeSavedCard(s.t.db, c, MC, { makeDefault: false });
+    const mc = listSavedCards(s.t.db, c).find((m) => m.last4 === "4444")!;
+    const tpl = await s.template({ autoBill: true, sendEmail: false, savedPaymentMethodId: mc.id });
+    const read = await s.t.request("GET", `/api/resources/recurringProfiles/${tpl.sourceId}`);
+    expect(read.json.data.savedPaymentMethodId).toBe(mc.id);
+
+    const [result] = await s.run(tpl.sourceId);
+    expect(result.autoBill).toMatchObject({ status: "charging", card: "Mastercard ending 4444" });
+    expect(stripe.posts("/v1/payment_intents")[0].params.get("payment_method")).toBe("pm_2");
+    // Retry payment finds the same card from the invoice alone.
+    const inv = s.invoice(result.invoiceSourceId!);
+    expect(savedMethodForInvoice(s.t.db, inv)).toMatchObject({
+      card: { paymentMethodId: "pm_2" },
+      fellBack: false,
+    });
+
+    // Back to the client's default.
+    const cleared = await s.t.request("PUT", `/api/resources/recurringProfiles/${tpl.sourceId}`, {
+      savedPaymentMethodId: null,
+    });
+    expect(cleared.status, JSON.stringify(cleared.json)).toBe(200);
+    expect(savedMethodForInvoice(s.t.db, inv)).toMatchObject({
+      card: { paymentMethodId: "pm_1" },
+      fellBack: false,
+    });
+  });
+
+  it("falls back to the default when the template's card was removed, and says so", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const c = s.client.sourceId;
+    storeSavedCard(s.t.db, c, VISA);
+    storeSavedCard(s.t.db, c, MC, { makeDefault: false });
+    const mc = listSavedCards(s.t.db, c).find((m) => m.last4 === "4444")!;
+    const tpl = await s.template({ autoBill: true, sendEmail: false, savedPaymentMethodId: mc.id });
+    expect((await s.t.request("DELETE", `/api/clients/${c}/saved-cards/${mc.id}`)).status).toBe(
+      200,
+    );
+    // The template still names it (so it can say so) and saving it unchanged is fine.
+    const resaved = await s.t.request("PUT", `/api/resources/recurringProfiles/${tpl.sourceId}`, {
+      savedPaymentMethodId: mc.id,
+      notes: "Thanks",
+    });
+    expect(resaved.status, JSON.stringify(resaved.json)).toBe(200);
+    expect(resaved.json.data.savedPaymentMethodId).toBe(mc.id);
+
+    const [result] = await s.run(tpl.sourceId);
+    expect(result.autoBill).toMatchObject({ status: "charging", card: "Visa ending 4242" });
+    expect(stripe.posts("/v1/payment_intents").at(-1)!.params.get("payment_method")).toBe("pm_1");
+    const auto = await s.t.request("GET", `/api/invoices/${result.invoiceSourceId}/autopay`);
+    expect(auto.json.data).toMatchObject({ usedDefault: true, savedMethod: "Visa ending 4242" });
+  });
+
+  it("refuses a card that isn't the template's client's, and only owners and admins choose it", async () => {
+    const s = await setup();
+    fakeStripe();
+    const other = (
+      await s.t.request("POST", "/api/resources/clients", {
+        organization: "Acme Inc.",
+        email: "jane@example.com",
+      })
+    ).json.data;
+    storeSavedCard(s.t.db, s.client.sourceId, VISA);
+    storeSavedCard(s.t.db, other.sourceId, MC);
+    const theirs = getSavedCard(s.t.db, other.sourceId)!;
+    const mine = getSavedCard(s.t.db, s.client.sourceId)!;
+    const bad = await s.t.request("POST", "/api/resources/recurringProfiles", {
+      clientSourceId: s.client.sourceId,
+      frequency: "m",
+      amount: "10.00",
+      nextDate: "2027-01-01",
+      autoBill: true,
+      savedPaymentMethodId: theirs.id,
+    });
+    expect(bad.status).toBe(400);
+
+    // Moving a template to another client drops the card it named (the form sends it again).
+    const tpl = await s.template({ autoBill: true, savedPaymentMethodId: mine.id });
+    const moved = await s.t.request("PUT", `/api/resources/recurringProfiles/${tpl.sourceId}`, {
+      clientSourceId: other.sourceId,
+      savedPaymentMethodId: mine.id,
+    });
+    expect(moved.status, JSON.stringify(moved.json)).toBe(200);
+    expect(moved.json.data.savedPaymentMethodId).toBeNull();
+
+    // A manager can't change which card an AutoPay template charges.
+    const invited = await s.t.request("POST", "/api/team-members", {
+      firstName: "Casey",
+      lastName: "Manager",
+      email: "manager@example.com",
+      role: "manager",
+    });
+    const token = new URL(invited.json.inviteUrl).searchParams.get("reset");
+    s.t.setCookie("");
+    await s.t.request("POST", "/api/auth/reset-password", {
+      token,
+      password: `pw-${crypto.randomUUID()}`,
+    });
+    const denied = await s.t.request("PUT", `/api/resources/recurringProfiles/${tpl.sourceId}`, {
+      savedPaymentMethodId: theirs.id,
+    });
+    expect(denied.status).toBe(403);
+    expect(
+      (
+        await s.t.request(
+          "POST",
+          `/api/clients/${other.sourceId}/saved-cards/${theirs.id}/default`,
+          {},
+        )
+      ).status,
+    ).toBe(403);
+  });
+
+  it("Charge Card charges the card picked", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const c = s.client.sourceId;
+    storeSavedCard(s.t.db, c, VISA);
+    storeSavedCard(s.t.db, c, MC, { makeDefault: false });
+    const mc = listSavedCards(s.t.db, c).find((m) => m.last4 === "4444")!;
+    const inv = s.sentInvoice(80);
+    const info = await s.t.request("GET", `/api/invoices/${inv}/charge`);
+    expect(info.json.data.savedMethods.map((m: { last4: string }) => m.last4)).toEqual([
+      "4242",
+      "4444",
+    ]);
+    const res = await s.t.request("POST", `/api/invoices/${inv}/charge`, {
+      useSavedMethod: true,
+      savedMethodId: mc.id,
+      requestId: "req-pick-card",
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json.data.card).toBe("Mastercard ending 4444");
+    expect(stripe.posts("/v1/payment_intents").at(-1)!.params.get("payment_method")).toBe("pm_2");
+    const gone = await s.t.request("POST", `/api/invoices/${s.sentInvoice(20)}/charge`, {
+      useSavedMethod: true,
+      savedMethodId: "cpm_gone",
+      requestId: "req-pick-gone",
+    });
+    expect(gone.status).toBe(409);
+  });
+
+  it("autoBillInvoice without a template charges the default", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    storeSavedCard(s.t.db, s.client.sourceId, VISA);
+    storeSavedCard(s.t.db, s.client.sourceId, MC, { makeDefault: false });
+    const inv = s.sentInvoice(80);
+    const res = await autoBillInvoice(
+      s.t.db,
+      { secretKey: "sk_test_x", webhookSecret: WEBHOOK_SECRET },
+      inv,
+    );
+    expect(res).toMatchObject({ status: "charging", card: "Visa ending 4242" });
+    expect(stripe.posts("/v1/payment_intents").at(-1)!.params.get("payment_method")).toBe("pm_1");
   });
 });

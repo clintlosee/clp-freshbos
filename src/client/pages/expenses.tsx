@@ -47,6 +47,7 @@ import {
   useUpdateResource,
 } from "../lib/api";
 import type { ExpenseRow, GenericRow } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { fetchClientNames, useClientNames } from "../lib/client-picker";
 import { ClientPicker } from "../components/client-picker";
 import { FreeTextCombobox } from "../components/inputs";
@@ -68,6 +69,7 @@ import { FileButton } from "../components/inputs";
 import { CameraCaptureButton } from "../components/camera-capture";
 import { useToast } from "../components/toast";
 import { useCanRequest } from "../lib/can";
+import { useMediaQuery } from "../lib/use-media-query";
 import { exportCsv, parseCsv, readFileText } from "../lib/csv";
 import { defaultCurrency, formatDate, money, moneyWithCode } from "../lib/format";
 import { validateExpenseListSearch } from "../lib/expense-search";
@@ -101,7 +103,7 @@ import {
   normalizeExpenseCategoryRows,
 } from "../components/expense-category-picker";
 import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
-import { splitExpenseTotal } from "../../shared/expense-tax";
+import { expenseTaxesForEntry, splitExpenseTotal } from "../../shared/expense-tax";
 import { invalidDateMessage, isRealIsoDate } from "../../shared/iso-date";
 import { compoundTaxLookup } from "../../shared/document-math";
 import {
@@ -1620,19 +1622,14 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   const taxCurrency = newCurrency || baseCurrency;
                   if (!t || t.percent === null || amt === null)
                     return formatCurrencyMinor(0, taxCurrency);
-                  // Tax-inclusive: tax = amount * rate / (100 + rate). Pre-tax: tax = amount * rate / 100.
-                  // In the currency's minor units: fils for KWD (#601).
-                  const divisor = newTaxInclusive ? 100 + t.percent : 100;
-                  return moneyText(
-                    formatCurrencyMinor(
-                      roundMinorToCurrency(
-                        Math.round((currencyMinor(amt, taxCurrency) * t.percent) / divisor),
-                        taxCurrency,
-                      ),
-                      taxCurrency,
-                    ),
+                  const [tax] = expenseTaxesForEntry(
+                    amt,
+                    [{ name: t.name, percent: t.percent }],
+                    newTaxInclusive,
+                    undefined,
                     taxCurrency,
                   );
+                  return moneyText(Number(tax.amount), taxCurrency);
                 })()}
                 value={newTaxAmount}
                 onValueChange={(_, text) => setNewTaxAmount(text)}
@@ -4791,6 +4788,7 @@ function billsListUrl(
 }
 
 export function BillsPage() {
+  const onPhone = useMediaQuery("(max-width: 640px)");
   const navigate = useNavigate();
   const toast = useToast();
   const vendorsQuery = useResourceList<GenericRow>("billVendors");
@@ -5012,6 +5010,10 @@ export function BillsPage() {
                   </span>
                 )}
             </div>
+            <NarrowRowSummary>
+              <span>{money(Number(b.amount ?? raw.amount ?? 0), billCurrency(b))}</span>
+              <StatusBadge status={String(b.status ?? "unpaid")} />
+            </NarrowRowSummary>
           </div>
         );
       },
@@ -5132,18 +5134,21 @@ export function BillsPage() {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-around",
+          flexWrap: onPhone ? "wrap" : undefined,
+          rowGap: 14,
           position: "relative",
         }}
       >
         <div
           style={{
-            position: "absolute",
             left: 36,
             top: 16,
             color: "var(--accent)",
             fontFamily: "cursive, sans-serif",
             fontSize: 14,
             transform: "rotate(-4deg)",
+            // On a phone the note has a row of its own, clear of the amounts.
+            ...(onPhone ? { width: "100%", textAlign: "center" } : { position: "absolute" }),
           }}
         >
           Manage your unpaid Bills here ⤵
@@ -5172,7 +5177,9 @@ export function BillsPage() {
           <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 2 }}>overdue</div>
         </button>
 
-        <div style={{ width: 1, height: 48, background: "var(--surface-muted)" }} />
+        {onPhone ? null : (
+          <div style={{ width: 1, height: 48, background: "var(--surface-muted)" }} />
+        )}
 
         <button
           type="button"
@@ -5706,6 +5713,7 @@ function BillSummary({ bill, vendorName }: { bill: GenericRow; vendorName: strin
 // ─── 3. VENDORS PAGE (/vendors) ─────────────────────────────
 
 export function VendorsPage() {
+  const onPhone = useMediaQuery("(max-width: 640px)");
   const navigate = useNavigate();
   const toast = useToast();
   // Archived and deleted vendors too, for View Archived Vendors and the deleted view (#342).
@@ -5744,6 +5752,8 @@ export function VendorsPage() {
   const [contactLast, setContactLast] = useState("");
   const [email, setEmail] = useState("");
   const [initialEmail, setInitialEmail] = useState("");
+  /** What the edit form opened with: only what changed is saved over the vendor. */
+  const [openedVendor, setOpenedVendor] = useState<Record<string, unknown>>({});
   const [vendorNameError, setVendorNameError] = useState<string | null>(null);
   const [vendorEmailError, setVendorEmailError] = useState<string | null>(null);
   const [phone, setPhone] = useState("");
@@ -5868,6 +5878,17 @@ export function VendorsPage() {
     setCurrency(String(raw.currency_code ?? v.currencyCode ?? ""));
     setDefaultTax1(String(rec.defaultTax1 ?? raw.default_tax1 ?? ""));
     setDefaultTax2(String(rec.defaultTax2 ?? raw.default_tax2 ?? ""));
+    setOpenedVendor({
+      name: String(v.title ?? raw.vendor_name ?? "").trim(),
+      primary_contact_name: [first, ...rest].filter(Boolean).join(" "),
+      email: storedEmail.trim(),
+      phone: String(raw.phone ?? "").trim(),
+      account_number: String(raw.account_number ?? "").trim(),
+      website: String(raw.website ?? "").trim(),
+      defaultTax1: String(rec.defaultTax1 ?? raw.default_tax1 ?? "") || null,
+      defaultTax2: String(rec.defaultTax2 ?? raw.default_tax2 ?? "") || null,
+      currencyCode: String(raw.currency_code ?? v.currencyCode ?? ""),
+    });
     setActiveVendor(null);
     setShowNewVendorModal(true);
   }
@@ -5888,7 +5909,7 @@ export function VendorsPage() {
       try {
         await updateVendor.mutateAsync({
           sourceId: editingVendorId,
-          body: {
+          body: changedFields(openedVendor, {
             name: trimmedName,
             primary_contact_name: contactName,
             email: trimmedEmail,
@@ -5898,7 +5919,7 @@ export function VendorsPage() {
             defaultTax1: defaultTax1 || null,
             defaultTax2: defaultTax2 || null,
             ...(currency ? { currencyCode: currency } : {}),
-          },
+          }),
         });
       } catch (err) {
         toast(`Could not save the vendor: ${(err as Error).message}`, "error");
@@ -5956,6 +5977,12 @@ export function VendorsPage() {
           <div>
             <div className="ui-cell-primary">{String(v.title ?? raw.vendor_name ?? "—")}</div>
             {contact ? <div className="ui-cell-sub">{contact}</div> : null}
+            <NarrowRowSummary>
+              <span>
+                {formatCurrencyTotals(vendorOutstanding(v), v.currencyCode || baseCurrency)}{" "}
+                outstanding
+              </span>
+            </NarrowRowSummary>
           </div>
         );
       },
@@ -6065,18 +6092,21 @@ export function VendorsPage() {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-around",
+          flexWrap: onPhone ? "wrap" : undefined,
+          rowGap: 14,
           position: "relative",
         }}
       >
         <div
           style={{
-            position: "absolute",
             left: 36,
             top: 14,
             color: "var(--accent)",
             fontFamily: "cursive, sans-serif",
             fontSize: 14,
             transform: "rotate(-4deg)",
+            // On a phone the note has a row of its own, clear of the amounts.
+            ...(onPhone ? { width: "100%", textAlign: "center" } : { position: "absolute" }),
           }}
         >
           Keep track of your Vendors here ⤵
@@ -6087,7 +6117,9 @@ export function VendorsPage() {
           </div>
           <div style={{ fontSize: 13, color: "var(--text-muted)" }}>overdue</div>
         </div>
-        <div style={{ width: 1, height: 48, background: "var(--surface-muted)" }} />
+        {onPhone ? null : (
+          <div style={{ width: 1, height: 48, background: "var(--surface-muted)" }} />
+        )}
         <div style={{ textAlign: "center" }}>
           <div style={{ fontSize: 34, fontWeight: 700, color: "var(--accent)" }}>
             {formatCurrencyTotals(vendorTotals.outstanding, baseCurrency)}

@@ -175,8 +175,8 @@ async function setup() {
         currency: "usd",
         payment_intent: "pi_1",
         metadata: {
-          freshbos_kind: "invoice",
-          freshbos_business: "primary",
+          bosbooks_kind: "invoice",
+          bosbooks_business: "primary",
           invoice_source_id: invoiceSourceId,
         },
       },
@@ -439,7 +439,12 @@ describe("refunding a Stripe payment", () => {
     const res = await s.refund({});
     expect(res.status, JSON.stringify(res.json)).toBe(200);
     expect(stripe.posts[0].params.get("amount")).toBe("10000");
+    expect(stripe.posts[0].params.get("metadata[bosbooks_kind]")).toBe("refund");
+    expect(stripe.posts[0].params.get("metadata[freshbos_kind]")).toBeNull();
     expect(s.payment().amount).toBe("0.00");
+    expect((s.payment().rawJson as Record<string, any>).stripe_refunds).toEqual([
+      expect.objectContaining({ source: "bosbooks" }),
+    ]);
     expect(s.invoice().paymentStatus).toBe("unpaid");
     const reports = await s.t.request(
       "GET",
@@ -526,8 +531,8 @@ describe("refunding a Stripe payment", () => {
           currency: "usd",
           payment_intent: "pi_2",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: second,
           },
         },
@@ -610,7 +615,7 @@ describe("refunding a Stripe payment", () => {
     const stripe = fakeStripe({ loseFirstResponse: true });
     const lost = await s.refund({ requestId: "req-full-lost-1" });
     expect(lost.status).toBe(502);
-    expect(stripe.posts[0].params.get("metadata[freshbos_request_id]")).toBe("req-full-lost-1");
+    expect(stripe.posts[0].params.get("metadata[bosbooks_request_id]")).toBe("req-full-lost-1");
 
     // Stripe made the refund; the retry's sync finds it by its request id (no "already refunded").
     const retry = await s.refund({ requestId: "req-full-lost-1" });
@@ -647,7 +652,7 @@ describe("refunding a Stripe payment", () => {
   it("records refunds made in the Stripe dashboard, once", async () => {
     const s = await setup();
     const stripe = fakeStripe();
-    // A Checkout payment: Freshbos can't tell a card from a bank account.
+    // A Checkout payment: BosBooks can't tell a card from a bank account.
     expect((await s.t.request("GET", s.refundPath)).json.method).toBeNull();
     stripe.dashboardRefund(4000);
     expect((await s.chargeRefunded("evt_dash")).status).toBe(200);
@@ -706,7 +711,7 @@ describe("refunding a Stripe payment", () => {
     expect(s.invoice().paymentStatus).toBe("paid");
   });
 
-  it("ignores refunds of charges Freshbos didn't record", async () => {
+  it("ignores refunds of charges BosBooks didn't record", async () => {
     const s = await setup();
     fakeStripe();
     const res = await s.webhook({
@@ -763,7 +768,7 @@ describe("refunding a Stripe payment", () => {
 });
 
 describe("refunding a bank debit (Canadian pre-authorized debit) through Stripe (#363)", () => {
-  it("records a pyr_ refund made from Freshbos", async () => {
+  it("records a pyr_ refund made from BosBooks", async () => {
     const s = await setup();
     const stripe = fakeStripe({ idPrefix: "pyr_", refundStatus: "pending" });
     const res = await s.refund({ amount: "30.00", requestId: "req-bank-1" });
@@ -846,10 +851,10 @@ describe("refunding a bank debit (Canadian pre-authorized debit) through Stripe 
     ]);
   });
 
-  it("picks up a bank refund Stripe made before Freshbos could read it, on the next sync", async () => {
+  it("picks up a bank refund Stripe made before BosBooks could read it, on the next sync", async () => {
     const s = await setup();
     const stripe = fakeStripe({ idPrefix: "pyr_" });
-    // Refunded in Stripe while Freshbos dropped pyr_ refunds: its webhook was acknowledged, nothing recorded.
+    // Refunded in Stripe while BosBooks dropped pyr_ refunds: its webhook was acknowledged, nothing recorded.
     stripe.dashboardRefund(10000);
     expect(s.payment().amount).toBe("100.00");
 

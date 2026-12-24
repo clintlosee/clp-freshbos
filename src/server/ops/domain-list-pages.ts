@@ -93,6 +93,8 @@ export const InvoicesPageInput = z.object({
    * (any case), e.g. the ones a payments CSV import names.
    */
   numbers: z.string().max(100_000).optional(),
+  /** With `numbers`: archived and deleted invoices too, whose numbers can't be used again either. */
+  anyStatus: z.boolean().optional(),
 });
 
 /** A JSON array of invoice numbers, trimmed and lower-cased (at most 1,000). */
@@ -253,7 +255,7 @@ function invoiceListRows(ctx: OpContext): InvoiceListRow[] {
         (select r.profile_source_id from ${recurringRuns} r where r.invoice_source_id = ${invoices.sourceId} limit 1),
         cast(${json("$.recurring_profile_source_id")} as text))`,
       depositPercent: sql<unknown>`coalesce(${json("$.depositPercent")}, ${json("$.deposit_percentage")}, ${json("$.deposit_percent")})`,
-      depositAmount: sql<unknown>`coalesce(${json("$.depositAmount")}, ${json("$.deposit_amount")})`,
+      depositAmount: sql<unknown>`coalesce(${json("$.depositAmount")}, ${json("$.deposit_amount.amount")}, ${json("$.deposit_amount")})`,
       rawOrganization: sql<unknown>`coalesce(nullif(trim(${json("$.current_organization")}), ''), nullif(trim(${json("$.organization")}), ''))`,
     })
     .from(invoices)
@@ -324,7 +326,8 @@ export const invoicesPage = defineOp({
   run: (ctx, input) => {
     const numbers = parseNumbers(input.numbers);
     if (numbers) {
-      // Just the active invoices with these numbers (a payments CSV import, #505).
+      // Just the active invoices with these numbers (a payments CSV import, #505), or every one (an
+      // invoices CSV import, #1251).
       const rows = ctx.db
         .select({
           sourceId: invoices.sourceId,
@@ -338,7 +341,7 @@ export const invoicesPage = defineOp({
         .from(invoices)
         .where(
           and(
-            activeInvoiceSql,
+            input.anyStatus ? undefined : activeInvoiceSql,
             inJsonArray(sql`lower(trim(coalesce(${invoices.invoiceNumber}, '')))`, numbers),
           ),
         )

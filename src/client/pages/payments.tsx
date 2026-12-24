@@ -1,3 +1,4 @@
+import { RecordChangeHistory } from "./documents/record-change-history";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useOpenNewParam } from "../lib/new-document-search";
@@ -31,6 +32,7 @@ import {
   apiGet,
   apiSend,
   clientNameMap,
+  fetchInvoicesByNumbers,
   invalidateFinancialViews,
   newRequestId,
   useCreateResource,
@@ -46,6 +48,7 @@ import type {
   PaymentRow,
   Raw,
 } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import {
   AmountStatusCell,
   DocumentStatusBanner,
@@ -121,6 +124,8 @@ import {
 import { isMoneyOnAccountCreditType, isOverpaymentCreditType } from "../../shared/credits";
 import type { CreditLineDraft } from "./documents/credit-note-lines";
 import { compoundTaxLookup } from "../../shared/document-math";
+import { isTaxRoundedOnce } from "../../shared/tax-rounding";
+import type { StoredTaxLine } from "../../shared/tax-rounding";
 import { ONLINE_STATUSES, parseMaybeJson } from "../../shared/online-payment-list";
 import type { OnlineTx, OnlineTxSummary } from "../../shared/online-payment-list";
 import { DecimalInput } from "../components/decimal-input";
@@ -333,23 +338,6 @@ function useCreditNotesByIds(ids: Array<string | null | undefined>) {
       ).then((r) => r.data.rows),
     placeholderData: (previous) => previous,
   });
-}
-
-/**
- * The active invoices with these numbers (an imported file's), read 200 numbers at a time: never
- * every invoice (#505).
- */
-async function fetchInvoicesByNumbers(numbers: string[]): Promise<InvoiceRow[]> {
-  const wanted = Array.from(new Set(numbers.map((n) => n.trim()).filter(Boolean)));
-  const out: InvoiceRow[] = [];
-  for (let i = 0; i < wanted.length; i += 200) {
-    const part = wanted.slice(i, i + 200);
-    const res = await apiGet<{ data: { rows: InvoiceRow[] } }>(
-      `/api/invoices/list?numbers=${encodeURIComponent(JSON.stringify(part))}`,
-    );
-    out.push(...res.data.rows);
-  }
-  return out;
 }
 
 type PaymentsSubTab = "invoice" | "checkout" | "other" | "credit_notes";
@@ -1354,10 +1342,10 @@ export function PaymentsPage() {
                   </div>
                   <div className="field">
                     <label htmlFor="pay-notes">Internal Notes</label>
-                    <input
+                    <textarea
                       id="pay-notes"
-                      type="text"
-                      className="input"
+                      rows={1}
+                      className="input note-input"
                       placeholder="Add payment notes…"
                       value={payNotes}
                       onChange={(e) => setPayNotes(e.target.value)}
@@ -1441,6 +1429,13 @@ export function PaymentsPage() {
                     </button>
                   </div>
                 </div>
+                {editingPaymentId ? (
+                  <RecordChangeHistory
+                    resource="payments"
+                    sourceId={editingPaymentId}
+                    version={editingLoaded?.version}
+                  />
+                ) : null}
               </div>
             ) : undefined
           }
@@ -2177,6 +2172,10 @@ function NewCreditNoteModal({
   const [lines, setLines] = useState<CreditLineDraft[]>(() =>
     existing ? creditNoteToDrafts(existing) : [emptyCreditLine("line-1")],
   );
+  // The invoice (or the saved credit) rounds each tax once: the credit then comes to the same total.
+  const [taxRoundedOnce, setTaxRoundedOnce] = useState(() =>
+    isTaxRoundedOnce(field("lines") as StoredTaxLine[], existing?.amount, currencyCode),
+  );
   const [notes, setNotes] = useState(() =>
     existing ? String(field("notes") ?? existingRaw.notes ?? "") : "",
   );
@@ -2200,12 +2199,26 @@ function NewCreditNoteModal({
     return out;
   }, [taxesQuery.data]);
   const isCompound = useMemo(() => compoundTaxLookup(taxOptions), [taxOptions]);
-  const totals = creditDraftTotals(lines, isCompound);
-  const problem = creditDraftProblem(lines);
+  const draft = creditDraftTotals(lines, isCompound, currencyCode, taxRoundedOnce);
   const updateLine = (id: string, patch: Partial<CreditLineDraft>) =>
     setLines((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   const [notifyClient, setNotifyClient] = useState(false);
   const [fromInvoiceId, setFromInvoiceId] = useState("");
+  const editBody = {
+    // The server refuses a date after the credit was first used, a total below what was used (#232)
+    // and dates in a locked period.
+    date: issueDate,
+    lines: creditDraftToApiLines(lines, currencyCode),
+    description: description || "Credit Note",
+    notes,
+  };
+  const [openedBody] = useState(editBody);
+  const changes = changedFields(openedBody, editBody);
+  const totals =
+    existing && !changes.lines
+      ? creditNotePreviewLines(existing, { name: "Credit", description }).totals
+      : draft;
+  const problem = creditDraftProblem(lines, currencyCode, totals.total);
   const can = useCanRequest();
   const canReadProjects = can("GET", "/api/resources/projects");
   const canReadInvoices = can("GET", "/api/resources/invoices");
@@ -2289,14 +2302,7 @@ function NewCreditNoteModal({
             onClick={() =>
               onSave(
                 editing
-                  ? {
-                      // The server refuses a date after the credit was first used, a total below
-                      // what was used (#232) and dates in a locked period.
-                      date: issueDate,
-                      lines: creditDraftToApiLines(lines, currencyCode),
-                      description: description || "Credit Note",
-                      notes,
-                    }
+                  ? changes
                   : {
                       ...(creditNumber.trim() ? { creditNumber: creditNumber.trim() } : {}),
                       title: clientDisplay,
@@ -2311,6 +2317,7 @@ function NewCreditNoteModal({
                       currency_code: currencyCode,
                       // The server works out the amount and the taxes from the lines.
                       lines: creditDraftToApiLines(lines, currencyCode),
+                      taxRoundedOnce,
                       amount: storedMoney(totals.total, currencyCode),
                       description: description || "Credit Note",
                       notes,
@@ -2417,6 +2424,7 @@ function NewCreditNoteModal({
                     )
                   : undefined;
                 setLines(creditDraftsFromInvoice(inv, nextValid));
+                setTaxRoundedOnce(isTaxRoundedOnce(inv.lines, inv.amount, invCurrency));
                 setDescription((prev) =>
                   !prev.trim() || prev.startsWith("Credit for Invoice #")
                     ? `Credit for Invoice #${inv.invoiceNumber || inv.sourceId}`
@@ -2440,13 +2448,14 @@ function NewCreditNoteModal({
           onChange={setDescription}
           placeholder="e.g. Service credit"
           full
+          multiline
         />
-        <TextField label="Internal Notes" value={notes} onChange={setNotes} full />
+        <TextField label="Internal Notes" value={notes} onChange={setNotes} full multiline />
       </div>
       <div style={{ display: "grid", gap: 10, marginTop: 14 }}>
         <span style={{ fontSize: 13, fontWeight: 700 }}>Line Items</span>
         {lines.map((l, idx) => {
-          const lineTotal = totals.lineTotals[idx] ?? 0;
+          const lineTotal = draft.lineTotals[idx] ?? 0;
           const taxSelect = (slot: 1 | 2) => {
             const name = slot === 1 ? l.taxName1 : l.taxName2;
             const pct = slot === 1 ? l.taxPercent1 : l.taxPercent2;
@@ -2463,21 +2472,26 @@ function NewCreditNoteModal({
                   const at = val.lastIndexOf(":");
                   const tName = val ? val.slice(0, at) : "";
                   const tPct = val ? Number(val.slice(at + 1)) : null;
-                  updateLine(
-                    l.id,
-                    slot === 1
+                  updateLine(l.id, {
+                    compoundedTax: undefined,
+                    ...(slot === 1
                       ? {
                           taxName1: tName,
                           taxPercent1: tPct,
                           ...(tName ? {} : { taxName2: "", taxPercent2: null }),
                         }
-                      : { taxName2: tName, taxPercent2: tPct },
-                  );
+                      : { taxName2: tName, taxPercent2: tPct }),
+                  });
                 }}
               >
                 <option value="">
                   {slot === 1 ? (taxOptions.length ? "No Tax" : "No taxes set up") : "No 2nd Tax"}
                 </option>
+                {name && !taxOptions.some((t) => t.name === name && t.percent === pct) ? (
+                  <option value={`${name}:${pct ?? 0}`}>
+                    {name} ({pct ?? 0}%)
+                  </option>
+                ) : null}
                 {taxOptions
                   .filter((t) => !other || t.name.toLowerCase() !== other)
                   .map((t) => (
@@ -3762,6 +3776,11 @@ export function CheckoutLinksPage() {
     },
   ];
 
+  const editLink = (link: CheckoutLinkRow) => {
+    setEditingLink(link);
+    setShowNewModal(true);
+  };
+
   return (
     <>
       <PageHeader
@@ -3814,14 +3833,8 @@ export function CheckoutLinksPage() {
           setShowNewModal(true);
         }}
         quickAddTitle="New Checkout Link"
-        onRowClick={(r) => {
-          setEditingLink(r);
-          setShowNewModal(true);
-        }}
-        onEditRow={(r) => {
-          setEditingLink(r);
-          setShowNewModal(true);
-        }}
+        onRowClick={editLink}
+        onEditRow={editLink}
         onArchiveRow={canEditLinks ? (r) => void setLinksVisibility([r], 2) : undefined}
         onBulkArchive={canEditLinks ? (list) => void setLinksVisibility(list, 2) : undefined}
         onRestoreRow={canEditLinks ? (r) => void setLinksVisibility([r], 0) : undefined}
@@ -3965,6 +3978,17 @@ function CheckoutLinkModal({
   // and editing the item name before saving would invalidate any pre-copied slug.
   const checkoutUrl = useCheckoutUrl();
   const shareUrl = checkoutModalShareUrl(initial, checkoutUrl);
+  // Payment counts and totals are computed by the server; never send them from here.
+  const body = {
+    title: name.trim(),
+    name: name.trim(),
+    description: description.trim(),
+    amount: fromThousandths(parsedAmount),
+    currencyCode,
+    ...(initial ? {} : { urlSlug: slug }),
+    active,
+  };
+  const [openedBody] = useState(body);
 
   return (
     <Modal
@@ -3979,18 +4003,7 @@ function CheckoutLinkModal({
             type="button"
             className="btn primary"
             disabled={saving || !name.trim() || parsedAmount <= 0}
-            onClick={() =>
-              // Payment counts and totals are computed by the server; never send them from here.
-              onSave({
-                title: name.trim(),
-                name: name.trim(),
-                description: description.trim(),
-                amount: fromThousandths(parsedAmount),
-                currencyCode,
-                ...(initial ? {} : { urlSlug: slug }),
-                active,
-              })
-            }
+            onClick={() => onSave(initial ? changedFields(openedBody, body) : body)}
           >
             {saving ? "Saving…" : initial ? "Save Changes" : "Create Checkout Link"}
           </button>

@@ -141,7 +141,7 @@ function orderInvoiceMinor(note: OrderNote): number {
   return typeof note.amountMinor === "number" ? note.amountMinor : note.chargeMinor - note.tipMinor;
 }
 
-/** The order the client was last sent to PayPal with: the only one Freshbos captures. */
+/** The order the client was last sent to PayPal with: the only one BosBooks captures. */
 function currentOrder(inv: Pick<InvoiceRow, "rawJson">): OrderNote | null {
   const list = paypalOrdersOf(inv);
   return list.length ? list[list.length - 1] : null;
@@ -210,7 +210,7 @@ export const invoicePayPal = defineOp({
           returnUrl: `${base}/view/invoice/${encoded}?paypal=return`,
           cancelUrl: `${base}/view/invoice/${encoded}?paypal=cancelled`,
           brandName: profile.name || null,
-          requestId: `freshbos-paypal-order-${inv.sourceId}-${n}-${chargeMinor}-${tipMinor}`,
+          requestId: `freshbos-paypal-order-${paypalCustomId(inv.sourceId, businessTagOf(ctx))}-${n}-${chargeMinor}-${tipMinor}`,
         });
       } catch (err) {
         ctx.services.recordEvent("paypal.order_failed", "public-api", {
@@ -680,7 +680,10 @@ export async function reconcilePayPalOrder(
         orderId: note.id,
         status: "paid",
       });
-    if (pending) return later();
+    if (pending) {
+      if (!note.capturing) updateOrderNote(ctx, invoiceSourceId, note.id, { capturing: true });
+      return later();
+    }
     settle();
     return recorded > 0 ? "recorded" : "settled";
   }
@@ -710,7 +713,7 @@ export async function healPayPalOrderOnView(
     updateOrderNote(ctx, invoiceSourceId, note.id, { viewed_check_at: now });
     await reconcilePayPalOrder(ctx, paypal, invoiceSourceId, now);
   } catch (err) {
-    console.error("[Freshbos] Checking a PayPal order on an invoice view failed", err);
+    console.error("[BosBooks] Checking a PayPal order on an invoice view failed", err);
   }
 }
 
@@ -758,7 +761,7 @@ export async function runPayPalReconcileStep(
     }
     return paypalReconcilePendingAt(db, now);
   } catch (err) {
-    console.error("[Freshbos] Reconciling PayPal orders failed", err);
+    console.error("[BosBooks] Reconciling PayPal orders failed", err);
     return null;
   }
 }

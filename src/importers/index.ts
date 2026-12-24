@@ -17,12 +17,13 @@ import {
 } from "./journal-and-team";
 import { normalizeDocumentLanguage } from "../shared/document-i18n";
 import { NOT_INVITED_KEY } from "../shared/roles";
-import { spreadDiscountMinor } from "../shared/document-math";
-import { IMPORT_ADJUSTMENT_KEY } from "../shared/late-payments";
+import { spreadDiscountMinor, taxesRoundedOnce } from "../shared/document-math";
+import { IMPORT_ADJUSTMENT_KEY, isDiscountableLine } from "../shared/late-payments";
 import { recordRecurringHistory } from "../server/recurring/mrr-history";
 import {
   moneyDecimals,
   formatMinor,
+  lineAmountMinor,
   lineTaxesMinor,
   parseMinor,
   percentOfMinor,
@@ -37,17 +38,16 @@ import {
 type ImportedLineTax = { baseMinor: number; t1: number; t2: number };
 
 /**
- * Reconciles the line taxes worked out from the rates with the invoice's own total (FreshBooks gives
- * the rates and the gross, not the tax dollars), in minor units. #174:
+ * Reconciles the line taxes worked out from the rates with the document's own total (FreshBooks gives
+ * the rates and the gross, not the tax dollars), in minor units. #174, #1273:
  *
  *  - the lines and their per-line taxes add up to the total: nothing to do;
- *  - an unambiguous invoice (every line taxed by the same single tax at the same rate) whose total
- *    is the lines plus the tax worked out on their combined base (GST rounded once on the invoice,
- *    which CRA allows like per-line rounding): the source's net, gross and tax are all kept, and
- *    that tax is spread over the lines in proportion to their bases (largest remainder);
- *  - otherwise (mixed rates, two taxes, untaxed lines, or a difference no rounding explains) the
- *    taxes stay as the rates give them and the difference is returned, so the importer records it
- *    as its own line rather than hiding it in sales or tax.
+ *  - the lines and each tax rounded once on its combined base add up to it (which CRA allows like
+ *    per-line rounding): the source's net, gross and tax are all kept, and each tax is spread over
+ *    its lines;
+ *  - otherwise (a difference no rounding explains) the taxes stay as the rates give them and the
+ *    difference is returned, so the importer records it as its own line rather than hiding it in
+ *    sales or tax.
  */
 function reconcileImportedTaxes(
   lines: JsonRecord[],
@@ -55,36 +55,21 @@ function reconcileImportedTaxes(
   grossMinor: number | null,
 ): { taxes: ImportedLineTax[]; differenceMinor: number } {
   if (grossMinor === null || taxes.length === 0) return { taxes, differenceMinor: 0 };
-  const netMinor = taxes.reduce((s, t) => s + t.baseMinor, 0);
-  const taxMinor = taxes.reduce((s, t) => s + t.t1 + t.t2, 0);
-  const differenceMinor = grossMinor - netMinor - taxMinor;
-  if (differenceMinor === 0) return { taxes, differenceMinor: 0 };
-
-  const rate = (v: unknown) => Number(stringOrNull(v) ?? 0) || 0;
-  const name = (v: unknown) => (stringOrNull(v) ?? "").trim().toLowerCase();
-  const rate1 = rate(lines[0].taxAmount1);
-  const singleRate =
-    rate1 > 0 &&
-    name(lines[0].taxName1) !== "" &&
-    lines.every(
-      (l) =>
-        rate(l.taxAmount1) === rate1 &&
-        name(l.taxName1) === name(lines[0].taxName1) &&
-        rate(l.taxAmount2) === 0,
-    ) &&
-    taxes.every((t) => t.baseMinor > 0);
-  const sourceTaxMinor = grossMinor - netMinor;
-  if (singleRate && sourceTaxMinor > 0 && sourceTaxMinor === percentOfMinor(netMinor, rate1)) {
-    const shares = spreadDiscountMinor(
-      taxes.map((t) => t.baseMinor),
-      sourceTaxMinor,
-    );
-    return {
-      taxes: taxes.map((t, i) => ({ ...t, t1: shares[i], t2: 0 })),
-      differenceMinor: 0,
-    };
-  }
-  return { taxes, differenceMinor };
+  const difference = (list: ImportedLineTax[]) =>
+    list.reduce((left, t) => left - t.baseMinor - t.t1 - t.t2, grossMinor);
+  const differenceMinor = difference(taxes);
+  if (differenceMinor === 0) return { taxes, differenceMinor };
+  const once = taxesRoundedOnce(
+    lines.map((l) => ({
+      taxName1: stringOrNull(l.taxName1),
+      taxRate1: Number(stringOrNull(l.taxAmount1) ?? 0),
+      taxName2: stringOrNull(l.taxName2),
+      taxRate2: Number(stringOrNull(l.taxAmount2) ?? 0),
+      compoundedTax: Boolean(l.compounded_tax),
+    })),
+    taxes.map((t) => t.baseMinor),
+  ).map(({ tax1, tax2 }, i) => ({ baseMinor: taxes[i].baseMinor, t1: tax1, t2: tax2 }));
+  return difference(once) === 0 ? { taxes: once, differenceMinor: 0 } : { taxes, differenceMinor };
 }
 
 /**
@@ -93,8 +78,7 @@ function reconcileImportedTaxes(
  * from the line amount, rounding once per tax and compounding on the rounded
  * first tax exactly like FreshBooks does.
  */
-function importedLineTaxes(line: JsonRecord, decimals: number, discountMinor = 0): ImportedLineTax {
-  const baseMinor = parseMinor(money(line.amount).amount, decimals) - discountMinor;
+function importedLineTaxes(line: JsonRecord, baseMinor: number): ImportedLineTax {
   const { tax1, tax2 } = lineTaxesMinor(
     baseMinor,
     stringOrNull(line.taxAmount1),
@@ -109,14 +93,19 @@ function importedLineTaxes(line: JsonRecord, decimals: number, discountMinor = 0
  * on the discounted amounts (a $100 line with a 10% discount and 5% tax carries $4.50 of tax), so
  * the line taxes are worked out on line amount − share. The discount is FreshBooks' own
  * discount_total when given, else discount_value percent of the subtotal; it is spread like
- * Freshbos spreads its own discounts (src/shared/document-math.ts).
+ * BosBooks spreads its own discounts (src/shared/document-math.ts).
  */
-function importedLineDiscounts(raw: JsonRecord, lines: unknown[]): number[] {
-  const decimals = moneyDecimals(money(raw.amount).code);
+function importedLineDiscounts(raw: JsonRecord, lines: unknown[], decimals: number): number[] {
   const lineMinor = lines.map((line) =>
-    isRecord(line) ? parseMinor(money(line.amount).amount, decimals) : 0,
+    isRecord(line) && isDiscountableLine(line)
+      ? parseMinor(money(line.amount).amount, decimals)
+      : 0,
   );
-  const subtotalMinor = lineMinor.reduce((a, b) => a + Math.max(0, b), 0);
+  // A return (a negative line) takes its share back, as it does on an invoice made here.
+  const subtotalMinor = Math.max(
+    0,
+    lineMinor.reduce((a, b) => a + b, 0),
+  );
   const totalMinor = Math.abs(parseMinor(money(raw.discount_total).amount, decimals));
   const percent = Number(stringOrNull(raw.discount_value) ?? 0);
   const discountMinor = Math.min(
@@ -124,13 +113,10 @@ function importedLineDiscounts(raw: JsonRecord, lines: unknown[]): number[] {
     totalMinor > 0
       ? totalMinor
       : Number.isFinite(percent) && percent > 0
-        ? Math.round((subtotalMinor * percent) / 100)
+        ? percentOfMinor(subtotalMinor, percent, null)
         : 0,
   );
-  return spreadDiscountMinor(
-    lineMinor.map((m) => Math.max(0, m)),
-    discountMinor,
-  );
+  return spreadDiscountMinor(lineMinor, discountMinor);
 }
 
 /** Exact `max(0, a - b)` as a fixed-decimal string. */
@@ -207,9 +193,9 @@ export function importDomainRecord(ctx: ImportContext, endpointId: string, raw: 
 }
 
 /**
- * FreshBooks' v3_status values that Freshbos names differently (https://www.freshbooks.com/api/invoices):
+ * FreshBooks' v3_status values that BosBooks names differently (https://www.freshbooks.com/api/invoices):
  * auto-paid and successful card charges are Paid, a paid or partly paid deposit leaves the invoice
- * Partial, and "created" is a draft. Freshbos keeps draft/sent/viewed/partial/paid/overdue.
+ * Partial, and "created" is a draft. BosBooks keeps draft/sent/viewed/partial/paid/overdue.
  */
 const INVOICE_V3_ALIASES: Record<string, string> = {
   "auto-paid": "paid",
@@ -267,7 +253,7 @@ export function normalizeInvoiceStatus(raw: JsonRecord): string {
 /**
  * FreshBooks estimate statuses (https://www.freshbooks.com/api/estimates): ui_status created, draft,
  * sent, viewed, replied, accepted, invoiced; numeric 1 Draft, 2 Sent, 3 Viewed, 4 Replied, 5
- * Accepted, 6 Invoiced. Freshbos has no "replied": a client who replied has seen it (Viewed).
+ * Accepted, 6 Invoiced. BosBooks has no "replied": a client who replied has seen it (Viewed).
  */
 const ESTIMATE_STATUSES = new Set(["draft", "sent", "viewed", "accepted", "invoiced", "declined"]);
 const ESTIMATE_ALIASES: Record<string, string> = { created: "draft", replied: "viewed" };
@@ -302,7 +288,7 @@ function importUser(ctx: ImportContext, raw: JsonRecord) {
   // The FreshBooks login comes in as a team member like any other imported person: Invited, not
   // invited yet, never Owner, within what the member running the import may give
   // (importedMemberAccess). Its FreshBooks role is kept with the FreshBooks data only. A login
-  // already here keeps everything Freshbos decided about it.
+  // already here keeps everything BosBooks decided about it.
   const isNew = !ctx.sqlite
     .prepare("SELECT 1 FROM users WHERE source_id = ? LIMIT 1")
     .get(userSourceId);
@@ -434,7 +420,7 @@ function importedRoleOf(ctx: ImportContext, u: JsonRecord): unknown {
 }
 
 /**
- * Keys Freshbos keeps on a member's user row (team role, status, access, password state). FreshBooks'
+ * Keys BosBooks keeps on a member's user row (team role, status, access, password state). FreshBooks'
  * copy never sets them: a re-import doesn't undo what was decided here.
  */
 const ACCOUNT_KEYS = [
@@ -598,7 +584,7 @@ function importBusinessMembership(
     )
     .get(userSourceId, businessSourceId) as { id: number } | undefined;
   if (existing) {
-    // The member's role, status and access here are Freshbos's: a re-import leaves them alone.
+    // The member's role, status and access here are BosBooks's: a re-import leaves them alone.
     ctx.sqlite
       .prepare(
         "UPDATE memberships SET account_source_id = COALESCE(account_source_id, ?) WHERE id = ?",
@@ -824,6 +810,7 @@ function upsertClientContact(
 function importInvoice(ctx: ImportContext, raw: JsonRecord) {
   const invoiceSourceId = sourceId(raw);
   const amount = money(raw.amount);
+  amount.code ??= stringOrNull(raw.currency_code) ?? ctx.identity.baseCurrency;
   const paid = money(raw.paid);
   const outstanding = money(raw.outstanding);
   const discountTotal = money(raw.discount_total);
@@ -908,7 +895,7 @@ function importInvoice(ctx: ImportContext, raw: JsonRecord) {
       invoiceNumber: stringOrNull(raw.invoice_number ?? raw.number),
       status: normalizedStatus,
       displayStatus: stringOrNull(raw.display_status),
-      // Freshbos' own status words (FreshBooks' original stays in raw_json).
+      // BosBooks' own status words (FreshBooks' original stays in raw_json).
       v3Status: normalizedStatus,
       paymentStatus: stringOrNull(raw.payment_status),
       description: stringOrNull(raw.description),
@@ -920,7 +907,7 @@ function importInvoice(ctx: ImportContext, raw: JsonRecord) {
       depositAmount: depositAmount.amount,
       depositPercentage: stringOrNull(raw.deposit_percentage),
       depositStatus: stringOrNull(raw.deposit_status),
-      currencyCode: amount.code ?? stringOrNull(raw.currency_code),
+      currencyCode: amount.code,
       amount: amount.amount,
       paidAmount: paid.amount,
       netPaidAmount: netPaidAmount.amount,
@@ -971,12 +958,12 @@ function importInvoice(ctx: ImportContext, raw: JsonRecord) {
   );
 
   const lines = (Array.isArray(raw.lines) ? raw.lines : []).filter(isRecord);
-  const lineDiscounts = importedLineDiscounts(raw, lines);
   const decimals = moneyDecimals(amount.code);
+  const lineDiscounts = importedLineDiscounts(raw, lines, decimals);
   const reconciled = reconcileImportedTaxes(
     lines,
     lines.map((line, i) =>
-      importedLineTaxes(line, moneyDecimals(money(line.amount).code), lineDiscounts[i]),
+      importedLineTaxes(line, parseMinor(money(line.amount).amount, decimals) - lineDiscounts[i]),
     ),
     amount.amount === null ? null : parseMinor(amount.amount, decimals),
   );
@@ -986,9 +973,8 @@ function importInvoice(ctx: ImportContext, raw: JsonRecord) {
     const unitCost = money(line.unit_cost);
     const taxRate1 = stringOrNull(line.taxAmount1);
     const taxRate2 = stringOrNull(line.taxAmount2);
-    const lineDecimals = moneyDecimals(lineAmount.code);
-    const t1 = formatMinor(reconciled.taxes[i].t1, lineDecimals);
-    const t2 = formatMinor(reconciled.taxes[i].t2, lineDecimals);
+    const t1 = formatMinor(reconciled.taxes[i].t1, decimals);
+    const t2 = formatMinor(reconciled.taxes[i].t2, decimals);
 
     insertLine.run({
       invoiceSourceId,
@@ -1115,10 +1101,10 @@ function importRecurringProfile(ctx: ImportContext, raw: JsonRecord) {
       ON CONFLICT(source_id) DO UPDATE SET
         client_source_id = excluded.client_source_id,
         profile_number = excluded.profile_number,
-        -- A re-import never changes the status the owner set in Freshbos (e.g. Active after pausing in FreshBooks).
+        -- A re-import never changes the status the owner set in BosBooks (e.g. Active after pausing in FreshBooks).
         status = recurring_profiles.status,
         create_date = excluded.create_date,
-        -- Once the owner runs the template in Freshbos, Freshbos owns its schedule.
+        -- Once the owner runs the template in BosBooks, BosBooks owns its schedule.
         next_date = CASE WHEN lower(coalesce(recurring_profiles.status, '')) = 'active' THEN recurring_profiles.next_date ELSE excluded.next_date END,
         frequency = excluded.frequency,
         occurrences = excluded.occurrences,
@@ -1144,7 +1130,7 @@ function importRecurringProfile(ctx: ImportContext, raw: JsonRecord) {
       sourceId: profileSourceId,
       clientSourceId: stringOrNull(raw.customerid ?? raw.clientid),
       profileNumber: stringOrNull(raw.profileid ?? raw.id),
-      // Running FreshBooks templates import Paused: Freshbos issues (and emails) invoices on its own
+      // Running FreshBooks templates import Paused: BosBooks issues (and emails) invoices on its own
       // schedule, so a template only starts here when the owner turns it on, after stopping it in
       // FreshBooks. Otherwise both apps would bill the client.
       status: booleanToInteger(raw.disable) === 1 ? "disabled" : "paused",
@@ -1155,7 +1141,7 @@ function importRecurringProfile(ctx: ImportContext, raw: JsonRecord) {
       nextDate: stringOrNull(raw.next_issue_date ?? raw.next_generation_date),
       frequency: stringOrNull(raw.frequency),
       occurrences: numberOrNull(raw.occurrences_to_date),
-      // FreshBooks calls it numberRecurring (0 = no end, like Freshbos); older payloads number_of_invoices.
+      // FreshBooks calls it numberRecurring (0 = no end, like BosBooks); older payloads number_of_invoices.
       totalOccurrences: numberOrNull(raw.numberRecurring ?? raw.number_of_invoices),
       sendEmail: booleanToInteger(raw.send_email),
       includePdf: booleanToInteger(raw.include_pdf ?? true),
@@ -1241,6 +1227,7 @@ function importInvoicePaymentOptions(ctx: ImportContext, raw: JsonRecord) {
 function importEstimate(ctx: ImportContext, raw: JsonRecord) {
   const estimateSourceId = sourceId(raw);
   const amount = money(raw.amount);
+  amount.code ??= stringOrNull(raw.currency_code) ?? ctx.identity.baseCurrency;
   const discountTotal = money(raw.discount_total);
   const normalizedStatus = normalizeEstimateStatus(raw);
   const clientSourceId = stringOrNull(raw.customerid ?? raw.clientid);
@@ -1322,7 +1309,7 @@ function importEstimate(ctx: ImportContext, raw: JsonRecord) {
       invoiceIdsJson: JSON.stringify(raw.invoices ?? []),
       isProposal: booleanToInteger(raw.rich_proposal),
       proposalSectionsJson: JSON.stringify(null),
-      currencyCode: amount.code ?? stringOrNull(raw.currency_code),
+      currencyCode: amount.code,
       amount: amount.amount,
       createDate: stringOrNull(raw.create_date),
       street: stringOrNull(raw.street),
@@ -1362,7 +1349,8 @@ function importEstimate(ctx: ImportContext, raw: JsonRecord) {
   );
 
   const lines = Array.isArray(raw.lines) ? raw.lines : [];
-  const lineDiscounts = importedLineDiscounts(raw, lines);
+  const decimals = moneyDecimals(amount.code);
+  const lineDiscounts = importedLineDiscounts(raw, lines, decimals);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!isRecord(line)) continue;
@@ -1370,9 +1358,9 @@ function importEstimate(ctx: ImportContext, raw: JsonRecord) {
     const unitCost = money(line.unit_cost);
     const taxRate1 = stringOrNull(line.taxAmount1);
     const taxRate2 = stringOrNull(line.taxAmount2);
-    const tax = importedLineTaxes(line, moneyDecimals(lineAmount.code), lineDiscounts[i]);
-    const t1 = formatMinor(tax.t1, moneyDecimals(lineAmount.code));
-    const t2 = formatMinor(tax.t2, moneyDecimals(lineAmount.code));
+    const tax = importedLineTaxes(line, parseMinor(lineAmount.amount, decimals) - lineDiscounts[i]);
+    const t1 = formatMinor(tax.t1, decimals);
+    const t2 = formatMinor(tax.t2, decimals);
 
     insertLine.run({
       estimateSourceId,
@@ -1839,7 +1827,7 @@ function importTimeEntry(ctx: ImportContext, raw: JsonRecord) {
 }
 
 /**
- * Links an imported Overpayment credit to the invoice it came from (the same model Freshbos uses
+ * Links an imported Overpayment credit to the invoice it came from (the same model BosBooks uses
  * for its own overpayments). Payments and credits import in any order, so both sides call this.
  * Imported credits are marked `overpayment_source: "freshbooks"`: they keep FreshBooks' figures.
  */
@@ -1865,11 +1853,10 @@ function importCreditNote(ctx: ImportContext, raw: JsonRecord) {
     raw = { ...raw, overpayment_source: "freshbooks" };
   }
   const amount = money(raw.amount);
+  amount.code ??= stringOrNull(raw.currency_code) ?? ctx.identity.baseCurrency;
   const paid = money(raw.paid);
   const remainingAmount =
-    amount.amount && paid.amount
-      ? remainingMoney(amount.amount, paid.amount, amount.code ?? ctx.identity.baseCurrency)
-      : "0.00";
+    amount.amount && paid.amount ? remainingMoney(amount.amount, paid.amount, amount.code) : "0.00";
 
   ctx.sqlite
     .prepare(
@@ -1916,7 +1903,7 @@ function importCreditNote(ctx: ImportContext, raw: JsonRecord) {
       amount: amount.amount,
       paidAmount: paid.amount,
       remainingAmount,
-      currencyCode: amount.code ?? stringOrNull(raw.currency_code),
+      currencyCode: amount.code,
       date: stringOrNull(raw.create_date ?? raw.date),
       status: stringOrNull(raw.display_status ?? raw.v3_status ?? raw.status),
       displayStatus: stringOrNull(raw.display_status),
@@ -1947,11 +1934,25 @@ function importCreditNote(ctx: ImportContext, raw: JsonRecord) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
-  const lines = Array.isArray(raw.lines) ? raw.lines : [];
+  const lines = (Array.isArray(raw.lines) ? raw.lines : []).filter(isRecord);
   if (lines.length > 0) {
+    // As on an invoice, taxAmount1 and taxAmount2 are rates (https://www.freshbooks.com/api/credits).
+    const decimals = moneyDecimals(amount.code);
+    const { taxes } = reconcileImportedTaxes(
+      lines,
+      lines.map((line) => {
+        const net = money(line.amount).amount;
+        return importedLineTaxes(
+          line,
+          net === null
+            ? lineAmountMinor(stringOrNull(line.qty) ?? "1", money(line.unit_cost).amount, decimals)
+            : parseMinor(net, decimals),
+        );
+      }),
+      amount.amount === null ? null : parseMinor(amount.amount, decimals),
+    );
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (!isRecord(line)) continue;
       const lineAmt = money(line.amount);
       const unitCost = money(line.unit_cost);
       insertLine.run(
@@ -1961,12 +1962,12 @@ function importCreditNote(ctx: ImportContext, raw: JsonRecord) {
         stringOrNull(line.description),
         stringOrNull(line.qty ?? "1"),
         unitCost.amount ?? lineAmt.amount,
-        lineAmt.amount,
+        lineAmt.amount ?? formatMinor(taxes[i].baseMinor, decimals),
         lineAmt.code ?? amount.code,
         stringOrNull(line.taxName1),
-        stringOrNull(line.taxAmount1),
+        formatMinor(taxes[i].t1, decimals),
         stringOrNull(line.taxName2),
-        stringOrNull(line.taxAmount2),
+        formatMinor(taxes[i].t2, decimals),
         JSON.stringify(line),
       );
     }
@@ -1979,7 +1980,7 @@ function importCreditNote(ctx: ImportContext, raw: JsonRecord) {
       "1",
       amount.amount,
       amount.amount,
-      amount.code ?? stringOrNull(raw.currency_code),
+      amount.code,
       null,
       null,
       null,
@@ -1991,7 +1992,7 @@ function importCreditNote(ctx: ImportContext, raw: JsonRecord) {
 
 /**
  * FreshBooks' API names other-income categories by key (`online_sales`); its screens, and the
- * Freshbos form, use the labels. Unknown keys are spelled out ("gift_cards" → "Gift Cards").
+ * BosBooks form, use the labels. Unknown keys are spelled out ("gift_cards" → "Gift Cards").
  * https://www.freshbooks.com/api/other-income
  */
 const OTHER_INCOME_CATEGORY_LABELS: Record<string, string> = {

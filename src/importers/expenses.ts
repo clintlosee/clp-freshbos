@@ -107,7 +107,7 @@ export function importExpense(ctx: ImportContext, raw: JsonRecord) {
       backgroundJobSourceId: stringOrNull(raw.background_jobid),
       vendor: stringOrNull(raw.vendor),
       notes: stringOrNull(raw.notes),
-      currencyCode: amount.code,
+      currencyCode: amount.code ?? stringOrNull(raw.currency_code),
       amount: amount.amount,
       date: stringOrNull(raw.date),
       bankName: stringOrNull(raw.bank_name),
@@ -139,6 +139,7 @@ export function importExpense(ctx: ImportContext, raw: JsonRecord) {
       },
       !ctx.overwrites,
     );
+  ctx.sqlite.prepare("DELETE FROM expense_taxes WHERE expense_source_id = ?").run(expenseSourceId);
   importExpenseTax(ctx, expenseSourceId, 1, raw.taxName1, raw.taxPercent1, raw.taxAmount1);
   importExpenseTax(ctx, expenseSourceId, 2, raw.taxName2, raw.taxPercent2, raw.taxAmount2);
   if (isRecord(raw.attachment)) importExpenseAttachment(ctx, expenseSourceId, raw.attachment);
@@ -413,7 +414,7 @@ export function importExpenseCategory(ctx: ImportContext, raw: JsonRecord) {
       visibilityState: numberOrNull(raw.vis_state),
       rawJson: JSON.stringify(raw),
     });
-  // FreshBooks' Uncategorized Expenses is the one Uncategorized category (#430): one Freshbos
+  // FreshBooks' Uncategorized Expenses is the one Uncategorized category (#430): one BosBooks
   // made (a bank import's) merges into it rather than staying a second. Locked periods are safe:
   // a category that posts elsewhere is left alone (src/db/merge-uncategorized.ts).
   if (
@@ -432,12 +433,9 @@ function importExpenseTax(
   taxPercent: unknown,
   taxAmountValue: unknown,
 ) {
-  if (taxName === null && taxPercent === null && taxAmountValue === null) return;
+  if (taxName == null && taxPercent == null && taxAmountValue == null) return;
   const taxAmount = money(taxAmountValue);
 
-  ctx.sqlite
-    .prepare("DELETE FROM expense_taxes WHERE expense_source_id = ? AND slot = ?")
-    .run(expenseSourceId, slot);
   ctx.sqlite
     .prepare(
       `INSERT INTO expense_taxes (
@@ -549,11 +547,11 @@ function importExpenseAttachment(ctx: ImportContext, expenseSourceId: string, ra
 }
 
 /**
- * A FreshBooks expense profile (recurring expense) as a Freshbos recurring expense
+ * A FreshBooks expense profile (recurring expense) as a BosBooks recurring expense
  * (src/server/recurring/recurring-expenses.ts). Its id is the profile id, which FreshBooks also puts
  * on each expense it created (profileid → expenses.profile_source_id), so they stay linked.
  *
- * Imports Paused, like recurring invoice templates: Freshbos creates expenses on its own schedule, so
+ * Imports Paused, like recurring invoice templates: BosBooks creates expenses on its own schedule, so
  * a profile only runs here once the owner turns it on, after stopping it in FreshBooks. A re-import
  * never changes the status, schedule or count of a template the owner has set running.
  *
@@ -621,7 +619,7 @@ export function importExpenseProfile(ctx: ImportContext, raw: JsonRecord, keepEx
         @templateJson, 1, @now, @now, @rawJson
       )
       ON CONFLICT(source_id) DO UPDATE SET
-        -- A template the owner set running in Freshbos keeps its own schedule and count.
+        -- A template the owner set running in BosBooks keeps its own schedule and count.
         frequency = CASE WHEN recurring_expenses.status = 'paused' THEN excluded.frequency ELSE recurring_expenses.frequency END,
         next_date = CASE WHEN recurring_expenses.status = 'paused' THEN excluded.next_date ELSE recurring_expenses.next_date END,
         end_date = CASE WHEN recurring_expenses.status = 'paused' THEN excluded.end_date ELSE recurring_expenses.end_date END,

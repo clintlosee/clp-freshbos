@@ -1,7 +1,7 @@
 /**
  * Two businesses on one install sharing one Stripe account (#826): Stripe sends every event to every
  * endpoint on the account, so each business must record only its own payments. Every Stripe object
- * Freshbos makes names its business in metadata; an event for another business is ignored, and one
+ * BosBooks makes names its business in metadata; an event for another business is ignored, and one
  * that names no business is recorded only when it provably matches a record here.
  */
 import { createHmac } from "node:crypto";
@@ -12,6 +12,8 @@ import { getOrCreatePublicToken } from "../services/auth-store";
 import { writeSettingsSection } from "../settings-store";
 import { createSecondBusiness, createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { parsePayPalCustomId, paypalCustomId } from "../paypal";
+import { replayStripeCharge } from "../stripe";
+import { autoBillInvoice } from "./saved-cards";
 
 type App = ReturnType<typeof createTestApp>;
 const apps: App[] = [];
@@ -125,10 +127,32 @@ describe("two businesses sharing a Stripe account (#826)", () => {
       ip(),
     );
     expect(res.status, JSON.stringify(res.json)).toBe(200);
-    const tag = posted[0].get("metadata[freshbos_business]");
+    const tag = posted[0].get("metadata[bosbooks_business]");
     expect(tag).toBeTruthy();
     expect(tag).not.toBe("primary");
-    expect(posted[0].get("payment_intent_data[metadata][freshbos_business]")).toBe(tag);
+    expect(posted[0].get("payment_intent_data[metadata][bosbooks_business]")).toBe(tag);
+    // Only the new key is written.
+    expect(posted[0].get("metadata[freshbos_business]")).toBeNull();
+    expect(posted[0].get("metadata[freshbos_kind]")).toBeNull();
+  });
+
+  it("routes a session made before the rename (freshbos_* metadata) to the business it names", async () => {
+    const s = await sharedAccount();
+    const globexTag = s.globex.services.businessDoName!;
+    const session = {
+      id: "cs_globex_old",
+      payment_status: "paid",
+      amount_total: 8765,
+      currency: "eur",
+      payment_intent: "pi_globex_old",
+      customer_details: { email: "ap@globex.example.com", name: "Jane Doe" },
+      metadata: { freshbos_kind: "invoice", invoice_source_id: "2", freshbos_business: globexTag },
+    };
+    expect((await s.webhook(s.acme, "/api/webhooks/stripe", session)).status).toBe(200);
+    expect(s.paymentsOf(s.acme)).toHaveLength(0);
+    expect(s.credits(s.acme)).toHaveLength(0);
+    expect((await s.webhook(s.acme, s.globexPath, session)).status).toBe(200);
+    expect(s.paymentsOf(s.globex).map((p) => p.amount)).toEqual(["87.65"]);
   });
 
   it("business #1 ignores the other business's paid session; the other records it", async () => {
@@ -141,7 +165,7 @@ describe("two businesses sharing a Stripe account (#826)", () => {
       currency: "eur",
       payment_intent: "pi_globex_1",
       customer_details: { email: "ap@globex.example.com", name: "Jane Doe" },
-      metadata: { freshbos_kind: "invoice", invoice_source_id: "2", freshbos_business: globexTag },
+      metadata: { bosbooks_kind: "invoice", invoice_source_id: "2", bosbooks_business: globexTag },
     };
     // Stripe sends it to every endpoint on the account.
     expect((await s.webhook(s.acme, "/api/webhooks/stripe", session)).status).toBe(200);
@@ -161,7 +185,7 @@ describe("two businesses sharing a Stripe account (#826)", () => {
       currency: "eur",
       payment_intent: "pi_legacy_1",
       customer_details: { email: "ap@globex.example.com", name: "Jane Doe" },
-      metadata: { freshbos_kind: "invoice", invoice_source_id: "2" },
+      metadata: { bosbooks_kind: "invoice", invoice_source_id: "2" },
     };
     expect((await s.webhook(s.acme, "/api/webhooks/stripe", legacy)).status).toBe(200);
     expect(s.paymentsOf(s.acme)).toHaveLength(0);
@@ -181,6 +205,48 @@ describe("two businesses sharing a Stripe account (#826)", () => {
     };
     expect((await s.webhook(s.acme, "/api/webhooks/stripe", own)).status).toBe(200);
     expect(s.paymentsOf(s.acme).map((p) => p.amount)).toEqual(["87.65"]);
+  });
+
+  it("charges the same invoice number under different idempotency keys", async () => {
+    const s = await sharedAccount();
+    const keys: Array<string | null> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (new URL(String(url)).pathname === "/v1/payment_intents" && init?.method === "POST")
+          keys.push(new Headers(init.headers).get("Idempotency-Key"));
+        return Response.json({ id: `pi_${keys.length}`, status: "succeeded", data: [] });
+      }),
+    );
+    const stripe = { secretKey: "sk_test_shared", webhookSecret: SECRET };
+    for (const [app, client, business] of [
+      [s.acme, "c-a", "primary"],
+      [s.globex, "c-g", "business:biz_globex"],
+    ] as const) {
+      app.db
+        .insert(schema.clientPaymentMethods)
+        .values({
+          clientSourceId: client,
+          provider: "stripe",
+          customerId: `cus_${client}`,
+          paymentMethodId: "pm_card",
+          methodType: "card",
+          brand: "visa",
+          last4: "4242",
+          createdAt: "2026-11-01T00:00:00.000Z",
+          updatedAt: "2026-11-01T00:00:00.000Z",
+        })
+        .run();
+      await autoBillInvoice(app.db, { ...stripe, business }, "2", {});
+    }
+    // Business #1's stay as they were, so a charge under way across an update isn't made twice.
+    expect(keys).toEqual(["freshbos-autobill-2", "freshbos-autobill-2-business:biz_globex"]);
+    // An unanswered charge is asked about under the key it was sent with.
+    await replayStripeCharge(
+      { ...stripe, business: "business:biz_globex" },
+      { key: "freshbos-autobill-2", body: "amount=8765" },
+    );
+    expect(keys[2]).toBe("freshbos-autobill-2");
   });
 
   it("PayPal orders name their business too", () => {
