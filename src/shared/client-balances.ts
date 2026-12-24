@@ -1,9 +1,9 @@
 // Client balance helpers computed from the app's own invoices and credit notes
 // (never from imported FreshBooks rawJson balances). All sums are in integer thousandths, exact for
-// every currency Freshbos keeps (KWD's fils as well as cents, #460). Shared by the
+// every currency BosBooks keeps (KWD's fils as well as cents, #460). Shared by the
 // Clients list on the server (src/server/ops/domain-list-pages-clients.ts) and the client pages.
 import { toThousandths } from "./money";
-import { isReceivableInvoice } from "./receivables";
+import { daysOverdue, isReceivableInvoice } from "./receivables";
 import type { ReceivableInvoiceFields } from "./receivables";
 
 /** The invoice fields the balances read. */
@@ -79,7 +79,8 @@ export function invoiceOutstandingThousandths(inv: BalanceInvoice): number {
 export function invoiceIsOverdue(inv: BalanceInvoice, today: string): boolean {
   if (invoiceOutstandingThousandths(inv) <= 0) return false;
   if ((inv.status ?? "").toLowerCase() === "overdue") return true;
-  return Boolean(inv.dueDate && inv.dueDate < today);
+  // Due on its issue date when it has no due date, as on the dashboard and in the aging report.
+  return daysOverdue(inv, today) > 0;
 }
 
 /** Remaining (unapplied) credit on a credit note, in thousandths. */

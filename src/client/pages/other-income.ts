@@ -109,8 +109,7 @@ export function otherIncomeTaxesOf(value: unknown): OtherIncomeTax[] {
 
 /**
  * The tax each of an entry's (up to two) taxes gives on its amount, which includes them: the
- * amount is divided by the gross-up of the rates, and a compound tax beside a primary one is
- * charged on the amount plus the primary tax (lineCompounding, the invoices' rule), so a 114.45
+ * taxes are taken out of it as an expense's are (taxesInsideTotalMinor), so a 114.45
  * entry at 5% GST plus 9% compound QST gives 5.00 and 9.45. Null for a slot with no rate.
  */
 export function otherIncomeSuggestedTaxes(
@@ -129,6 +128,25 @@ export function otherIncomeSuggestedTaxes(
     if (!s.name) return null;
     const t = split[i++];
     return Number(s.percent) > 0 ? t.amount : null;
+  });
+}
+
+/**
+ * The tax slots when the entry's amount changes. A tax that is what its rate gives on the old amount
+ * is emptied, so it follows the new one (an empty slot saves the suggested tax). One typed as
+ * something else is kept.
+ */
+export function taxSlotsForNewAmount<S extends { amount: string; manual?: boolean }>(
+  slots: readonly S[],
+  /** otherIncomeSuggestedTaxes for the old amount. */
+  suggested: ReadonlyArray<string | null>,
+): S[] {
+  return slots.map((s, i) => {
+    if (!s.amount.trim() || s.manual || suggested[i] == null) return s;
+    // Classify a saved tax once. A later keystroke can happen to match a manual amount.
+    return Number(s.amount) === Number(suggested[i])
+      ? { ...s, amount: "" }
+      : { ...s, manual: true };
   });
 }
 

@@ -13,6 +13,15 @@
  * Every method takes and returns plain data (Workers RPC copies it), and none calls back into a
  * business: the business Durable Object drives every exchange.
  */
+import {
+  activeDemos,
+  demoOf,
+  demoOfUser,
+  endDemo,
+  overdueDemos,
+  startDemo,
+} from "../demo/directory";
+import type { StartDemoInput, StartDemoResult } from "../demo/directory";
 import { createHash } from "node:crypto";
 import type { DatabaseClient, SqliteDatabase } from "../../db/d1-adapter";
 import { authFor, authSecret, forgetAuthInstances, handleAuthRequest } from "../auth/handler";
@@ -2468,8 +2477,43 @@ export class DirectoryService {
     for (const id of inactiveIds) this.cutAccess(businessId, id);
   }
 
+  // -------------------------------------------------------------------------
+  // The public demo (docs/demo.md): its own table, made on first use, so other installs have none
+  // -------------------------------------------------------------------------
+
+  /** A demo business, its login and a session, within the demo's limits. */
+  startDemo(input: StartDemoInput): StartDemoResult {
+    return startDemo(this.sqlite, input, {
+      createBusiness: (name) => this.createBusiness(name),
+      startSession: (businessId, userId, profile, userAgent) =>
+        this.startSession(businessId, userId, profile, userAgent),
+    });
+  }
+
+  /** When a demo ends, or null when there's no such demo (any more). */
+  demoOf(businessId: string): { expiresAt: number } | null {
+    return demoOf(this.sqlite, businessId);
+  }
+
+  /** The running demo a login belongs to, or null. */
+  demoOfUser(userId: string): { businessId: string; doName: string; expiresAt: number } | null {
+    return demoOfUser(this.sqlite, userId);
+  }
+
+  /** Whether another demo can start now. */
+  demoHasRoom(maxActive: number): boolean {
+    return activeDemos(this.sqlite) < maxActive;
+  }
+
+  /** Forgets a demo and everyone in it. Never touches a business that isn't a demo. */
+  endDemo(businessId: string): boolean {
+    return endDemo(this.sqlite, businessId, (userId) => this.removeMember(businessId, userId));
+  }
+
   /** Expired sessions, links, verification values and counters. */
   prune(): void {
+    // Demos that should have deleted themselves a day ago (their own alarm normally does it).
+    for (const id of overdueDemos(this.sqlite)) this.endDemo(id);
     purgeExpiredIdentityRows(this.sqlite);
     const now = Date.now();
     this.sqlite.prepare("DELETE FROM oidc_states WHERE expires_at <= ?").run(now);
@@ -2889,7 +2933,7 @@ export class DirectoryService {
         .prepare("SELECT user_id FROM oidc_links WHERE issuer = ? AND subject = ?")
         .get(verified.iss, verified.sub) as { user_id: string } | undefined;
       if (existingLink && existingLink.user_id !== stateRow.user_id) {
-        return fail("This SSO account is already linked to another Freshbos user.");
+        return fail("This SSO account is already linked to another BosBooks user.");
       }
       this.sqlite
         .prepare("DELETE FROM oidc_links WHERE user_id = ? AND issuer = ? AND subject != ?")
@@ -2948,7 +2992,7 @@ export class DirectoryService {
     // Unknown (issuer, sub): refuse unless auto-provisioning is explicitly enabled.
     if (!config.auto_provision) {
       return fail(
-        "This SSO account isn't linked to a Freshbos user yet. Sign in with your password and link it in My Account, or ask the account owner to enable automatic provisioning.",
+        "This SSO account isn't linked to a BosBooks user yet. Sign in with your password and link it in My Account, or ask the account owner to enable automatic provisioning.",
       );
     }
 
@@ -2982,7 +3026,7 @@ export class DirectoryService {
     // A new member gets this address as their sign-in email: only one the provider confirmed.
     if (!emailVerified) {
       return fail(
-        "Your identity provider didn't confirm your email address (email_verified), so a Freshbos account can't be created for it. Ask the account owner to invite you instead.",
+        "Your identity provider didn't confirm your email address (email_verified), so a BosBooks account can't be created for it. Ask the account owner to invite you instead.",
       );
     }
     // Only the organization's own domains, when the owner named them (required for a shared issuer).
@@ -3004,7 +3048,7 @@ export class DirectoryService {
         );
       }
     }
-    // CRITICAL: Never silently hijack or sign into an existing Freshbos account by email!
+    // CRITICAL: Never silently hijack or sign into an existing BosBooks account by email!
     if (this.findUserByEmail(email)) {
       return fail(
         "An account with this email already exists. Sign in with your password and link your SSO account in My Account.",
@@ -3121,7 +3165,7 @@ export class DirectoryService {
       if (existingLink) {
         return {
           ok: false as const,
-          error: "This SSO account is already linked to a Freshbos user.",
+          error: "This SSO account is already linked to a BosBooks user.",
         };
       }
       upsertAuthUser(this.sqlite, userId, profile);
@@ -3306,6 +3350,11 @@ export const DIRECTORY_METHODS = [
   "startTwoFactorChallenge",
   "getOidcLinkForUser",
   "unlinkOidcForUser",
+  "startDemo",
+  "demoOf",
+  "demoOfUser",
+  "demoHasRoom",
+  "endDemo",
 ] as const satisfies ReadonlyArray<keyof DirectoryService>;
 export type DirectoryMethod = (typeof DIRECTORY_METHODS)[number];
 

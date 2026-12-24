@@ -23,7 +23,7 @@ describe("first-run setup and sessions", () => {
   it("reports needsSetup on an empty database and refuses API access without a session", async () => {
     t = createTestApp();
     const status = await t.request("GET", "/api/setup/status");
-    expect(status.json).toMatchObject({ needsSetup: true, appName: "Freshbos" });
+    expect(status.json).toMatchObject({ needsSetup: true, appName: "BosBooks" });
     const session = await t.request("GET", "/api/auth/session");
     expect(session.json).toMatchObject({ authenticated: false, user: null, needsSetup: true });
     for (const path of [
@@ -48,7 +48,7 @@ describe("first-run setup and sessions", () => {
   it("creates the owner and business, logs in with an HttpOnly secure cookie, and locks setup", async () => {
     await setupOwner();
     const setCookie = t!.getCookie();
-    expect(setCookie).toMatch(/^freshbos_session=/);
+    expect(setCookie).toMatch(/^bosbooks_session=/);
     const session = await t!.request("GET", "/api/auth/session");
     expect(session.json.authenticated).toBe(true);
     expect(session.json.user.email).toBe(TEST_OWNER.email);
@@ -123,7 +123,7 @@ describe("first-run setup and sessions", () => {
       "base64url",
     );
     const res = await t!.request("GET", "/api/settings", undefined, {
-      Cookie: `freshbos_session=${forged}.sig`,
+      Cookie: `bosbooks_session=${forged}.sig`,
     });
     expect(res.status).toBe(401);
     const csrf = await t!.request(

@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { assertDemoTemplateRoom } from "../demo/limits";
 import { documentStyleForUpdate } from "../../shared/document-style";
 import { invalidDateMessage, isRealIsoDate, isRealIsoDay } from "../../shared/iso-date";
+import { recordVersion } from "../../shared/record-version";
 import { lineTimeEntryIds } from "../../shared/line-time-entries";
 import {
   parseMarkupPercent,
@@ -12,6 +14,7 @@ import {
   isKnownCurrency,
   unknownCurrencyMessage,
 } from "../../shared/currencies";
+import { paymentInProgress } from "../payments/saved-cards";
 import { and, asc, desc, eq, getTableName, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { SQL, SQLWrapper } from "drizzle-orm";
 import { transactionsMatchedTo, unmatchFromOthers } from "./bank-match-records";
@@ -46,6 +49,7 @@ import {
   businessSettings,
   checkoutLinks,
   clientContacts,
+  clientPaymentMethods,
   clients,
   creditNoteLines,
   creditNotes,
@@ -127,6 +131,7 @@ import {
   parseMinor,
   parseScaled,
   percentOfMinor,
+  roundedCurrencyMinor,
   roundMinorToCurrency,
   roundMoney,
   storedItemRate,
@@ -139,10 +144,20 @@ import {
   computeDocumentMath,
   lineCompounding,
 } from "../../shared/document-math";
+import { linesAfterDiscount } from "../../shared/credit-from-invoice";
+import { isTaxRoundedOnce } from "../../shared/tax-rounding";
+import type { StoredTaxLine } from "../../shared/tax-rounding";
 import { normalizeProposalSections } from "../../shared/rich-text";
 import type { ProposalSection } from "../../shared/rich-text";
-import { isLateFeeLine, normalizeReminders } from "../../shared/late-payments";
-import { requestedDepositMinor } from "../../shared/deposit";
+import {
+  IMPORT_ADJUSTMENT_KEY,
+  isBadDebtLine,
+  isDiscountableLine,
+  isImportAdjustmentLine,
+  isLateFeeLine,
+  normalizeReminders,
+} from "../../shared/late-payments";
+import { percentDepositMinor, requestedDepositMinor } from "../../shared/deposit";
 import {
   copiedSchedule,
   invoicePaymentSchedule,
@@ -161,7 +176,12 @@ import {
   overpaymentInvoiceSourceId,
 } from "../../shared/credits";
 import { billLineCategory } from "../../shared/bill-category";
-import { isEntryStart, MAX_TOTAL_OCCURRENCES, validateResourceBody } from "./validation";
+import {
+  assertLinesRowFits,
+  isEntryStart,
+  MAX_TOTAL_OCCURRENCES,
+  validateResourceBody,
+} from "./validation";
 import {
   billPaymentMismatch,
   billPaymentProblem,
@@ -216,6 +236,7 @@ import {
   timeInvoiceFormat,
   timerMinuteSeconds,
 } from "../../shared/time-entry-times";
+import { utf8ByteLength } from "../../shared/text-limits";
 import { timeInvoiceLines } from "../../shared/time-invoice-lines";
 import { formatBusinessDate } from "../../shared/field-date-format";
 
@@ -242,7 +263,7 @@ import {
   uniqueTaxesByName,
 } from "./account-mapping";
 import { fiscalPeriod, fiscalStartOf, fiscalYearDates } from "../../shared/fiscal-year";
-import { splitExpenseTotal } from "../../shared/expense-tax";
+import { splitExpenseTotal, taxesInsideTotalMinor } from "../../shared/expense-tax";
 import {
   isReceivableInvoice,
   receivableBalance,
@@ -586,9 +607,8 @@ function num(value: unknown): number {
  * An amount rounded to the cent, or with a currency to the decimals it keeps amounts at (moneyScale:
  * 3 for KWD, BHD, JOD, OMR and TND, #460).
  */
-function round2(value: number, currency?: string | null): number {
-  if (currency && moneyScale(currency) === 3) return roundMoney(value, currency);
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+function round2(value: number, currency: string | null | undefined): number {
+  return roundMoney(value, currency);
 }
 
 type Deposit = { percent: number; amount: number };
@@ -618,7 +638,7 @@ function depositFromBody(
   // A flat deposit is at most the total (FreshBooks can't ask for more than the invoice either).
   const amount =
     percent > 0
-      ? percentAmount(total, percent, currency)
+      ? percentAmount(total, percent, currency, savedDeposit(prevRaw))
       : Math.min(
           round2(Math.max(0, num(body.depositAmount)), currency),
           Math.max(0, round2(total, currency)),
@@ -634,25 +654,28 @@ function depositFromBody(
  */
 function depositKept(
   prevRaw: Record<string, unknown>,
-  total: number,
+  newBase: number | null,
   currency?: string | null,
 ): Deposit | undefined {
   const { percent, amount } = savedDeposit(prevRaw);
-  if (percent > 0) return { percent, amount: percentAmount(total, percent, currency) };
+  if (percent > 0) {
+    if (newBase === null) return undefined;
+    return { percent, amount: percentAmount(newBase, percent, currency, { percent, amount }) };
+  }
   const scale = moneyScale(currency);
-  const held = fromMinor(roundMinorToCurrency(parseMinor(amount, scale), currency), scale);
+  const held = fromMinor(roundedCurrencyMinor(amount, currency), scale);
   return held === amount ? undefined : { percent: 0, amount: held };
 }
 
 /** `percent` of `total`, rounded as Checkout asks for it. */
-function percentAmount(total: number, percent: number, currency?: string | null): number {
+function percentAmount(
+  total: number,
+  percent: number,
+  currency?: string | null,
+  saved?: Deposit,
+): number {
   const scale = moneyScale(currency);
-  const { amountMinor } = requestedDepositMinor(
-    { depositPercent: percent },
-    toMinor(total, scale),
-    { currencyCode: currency },
-  );
-  return fromMinor(amountMinor, scale);
+  return fromMinor(percentDepositMinor(toMinor(total, scale), percent, currency, saved), scale);
 }
 
 /** A document's deposit, as fields for a copy of it (duplicate, estimate to invoice). */
@@ -692,9 +715,9 @@ function lineCopied(
     qty: l.quantity ?? l.qty ?? 1,
     unitCost: l.unitCostAmount ?? l.unitCost ?? 0,
     taxName1: l.taxName1,
-    taxRate1: l.taxRate1 ?? raw.taxRate1 ?? raw.taxPercent1 ?? raw.tax_rate_1,
+    taxRate1: l.taxRate1 ?? raw.taxRate1 ?? raw.taxPercent1 ?? raw.tax_rate_1 ?? raw.taxAmount1,
     taxName2: l.taxName2,
-    taxRate2: l.taxRate2 ?? raw.taxRate2 ?? raw.taxPercent2 ?? raw.tax_rate_2,
+    taxRate2: l.taxRate2 ?? raw.taxRate2 ?? raw.taxPercent2 ?? raw.tax_rate_2 ?? raw.taxAmount2,
     compoundedTax: l.compoundedTax ?? raw.compoundedTax ?? raw.compounded_tax,
     ...(itemSourceId ? { itemSourceId } : {}),
     ...(projectSourceId ? { projectSourceId, project_id: projectSourceId } : {}),
@@ -702,13 +725,18 @@ function lineCopied(
 }
 
 /** A document's lines, as fields for a copy of it. A late fee is left out: it was charged for that
- *  document being paid late, and the copy gets its own if it is paid late. */
+ *  document being paid late, and the copy gets its own if it is paid late. So is an import
+ *  difference: it makes that document's total match its source, and isn't work to bill again. So are
+ *  Bad Debt lines: they wrote off what the original's client didn't pay. */
 function linesCopied(
   lines: unknown,
   opts: { keepProject?: boolean } = {},
 ): Record<string, unknown>[] {
   return (Array.isArray(lines) ? lines : [])
-    .filter((l): l is Record<string, unknown> => isRecord(l) && !isLateFeeLine(l))
+    .filter(
+      (l): l is Record<string, unknown> =>
+        isRecord(l) && isDiscountableLine(l) && !isBadDebtLine(l),
+    )
     .map((l) => lineCopied(l, opts));
 }
 
@@ -750,6 +778,46 @@ function partialPaymentsRaw(body: Record<string, unknown>): Record<string, unkno
  * null removes it) and `email` (its own To, Cc, subject and message; empty fields use the defaults).
  * See src/server/recurring/recurring.ts.
  */
+/**
+ * The saved card or bank account a recurring template's AutoPay charges (#1252): one of the
+ * template's client's saved methods, or null for the client's default. A template moved to another
+ * client without naming one goes back to that client's default.
+ */
+function templateSavedMethodId(
+  db: DatabaseClient,
+  body: Record<string, unknown>,
+  clientSourceId: string | null,
+  current: string | null,
+  /** The template's method before it moved to another client: sent again with the form, it's dropped. */
+  previousClients: string | null = null,
+): string | null {
+  const key = ["savedPaymentMethodId", "saved_payment_method_id"].find(
+    (k) => body[k] !== undefined,
+  );
+  // Not sent: unchanged (the caller passes null when the template moved to another client).
+  if (!key) return current;
+  const id = str(body[key]);
+  if (!id) return null;
+  // The same one again: kept even when it was removed since (AutoPay uses the default meanwhile,
+  // and the template says so).
+  if (id === current) return id;
+  if (id === previousClients) return null;
+  const owned = clientSourceId
+    ? db
+        .select({ id: clientPaymentMethods.id })
+        .from(clientPaymentMethods)
+        .where(
+          and(
+            eq(clientPaymentMethods.id, id),
+            eq(clientPaymentMethods.clientSourceId, clientSourceId),
+          ),
+        )
+        .get()
+    : undefined;
+  if (owned) return id;
+  throw httpError(400, "That saved card isn't one of this client's saved payment methods.");
+}
+
 function templateOptionsRaw(body: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if ("unbilled" in body) {
@@ -886,10 +954,8 @@ function assertUnitCost(value: unknown, label = "Rate"): void {
 }
 
 /** An amount as stored text: 2 decimals, or with a currency its own (moneyScale: "10.005" KWD). */
-function fmt2(value: unknown, currency?: string | null): string {
-  if (currency && moneyScale(currency) === 3)
-    return storedMoney(round2(num(value), currency), currency);
-  return round2(num(value)).toFixed(2);
+function fmt2(value: unknown, currency: string | null | undefined): string {
+  return storedMoney(num(value), currency);
 }
 
 /**
@@ -1486,13 +1552,23 @@ export function unwrapBody(body: Body, resource?: string): Body {
   const keep = resource ? INNER_OBJECT_FIELDS[resource] : undefined;
   const keys = keep ? WRAPPER_KEYS.filter((k) => !keep.has(k)) : WRAPPER_KEYS;
   const wrapper = keys.find((key) => isRecord(body[key]));
-  if (!wrapper) return body;
+  if (!wrapper) return withUpperCurrency(body);
   const flat: Body = { ...body, ...(body[wrapper] as Body) };
   const innerKeep = keep ?? (wrapper === "bill" ? INNER_OBJECT_FIELDS.bills : undefined);
   for (const key of keys) {
     if (!innerKeep?.has(key) && isRecord(flat[key])) delete flat[key];
   }
-  return flat;
+  return withUpperCurrency(flat);
+}
+
+/** The body with its currency codes in capitals, so "usd" and "USD" are never two currencies. */
+function withUpperCurrency(body: Body): Body {
+  const next: Body = { ...body };
+  for (const key of ["currencyCode", "currency_code", "unitCostCurrencyCode"])
+    if (typeof next[key] === "string") next[key] = next[key].trim().toUpperCase();
+  if (isRecord(next.amount) && typeof next.amount.code === "string")
+    next.amount = { ...next.amount, code: next.amount.code.trim().toUpperCase() };
+  return next;
 }
 
 function matchesVisibility(
@@ -1929,8 +2005,28 @@ function formatInvoiceRow(
     (outstandingNum <= 0 && amountNum > 0 ? "paid" : paidNum > 0 ? "partial" : "unpaid");
 
   const projectRef = raw.projectSourceId ?? raw.project_id ?? raw.projectid;
+  // The importer adds its difference line beside the source's own lines: include it in them, so the
+  // invoice page shows it and the editor doesn't drop it on save.
+  const adjustment = rawLines.some(isImportAdjustmentLine)
+    ? undefined
+    : normalizedLines.find(isImportAdjustmentLine);
   return {
     ...inv,
+    ...(adjustment && rawLines.length > 0
+      ? {
+          rawJson: {
+            ...raw,
+            lines: [
+              ...rawLines,
+              {
+                ...(isRecord(adjustment.rawJson) ? adjustment.rawJson : {}),
+                unit_cost: adjustment.unit_cost,
+              },
+            ],
+          },
+        }
+      : {}),
+    paymentPending: paymentInProgress(inv),
     projectSourceId:
       projectRef !== undefined && projectRef !== null && projectRef !== "" && projectRef !== 0
         ? String(projectRef)
@@ -4300,7 +4396,7 @@ export function summarizeDashboard(
       categoryId: item.categoryId,
       categoryName: item.categoryName,
       amount: round2(item.amount, currency),
-      percentage: totalSpending > 0 ? round2((item.amount / totalSpending) * 100) : 0,
+      percentage: totalSpending > 0 ? round2((item.amount / totalSpending) * 100, null) : 0,
     }));
 
   // Unbilled Time: the same figure (and rate rule) as the dashboard card and the reports.
@@ -4682,26 +4778,29 @@ type NormalizedLineItem = {
   taskSourceId: string | null;
   /** A late fee line (see isLateFeeLine): not discounted, and left out of a percentage deposit. */
   lateFee: boolean;
+  /** The line the importer added for a difference in the source total: not discounted. */
+  importAdjustment: boolean;
   /** A flat-rate project's price ("full") or the rest of it ("rest"), from generate_invoice (#660). */
   flatRate: "full" | "rest" | null;
 };
 
-/**
- * A line sent without the late fee mark (an older client, or the API) keeps it when it is still the
- * late fee line it was: same position, same name. So a translated "Frais de retard" stays a late fee.
- */
 function flatRateMark(v: unknown): "full" | "rest" | null {
   return v === "full" || v === "rest" ? v : null;
 }
 
-function keepLateFeeMarks(next: unknown[], previous: unknown): unknown[] {
+/**
+ * A line sent without its late fee or import difference mark (an older client, or the API) keeps it
+ * when it is still the line it was: same position, same name. So a translated "Frais de retard"
+ * stays a late fee.
+ */
+function keepLineMarks(next: unknown[], previous: unknown): unknown[] {
   const old = Array.isArray(previous) ? (previous as unknown[]) : [];
   return next.map((l, i) => {
-    if (!isRecord(l) || isLateFeeLine(l)) return l;
+    if (!isRecord(l) || !isDiscountableLine(l)) return l;
     const was = old[i];
-    return isRecord(was) && isLateFeeLine(was) && (was.name ?? null) === (l.name ?? null)
-      ? { ...l, lateFee: true }
-      : l;
+    if (!isRecord(was) || (was.name ?? null) !== (l.name ?? null)) return l;
+    if (isLateFeeLine(was)) return { ...l, lateFee: true };
+    return isImportAdjustmentLine(was) ? { ...l, importAdjustment: true } : l;
   });
 }
 
@@ -4811,6 +4910,8 @@ function computeDocumentLinesAndTotals(
   refuseNegativeTotal = false,
   /** The document's currency: JPY or UGX amounts round to whole units (src/shared/money.ts). */
   currencyCode?: string | null,
+  /** Each tax is rounded once on the document, as on some imported invoices (isTaxRoundedOnce). */
+  taxRoundedOnce = false,
 ) {
   const currency = currencyCode ?? str(body.currencyCode ?? body.currency_code);
   // Minor units at the currency's scale: thousandths for KWD (#460), else cents.
@@ -4866,6 +4967,7 @@ function computeDocumentLinesAndTotals(
           l.taskSourceId ?? (l.taskno && Number(l.taskno) > 0 ? l.taskno : l.taskid),
         ),
         lateFee: isLateFeeLine(l),
+        importAdjustment: isImportAdjustmentLine(l),
         flatRate: flatRateMark(l.flatRate ?? l.flat_rate ?? lineRaw.flat_rate),
       };
     })
@@ -4895,6 +4997,7 @@ function computeDocumentLinesAndTotals(
       itemSourceId: null,
       taskSourceId: null,
       lateFee: false,
+      importAdjustment: false,
       flatRate: null,
     });
   }
@@ -4913,11 +5016,13 @@ function computeDocumentLinesAndTotals(
       unitCost: l.unitCost,
       taxRate1: l.taxRate1,
       taxRate2: l.taxRate2,
+      taxName1: l.taxName1,
+      taxName2: l.taxName2,
       compoundedTax: l.compoundedTax,
-      // A late fee is charged as set: the invoice discount doesn't apply to it.
-      discountable: !l.lateFee,
+      // A late fee is charged as set, and an import difference isn't a sale: neither is discounted.
+      discountable: !l.lateFee && !l.importAdjustment,
     })),
-    { discountPercent: discountRate, discountAmount: explicitDiscount, currency },
+    { discountPercent: discountRate, discountAmount: explicitDiscount, currency, taxRoundedOnce },
   );
   // A total (or a line) this large is a typing mistake, and past it amounts stop adding up exactly.
   if (
@@ -5680,7 +5785,10 @@ export function recomputeClientBalances(db: DatabaseClient, clientSourceId: stri
     .filter((c) => (c.visibilityState ?? 0) === 0);
 
   const today = businessToday(loadReportBusinessInfo(db));
-  const defaultCurr = client.currencyCode || baseCurrency;
+  // In capitals: records saved before "usd" was stored as USD count with the others.
+  const codeOf = (code: string | null) =>
+    (code || client.currencyCode || baseCurrency).toUpperCase();
+  const defaultCurr = codeOf(null);
 
   const draftByCurr = new Map<string, number>();
   const outByCurr = new Map<string, number>();
@@ -5689,7 +5797,7 @@ export function recomputeClientBalances(db: DatabaseClient, clientSourceId: stri
   const creditByCurr = new Map<string, number>();
 
   for (const inv of clientInvs) {
-    const curr = inv.currencyCode || defaultCurr;
+    const curr = codeOf(inv.currencyCode);
     const amt = num(inv.amount);
     const out = num(inv.outstanding);
     const isDraft =
@@ -5713,7 +5821,7 @@ export function recomputeClientBalances(db: DatabaseClient, clientSourceId: stri
   }
 
   for (const cn of activeCredits) {
-    const curr = cn.currencyCode || defaultCurr;
+    const curr = codeOf(cn.currencyCode);
     const rem = num(cn.remainingAmount ?? cn.amount);
     if (rem > 0) {
       creditByCurr.set(curr, (creditByCurr.get(curr) ?? 0) + rem);
@@ -6660,8 +6768,10 @@ function billMoneyFromBody(
           : str(l.taxName2 ?? l.tax_name2);
       const percent =
         i === 1
-          ? str(l.taxPercent ?? l.taxPercent1 ?? l.taxRate1 ?? l.tax_percent1 ?? l.tax_percent)
-          : str(l.taxPercent2 ?? l.taxRate2 ?? l.tax_percent2);
+          ? percentText(
+              l.taxPercent ?? l.taxPercent1 ?? l.taxRate1 ?? l.tax_percent1 ?? l.tax_percent,
+            )
+          : percentText(l.taxPercent2 ?? l.taxRate2 ?? l.tax_percent2);
       const amountIn =
         i === 1
           ? (l.taxAmount ?? l.taxAmount1 ?? l.tax_amount1 ?? l.tax_amount ?? l.tax)
@@ -6692,9 +6802,7 @@ function billMoneyFromBody(
     for (const [i, t] of taxes.entries()) {
       if (i === 1 && compounded) t.baseMinor = amountMinor + taxes[0].minor;
       const rate = t.percent ?? configuredRate(t.name);
-      t.minor =
-        t.explicitMinor ??
-        (rate ? roundMinorToCurrency(percentOfMinor(t.baseMinor, rate), currency) : 0);
+      t.minor = t.explicitMinor ?? percentOfMinor(t.baseMinor, rate, currency);
     }
     return { taxes, compounded };
   };
@@ -6862,7 +6970,7 @@ function billMoneyFromBody(
   const categoryFields = resolveCategory(selection);
   const category = categoryFields.category;
   const requestedName = str(body.taxName ?? body.tax_name ?? body.taxName1 ?? body.tax_name1);
-  const requestedPercent = str(
+  const requestedPercent = percentText(
     body.taxPercent ?? body.tax_percent ?? body.taxPercent1 ?? body.tax_percent1,
   );
   // An edit that doesn't name the tax keeps the one the bill has.
@@ -6982,7 +7090,7 @@ function checkedBillPayment(
 
 /**
  * Bills → Payments to review (#257): link a stored payment that pays no bill to the bill it was
- * for. The person picks the bill; Freshbos never guesses it. The same checks as a new payment
+ * for. The person picks the bill; BosBooks never guesses it. The same checks as a new payment
  * (checkedBillPayment): a posted bill in the payment's currency that still owes at least the
  * payment. The payment takes the bill's vendor, and both bills' paid amounts and status follow.
  */
@@ -7054,6 +7162,10 @@ function keepBillPaymentAsSupplierCredit(
 function moneyInput(value: unknown): string | number | null {
   const v = isRecord(value) ? value.amount : value;
   return typeof v === "string" || typeof v === "number" ? v : null;
+}
+
+function percentText(value: unknown): string | null {
+  return str(moneyInput(value));
 }
 
 /**
@@ -7279,12 +7391,12 @@ export function previewExpenseTotal(
     [
       {
         name: str(body.taxName1),
-        percent: str(body.taxPercent1 ?? body.taxRate1),
+        percent: percentText(body.taxPercent1 ?? body.taxRate1),
         amount: body.taxAmount1,
       },
       {
         name: str(body.taxName2),
-        percent: str(body.taxPercent2 ?? body.taxRate2),
+        percent: percentText(body.taxPercent2 ?? body.taxRate2),
         amount: body.taxAmount2,
       },
     ],
@@ -7304,91 +7416,57 @@ export function previewExpenseTotal(
  * (tax is backed out of it), otherwise the pre-tax subtotal (tax is added on top). An explicit tax
  * amount wins over the percent.
  *
- * Two taxes on the same amount (neither compound) are backed out of a total together: the subtotal
- * is total / (1 + r1 + r2) and each tax is its rate of that subtotal, so the subtotal plus both taxes
- * is the total (backing each out on its own, total × r / (100 + r), takes too much tax).
- *
- * A compound tax with a primary tax beside it (lineCompounding) is worked out on the amount plus
- * the primary tax, as on invoices: added on top, it is the rate of (subtotal + primary tax); backed
- * out of a total, it is the outer layer (total × rate / (100 + rate)) and the primary tax is backed
- * out of what is left, so the subtotal is total / ((1 + r1)(1 + r2)).
+ * Out of a total the taxes are split as the expense form does it (taxesInsideTotalMinor). Added on
+ * top, a compound tax with a primary tax beside it (lineCompounding) is the rate of the subtotal plus
+ * the primary tax, as on invoices.
  */
-function expenseAmounts(
+export function expenseAmounts(
   entered: number,
   taxInclusive: boolean,
   slots: Array<{ name: string | null; percent: string | null; amount: unknown }>,
-  isCompound?: (taxName: string) => boolean,
+  isCompound: (taxName: string) => boolean = () => false,
   currency?: string | null,
 ): { total: number; subtotal: number; taxes: ExpenseTaxSlot[]; compounded: boolean } {
-  const { swap, compounded } = isCompound
-    ? lineCompounding({ taxName1: slots[0]?.name, taxName2: slots[1]?.name }, isCompound)
-    : { swap: false, compounded: false };
+  const { swap, compounded } = lineCompounding(
+    { taxName1: slots[0]?.name, taxName2: slots[1]?.name },
+    isCompound,
+  );
   // Minor units at the currency's scale: fils for KWD (#481), else cents.
   const scale = moneyScale(currency);
   const toMinor = (v: unknown) => toMinorAt(v as number, scale);
   const fromMinor = (m: number) => fromMinorAt(m, scale);
-  // Work out the primary tax first and the compound tax on top of it (inclusive: the other way).
-  const compoundAt = compounded ? (swap ? 0 : 1) : -1;
-  const primaryAt = 1 - compoundAt;
-  const order = !compounded
-    ? slots.map((_, i) => i)
-    : taxInclusive
-      ? [compoundAt, primaryAt]
-      : [primaryAt, compoundAt];
-  const taxes: ExpenseTaxSlot[] = slots.map((slot) => ({
+  // An amount sent for a tax, or null to work it out from its percent.
+  const given = slots.map((slot) =>
+    slot.amount !== undefined && slot.amount !== null && slot.amount !== ""
+      ? toMinor(checkedAmount(slot.amount, "Tax amount", { allowZero: true }, currency))
+      : null,
+  );
+  const enteredMinor = toMinor(entered);
+  let taxesMinor: number[];
+  if (taxInclusive) {
+    taxesMinor = taxesInsideTotalMinor(
+      enteredMinor,
+      slots.map((slot, i) => ({ ...slot, fixedMinor: given[i] })),
+      isCompound,
+      currency,
+    );
+  } else {
+    // Rounded once, in the currency's own decimals: whole yen for JPY (#660), as invoice lines round.
+    const onTop = (i: number, baseMinor: number) =>
+      given[i] ?? percentOfMinor(baseMinor, num(slots[i].percent), currency);
+    taxesMinor = slots.map((_, i) => onTop(i, enteredMinor));
+    if (compounded) {
+      const [primary, compound] = swap ? [1, 0] : [0, 1];
+      taxesMinor[compound] = onTop(compound, enteredMinor + taxesMinor[primary]);
+    }
+  }
+  const taxes: ExpenseTaxSlot[] = slots.map((slot, i) => ({
     name: slot.name,
     percent: slot.percent,
-    amount: 0,
+    amount: fromMinor(taxesMinor[i]),
   }));
-  const explicit = (slot: (typeof slots)[number]) =>
-    slot.amount !== undefined && slot.amount !== null && slot.amount !== "";
-  // Taxes side by side in a total: backed out together, from what is left after any tax given as
-  // an amount, at the sum of their rates.
-  const together = taxInclusive && !compounded;
-  const togetherBaseMinor = together
-    ? toMinor(entered) -
-      slots.reduce(
-        (s, slot) =>
-          s +
-          (explicit(slot)
-            ? toMinor(checkedAmount(slot.amount, "Tax amount", { allowZero: true }, currency))
-            : 0),
-        0,
-      )
-    : 0;
-  const togetherRate = together
-    ? slots.reduce((s, slot) => s + (!explicit(slot) && slot.percent ? num(slot.percent) : 0), 0)
-    : 0;
-  for (const i of order) {
-    const slot = slots[i];
-    let amount: number;
-    if (explicit(slot)) {
-      amount = checkedAmount(slot.amount, "Tax amount", { allowZero: true }, currency);
-    } else if (slot.percent && together) {
-      const rate = num(slot.percent);
-      amount = fromMinor(Math.round((togetherBaseMinor * rate) / (100 + togetherRate)));
-    } else if (slot.percent) {
-      const rate = num(slot.percent);
-      // The other tax, when this one is worked out with it: on top of it (a compound tax added
-      // on), or out of what is left once the compound tax is backed out (the primary tax).
-      const otherMinor = compounded && order[0] !== i ? toMinor(taxes[order[0]].amount) : 0;
-      const baseMinor = taxInclusive
-        ? toMinor(entered) - (compoundAt !== i ? otherMinor : 0)
-        : toMinor(entered) + (compoundAt === i ? otherMinor : 0);
-      amount = fromMinor(
-        taxInclusive
-          ? Math.round((baseMinor * rate) / (100 + rate))
-          : percentOfMinor(baseMinor, rate),
-      );
-    } else {
-      amount = 0;
-    }
-    // In the currency's own decimals: whole yen for JPY (#660), as invoice lines round.
-    if (!explicit(slot)) amount = lineAmountIn(1, amount, currency);
-    taxes[i] = { name: slot.name, percent: slot.percent, amount };
-  }
-  const taxMinor = taxes.reduce((s, t) => s + toMinor(t.amount), 0);
-  const total = taxInclusive ? entered : fromMinor(toMinor(entered) + taxMinor);
+  const taxMinor = taxesMinor.reduce((s, m) => s + m, 0);
+  const total = taxInclusive ? entered : fromMinor(enteredMinor + taxMinor);
   const subtotal = fromMinor(toMinor(total) - taxMinor);
   if (subtotal < 0) throw httpError(400, "Tax can't be more than the expense total");
   if (total >= MAX_RECORD_AMOUNT) throw httpError(400, "Amount is too large");
@@ -7449,7 +7527,12 @@ function markExpenseInvoiced(
       exp.clientSourceId !== inv.clientSourceId
     )
       throw httpError(400, `The ${label} expense belongs to another client`);
-    if (inv && exp.currencyCode && inv.currencyCode && exp.currencyCode !== inv.currencyCode)
+    if (
+      inv &&
+      exp.currencyCode &&
+      inv.currencyCode &&
+      exp.currencyCode.toUpperCase() !== inv.currencyCode.toUpperCase()
+    )
       throw httpError(
         400,
         `The ${label} expense is in ${exp.currencyCode}, so it can't go on a ${inv.currencyCode} invoice`,
@@ -7549,7 +7632,7 @@ function checkedProjectSettings(
 }
 
 function checkedMarkup(value: unknown): string {
-  const n = round2(num(value));
+  const n = round2(num(value), null);
   if (n < 0 || n > 1000) throw httpError(400, "Markup must be between 0 and 1000%");
   return String(n);
 }
@@ -7685,6 +7768,7 @@ function writeManualJournalEntry(db: DatabaseClient, sourceId: string, body: Bod
     credit: round2(num(l.credit ?? l.creditAmount ?? l.credit_amount ?? 0), currency),
     description: str(l.description ?? l.note) ?? description,
   }));
+  assertLinesRowFits(parsedLines);
 
   const knownAccounts = new Set(
     db
@@ -7898,10 +7982,17 @@ function syncSecondaryContacts(
     const firstName = str(c.firstName ?? c.fname);
     const lastName = str(c.lastName ?? c.lname);
     const email = str(c.email);
-    if (!firstName && !lastName && !email) continue;
     const given = str(c.sourceId ?? c.id);
-    const sourceId = given && storedIds.has(given) ? given : `contact-${crypto.randomUUID()}`;
     const prev = given && storedIds.has(given) ? storedById.get(given) : undefined;
+    // An older form may send only one phone field. An explicit empty value still clears it.
+    const phone =
+      c.phone === undefined && c.busPhone === undefined ? prev?.phone : str(c.phone ?? c.busPhone);
+    const mobilePhone =
+      c.mobilePhone === undefined && c.mobPhone === undefined
+        ? prev?.mobilePhone
+        : str(c.mobilePhone ?? c.mobPhone);
+    if (!firstName && !lastName && !email && !phone && !mobilePhone) continue;
+    const sourceId = prev?.sourceId ?? `contact-${crypto.randomUUID()}`;
     storedIds.delete(sourceId);
     const prevRaw = isRecord(prev?.rawJson) ? prev.rawJson : {};
     const normalizedEmail = normContactEmail(email);
@@ -7926,8 +8017,8 @@ function syncSecondaryContacts(
         firstName,
         lastName,
         email,
-        phone: str(c.phone ?? c.busPhone),
-        mobilePhone: str(c.mobilePhone ?? c.mobPhone),
+        phone,
+        mobilePhone,
         isPrimary: false,
         rawJson: {
           userid: sourceId,
@@ -8178,8 +8269,9 @@ function createTypedResourceImpl(
       const clientRow = clientSourceId
         ? db.select().from(clients).where(eq(clients.sourceId, clientSourceId)).get()
         : undefined;
-      const currency =
-        str(body.currencyCode ?? body.currency_code ?? clientRow?.currencyCode) ?? baseCurrency;
+      const currency = (
+        str(body.currencyCode ?? body.currency_code ?? clientRow?.currencyCode) ?? baseCurrency
+      ).toUpperCase();
       const givenInvoiceNumber = str(body.invoiceNumber ?? body.invoice_number);
       // As in FreshBooks, a number is used once, archived and deleted invoices included (#509).
       if (givenInvoiceNumber) assertDocumentNumberFree(db, "invoices", givenInvoiceNumber);
@@ -8203,6 +8295,7 @@ function createTypedResourceImpl(
         compoundTaxes(db),
         true,
         currency,
+        body.taxRoundedOnce === true,
       );
       const reqStatus = String(
         body.status ?? body.v3Status ?? body.displayStatus ?? "draft",
@@ -8242,6 +8335,7 @@ function createTypedResourceImpl(
         // The catalog item the line sells (stock moves with it: src/server/repositories/inventory.ts).
         ...(l.itemSourceId ? { itemid: l.itemSourceId } : {}),
         ...(l.lateFee ? { late_fee: true } : {}),
+        ...(l.importAdjustment ? { [IMPORT_ADJUSTMENT_KEY]: true } : {}),
         ...(l.flatRate ? { flat_rate: l.flatRate } : {}),
         updated: nowFb,
       }));
@@ -8456,8 +8550,9 @@ function createTypedResourceImpl(
       const clientRow = clientSourceId
         ? db.select().from(clients).where(eq(clients.sourceId, clientSourceId)).get()
         : undefined;
-      const currency =
-        str(body.currencyCode ?? body.currency_code ?? clientRow?.currencyCode) ?? baseCurrency;
+      const currency = (
+        str(body.currencyCode ?? body.currency_code ?? clientRow?.currencyCode) ?? baseCurrency
+      ).toUpperCase();
       const givenEstimateNumber = str(body.estimateNumber ?? body.estimate_number);
       // As in FreshBooks, a number is used once, archived and deleted estimates included (#509).
       if (givenEstimateNumber) assertDocumentNumberFree(db, "estimates", givenEstimateNumber);
@@ -8688,13 +8783,14 @@ function createTypedResourceImpl(
             .where(eq(invoices.sourceId, invoiceSourceId))
             .get()?.currencyCode
         : null;
-      const currency =
+      const currency = (
         str(
           body.currencyCode ??
             body.currency_code ??
             (isRecord(body.amount) ? body.amount.code : null) ??
             invoiceCurrency,
-        ) ?? baseCurrency;
+        ) ?? baseCurrency
+      ).toUpperCase();
       // A fraction in a whole-unit currency is accepted only as the exact residue left to settle
       // (checked below, once the invoice and credit are known; #508).
       const residue = isWholeUnitResidue(moneyInput(body.amount), currency);
@@ -8898,8 +8994,8 @@ function createTypedResourceImpl(
       // paid) and tax is backed out of it. Send taxInclusive: false (or set the business
       // setting expenseAmountsIncludeTax to false) to enter pre-tax amounts; the stored
       // amount is then the pre-tax amount plus tax.
-      const taxPercent1 = str(body.taxPercent1 ?? body.taxRate1);
-      const taxPercent2 = str(body.taxPercent2 ?? body.taxRate2);
+      const taxPercent1 = percentText(body.taxPercent1 ?? body.taxRate1);
+      const taxPercent2 = percentText(body.taxPercent2 ?? body.taxRate2);
       const taxInclusive =
         body.taxInclusive !== undefined
           ? body.taxInclusive !== false
@@ -9459,10 +9555,11 @@ function createTypedResourceImpl(
       const dueDate = str(body.dueDate ?? body.due_date) ?? issueDate;
       if (dueDate < issueDate) throw httpError(400, "The due date can't be before the issue date");
       const vendorRaw = vendorRow && isRecord(vendorRow.rawJson) ? vendorRow.rawJson : {};
-      const currency =
+      const currency = (
         str(body.currencyCode ?? body.currency_code) ??
         str(vendorRaw.currency_code) ??
-        baseCurrency;
+        baseCurrency
+      ).toUpperCase();
       // Subtotal and tax are kept apart (#160), as in FreshBooks: the bill posts its cost and its
       // recoverable tax separately, like a paid expense. `amount` is the total with tax.
       const money = billMoneyFromBody(db, body, currency);
@@ -9644,22 +9741,31 @@ function createTypedResourceImpl(
       const clientSourceId = requestedClient ?? sourceInvoice?.clientSourceId ?? null;
       const creditNumber = str(body.creditNumber ?? body.credit_number) ?? nextCreditNumber(db);
       const creditType = str(body.creditType ?? body.credit_type) ?? "goodwill";
-      const currency =
-        str(body.currencyCode ?? body.currency_code) ?? sourceInvoice?.currencyCode ?? baseCurrency;
+      const currency = (
+        str(body.currencyCode ?? body.currency_code) ??
+        sourceInvoice?.currencyCode ??
+        baseCurrency
+      ).toUpperCase();
 
       // Creating a credit note from an invoice defaults each line's project from the source
       // invoice line (or invoice-level project) when that project is valid for the client/currency.
       let lineInputBody: Body = body;
+      // The credit form says so for the invoice it copied.
+      let taxRoundedOnce = body.taxRoundedOnce === true;
       if (sourceInvoice) {
         const invRaw = isRecord(sourceInvoice.rawJson) ? sourceInvoice.rawJson : {};
         const invProject = str(invRaw.project_id ?? invRaw.projectSourceId);
-        const srcLines = db
+        const allLines = db
           .select()
           .from(invoiceLines)
           .where(eq(invoiceLines.invoiceSourceId, sourceInvoice.sourceId))
           .orderBy(asc(invoiceLines.position), asc(invoiceLines.id))
-          .all()
-          .filter((l) => !isLateFeeLine(l as unknown as Record<string, unknown>));
+          .all();
+        const charged = linesAfterDiscount(allLines, sourceInvoice.amount, currency);
+        taxRoundedOnce ||= isTaxRoundedOnce(allLines, sourceInvoice.amount, currency);
+        const srcLines = allLines.filter(
+          (l) => !isLateFeeLine(l as unknown as Record<string, unknown>),
+        );
         const defaultProjectFor = (
           invLine: (typeof srcLines)[number] | undefined,
         ): string | null => {
@@ -9674,7 +9780,11 @@ function createTypedResourceImpl(
             ...body,
             lines: srcLines.map((il) => {
               const pid = defaultProjectFor(il);
-              const base = lineCopied(il as unknown as Record<string, unknown>);
+              // Credited at what the invoice charged, after its discount.
+              const base = {
+                ...lineCopied(il as unknown as Record<string, unknown>),
+                ...charged[allLines.indexOf(il)],
+              };
               return pid ? { ...base, projectSourceId: pid, project_id: pid } : base;
             }),
           };
@@ -9705,6 +9815,7 @@ function createTypedResourceImpl(
         compoundTaxes(db),
         true,
         currency,
+        taxRoundedOnce,
       );
       assertCreditNoteLineProjects(db, math.lines, clientSourceId, currency);
       const storedLines = math.lines.map(creditNoteLineRaw);
@@ -9897,6 +10008,7 @@ function createTypedResourceImpl(
     case "invoiceProfiles":
     case "recurringProfiles": {
       // IDs are always generated server-side; client-supplied IDs are ignored.
+      assertDemoTemplateRoom(db, recurringProfiles);
       const sourceId = nextNumericSourceId(db, recurringProfiles);
       const clientSourceId = str(body.clientSourceId ?? body.customerid ?? body.clientid);
       const profileNumber =
@@ -9957,6 +10069,7 @@ function createTypedResourceImpl(
           sendEmail: Boolean(body.sendEmail ?? true),
           includePdf: Boolean(body.includePdf ?? true),
           autoBill: Boolean(body.autoBill ?? false),
+          savedPaymentMethodId: templateSavedMethodId(db, body, clientSourceId, null),
           description: str(body.description),
           notes: str(body.notes),
           terms: str(body.terms),
@@ -9977,6 +10090,7 @@ function createTypedResourceImpl(
 
     case "retainers": {
       // IDs are always generated server-side; client-supplied IDs are ignored.
+      assertDemoTemplateRoom(db, retainers);
       const sourceId = nextNumericSourceId(db, retainers);
       const clientSourceId = str(body.clientSourceId ?? body.clientid ?? body.customerid);
       const title = str(body.title ?? body.name ?? body.description) ?? "Monthly Retainer";
@@ -10156,7 +10270,10 @@ function createTypedResourceImpl(
       const firstName = str(body.firstName ?? body.fname);
       const lastName = str(body.lastName ?? body.lname);
       const email = str(body.email);
-      if (!firstName && !lastName && !email) throw new Error("A contact needs a name or an email");
+      const phone = str(body.phone ?? body.busPhone);
+      const mobilePhone = str(body.mobilePhone ?? body.mobPhone);
+      if (!firstName && !lastName && !email && !phone && !mobilePhone)
+        throw new Error("A contact needs a name, an email or a phone number");
       const portalHolderAuthorized = options.portalHolderAuthorized !== false;
       const portalRestricted = !portalHolderAuthorized && Boolean(normContactEmail(email));
       db.insert(clientContacts)
@@ -10166,8 +10283,8 @@ function createTypedResourceImpl(
           firstName,
           lastName,
           email,
-          phone: str(body.phone ?? body.busPhone),
-          mobilePhone: str(body.mobilePhone ?? body.mobPhone),
+          phone,
+          mobilePhone,
           isPrimary: Boolean(body.isPrimary),
           rawJson: {
             userid: sourceId,
@@ -10377,6 +10494,9 @@ function updateTypedResourceImpl(
           return [column, value];
         }),
       ) as Record<(typeof CLIENT_EXTRA_FIELDS)[number][0], string | null>;
+      // The Relationship tab's displayed default only fills a name still missing at save time.
+      if (extra.vatNumber && !extra.vatName && prevRaw.vat_name == null && body.defaultVatName)
+        extra.vatName = str(body.defaultVatName);
 
       // The client's own reminders and late fee (null clears them: Settings → Reminders applies).
       const clientReminders = remindersFromBody(body);
@@ -10544,10 +10664,15 @@ function updateTypedResourceImpl(
           ? {}
           : { discountValue: existing.discountValue, discountTotal: existing.discountTotal }),
         lines: hasLinesUpdate
-          ? keepLateFeeMarks(body.lines as unknown[], existing.lines)
+          ? keepLineMarks(body.lines as unknown[], existing.lines)
           : existing.lines,
       };
 
+      const taxRoundedOnce = isTaxRoundedOnce(
+        existing.lines as StoredTaxLine[],
+        existing.amount,
+        String(existing.currencyCode ?? currency),
+      );
       // A move to a whole-unit currency (JPY) re-rounds the lines and totals too.
       const currencyChanged =
         currency.toUpperCase() !== String(existing.currencyCode ?? currency).toUpperCase();
@@ -10559,6 +10684,7 @@ function updateTypedResourceImpl(
               compoundTaxes(db),
               hasLinesUpdate,
               currency,
+              taxRoundedOnce,
             )
           : null;
 
@@ -10573,6 +10699,7 @@ function updateTypedResourceImpl(
           compoundTaxes(db),
           false,
           currency,
+          taxRoundedOnce,
         )
       ).depositBase;
       const discountRate = math ? math.discountRate : num(existing.discountValue);
@@ -10661,7 +10788,7 @@ function updateTypedResourceImpl(
       const deposit = scheduleAfter
         ? { percent: 0, amount: 0 }
         : (depositFromBody(body, depositBase, prevRaw, currency) ??
-          depositKept(prevRaw, depositBase, currency));
+          depositKept(prevRaw, math?.depositBase ?? null, currency));
       // FreshBooks: a deposit can't be requested once a payment is recorded (one already asked for stays).
       const prevDeposit = savedDeposit(prevRaw);
       if (
@@ -10794,6 +10921,7 @@ function updateTypedResourceImpl(
           // The catalog item the line sells (stock moves with it: src/server/repositories/inventory.ts).
           ...(l.itemSourceId ? { itemid: l.itemSourceId } : {}),
           ...(l.lateFee ? { late_fee: true } : {}),
+          ...(l.importAdjustment ? { [IMPORT_ADJUSTMENT_KEY]: true } : {}),
           ...(l.flatRate ? { flat_rate: l.flatRate } : {}),
           updated: nowFb,
         }));
@@ -11048,7 +11176,7 @@ function updateTypedResourceImpl(
 
       const deposit =
         depositFromBody(body, totalAmount, prevRaw, currency) ??
-        depositKept(prevRaw, totalAmount, currency);
+        depositKept(prevRaw, math?.totalAmount ?? null, currency);
       const nextRaw: Record<string, unknown> = {
         ...documentStyleForUpdate(prevRaw, style),
         ...depositRaw(deposit),
@@ -11492,7 +11620,7 @@ function updateTypedResourceImpl(
           return {
             name: body[nameKey] !== undefined ? str(body[nameKey]) : (old?.taxName ?? null),
             percent: pctSent
-              ? str(body[pctKeys[0]] ?? body[pctKeys[1]])
+              ? percentText(body[pctKeys[0]] ?? body[pctKeys[1]])
               : (old?.taxPercent ?? null),
             // A changed percent or amount recomputes the tax unless an amount is sent with it.
             amount:
@@ -11565,7 +11693,10 @@ function updateTypedResourceImpl(
         if ((clientSourceId ?? null) !== ((existing.clientSourceId as string | null) ?? null))
           changed.push("client");
         if (toMinor(num(amountVal)) !== toMinor(oldTotal)) changed.push("amount");
-        if (currency !== ((existing.currencyCode as string | null) ?? currency))
+        if (
+          currency.toUpperCase() !==
+          ((existing.currencyCode as string | null) ?? currency).toUpperCase()
+        )
           changed.push("currency");
         if (
           newTaxes &&
@@ -12442,7 +12573,9 @@ function updateTypedResourceImpl(
       // An imported bill keeps what FreshBooks says was paid (see ensureBillPaidElsewhere).
       const paidElsewhereMinor = ensureBillPaidElsewhere(db, sourceId);
       const paidMinor = recordedBillPaidMinor(db, sourceId) + paidElsewhereMinor;
-      const prevCurrency = String(existing.currencyCode ?? prevRaw.currency_code ?? baseCurrency);
+      const prevCurrency = String(
+        existing.currencyCode ?? prevRaw.currency_code ?? baseCurrency,
+      ).toUpperCase();
       const currencyKey = sent("currencyCode", "currency_code");
       let currency = prevCurrency;
       if (currencyKey) {
@@ -12663,13 +12796,21 @@ function updateTypedResourceImpl(
         .all();
       const lineCount = existingLines.length;
       const cnCurrency = (existing.currencyCode as string | null) || baseCurrency;
-      const math = Array.isArray(body.lines)
+      // A returned credit line's taxAmount is money. Repricing it as a rate also loses any discount.
+      const replaceLines =
+        Array.isArray(body.lines) &&
+        ([...DISCOUNT_KEYS, "discountTotal", "discount_total", "discount"].some(
+          (key) => body[key] !== undefined,
+        ) ||
+          recordVersion(body.lines) !== recordVersion(existing.lines));
+      const math = replaceLines
         ? computeDocumentLinesAndTotals(
-            { ...body, lines: body.lines },
+            body,
             undefined,
             compoundTaxes(db),
             true,
             cnCurrency,
+            isTaxRoundedOnce(existing.lines as StoredTaxLine[], existing.amount, cnCurrency),
           )
         : null;
       if (math && math.lines.length === 0) throw httpError(400, "Add at least one line");
@@ -12942,6 +13083,15 @@ function updateTypedResourceImpl(
         body.autoBill !== undefined
           ? Boolean(body.autoBill)
           : (existing.autoBill as boolean | null);
+      const savedPaymentMethodId = templateSavedMethodId(
+        db,
+        body,
+        clientSourceId,
+        clientSourceId === existing.clientSourceId
+          ? ((existing.savedPaymentMethodId as string | null | undefined) ?? null)
+          : null,
+        (existing.savedPaymentMethodId as string | null | undefined) ?? null,
+      );
       const totalOccurrences =
         body.totalOccurrences !== undefined
           ? Math.min(MAX_TOTAL_OCCURRENCES, Math.max(0, Math.round(num(body.totalOccurrences))))
@@ -12986,6 +13136,7 @@ function updateTypedResourceImpl(
           sendEmail,
           includePdf,
           autoBill,
+          savedPaymentMethodId,
           totalOccurrences,
           description,
           notes,
@@ -13049,6 +13200,8 @@ function updateTypedResourceImpl(
         frequency,
         start_date: startDate,
         next_issue_date: nextIssueDate,
+        // Saved again: a period that couldn't be billed is tried again now, not tomorrow.
+        issue_error: undefined,
         ...retainerDeliveryRaw(body),
       };
       db.update(retainers)
@@ -13078,6 +13231,15 @@ function updateTypedResourceImpl(
         throw httpError(404, "Journal entry not found");
       // What the body leaves out keeps its current value; lines, when sent, replace all of them.
       const sends = (...keys: string[]) => keys.some((k) => body[k] !== undefined);
+      // Apply a changed memo to the current lines that inherited it, keeping any line-specific text.
+      let lines = existing.linesJson;
+      if (sends("description", "notes") && Array.isArray(lines)) {
+        lines = lines.map((line) =>
+          isRecord(line) && line.description === existing.description
+            ? { ...line, description: body.description ?? body.notes }
+            : line,
+        );
+      }
       writeManualJournalEntry(
         db,
         sourceId,
@@ -13091,9 +13253,7 @@ function updateTypedResourceImpl(
           ...(sends("currencyCode", "currency_code")
             ? {}
             : { currencyCode: existing.currencyCode }),
-          ...(sends("lines", "linesJson", "details", "entries")
-            ? {}
-            : { lines: existing.linesJson }),
+          ...(sends("lines", "linesJson", "details", "entries") ? {} : { lines }),
         },
         nowFb,
       );
@@ -13247,7 +13407,10 @@ function updateTypedResourceImpl(
       const firstName = pick(["firstName", "fname"], existing.firstName);
       const lastName = pick(["lastName", "lname"], existing.lastName);
       const email = pick(["email"], existing.email);
-      if (!firstName && !lastName && !email) throw new Error("A contact needs a name or an email");
+      const phone = pick(["phone", "busPhone"], existing.phone);
+      const mobilePhone = pick(["mobilePhone", "mobPhone"], existing.mobilePhone);
+      if (!firstName && !lastName && !email && !phone && !mobilePhone)
+        throw new Error("A contact needs a name, an email or a phone number");
       const portalHolderAuthorized = options.portalHolderAuthorized !== false;
       const canLiftPortalRestriction = options.canLiftPortalRestriction === true;
       const emailChanged = normContactEmail(email) !== normContactEmail(existing.email);
@@ -13275,8 +13438,8 @@ function updateTypedResourceImpl(
           firstName,
           lastName,
           email,
-          phone: pick(["phone", "busPhone"], existing.phone),
-          mobilePhone: pick(["mobilePhone", "mobPhone"], existing.mobilePhone),
+          phone,
+          mobilePhone,
           rawJson: nextRaw,
         })
         .where(and(eq(clientContacts.id, rowId), eq(clientContacts.sourceId, sourceId)))
@@ -13975,8 +14138,11 @@ function generateInvoiceFromTime(
     ? db.select().from(clients).where(eq(clients.sourceId, clientSourceId)).get()
     : undefined;
   // The invoice's currency: its lines round as it does (whole yen, fils for KWD, #616).
-  const currencyCode =
-    str(body.currencyCode) ?? client?.currencyCode ?? loadReportBusinessInfo(db).baseCurrency;
+  const currencyCode = (
+    str(body.currencyCode) ??
+    client?.currencyCode ??
+    loadReportBusinessInfo(db).baseCurrency
+  ).toUpperCase();
 
   // An override rate is an hourly rate: whole cents, like every hourly rate (HOURLY_RATE_DECIMALS).
   const explicitRate = normalizeHourlyRate(num(body.rate)) || null;
@@ -14120,6 +14286,7 @@ function generateInvoiceFromTime(
       currencyCode,
       // Dates in the line text in the business's date format (#692).
       (iso) => formatBusinessDate(iso, dayFormat.locale || "en-US", dayFormat.dateFormat),
+      utf8ByteLength(JSON.stringify([...lines, ...extraLines])),
     ).map(({ hours: _h, ...l }) => l),
   ];
 
@@ -15342,8 +15509,12 @@ function executeSyncResourceAction(
             : "Prepayments can't be duplicated: each one is money received once. Record a new prepayment instead.",
         };
 
+      const taxRoundedOnce =
+        (resource === "invoices" || resource === "creditNotes") &&
+        isTaxRoundedOnce(orig.lines as StoredTaxLine[], orig.amount, str(orig.currencyCode));
       if (resource === "invoices") {
         const dup = createTypedResource(db, "invoices", {
+          taxRoundedOnce,
           clientSourceId: orig.clientSourceId,
           currencyCode: orig.currencyCode,
           description: orig.description,
@@ -15386,6 +15557,7 @@ function executeSyncResourceAction(
       if (resource === "creditNotes") {
         const origLines = linesCopied(orig.lines, { keepProject: true });
         const dup = createTypedResource(db, "creditNotes", {
+          taxRoundedOnce,
           clientSourceId: orig.clientSourceId,
           creditType: orig.creditType,
           currencyCode: orig.currencyCode,

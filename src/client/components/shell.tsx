@@ -41,6 +41,7 @@ import type { LucideIcon } from "lucide-react";
 import { APP_NAME, REPO_URL } from "../../shared/app-info";
 import { APP_COMMIT, APP_VERSION } from "../../shared/version";
 import { AccessReviewBanner } from "./AccessReviewBanner";
+import { DemoBanner } from "./DemoBanner";
 import { UpdateBanner } from "./UpdateBanner";
 import { OffsiteBackupBanner } from "./OffsiteBackupBanner";
 import { useToast } from "./toast";
@@ -66,6 +67,7 @@ import { timezoneOptions } from "../lib/locale-options";
 import { MIN_PASSWORD_LENGTH, passwordProblem, useSession } from "../lib/session";
 import type { SessionHandle, SessionPermissions, SessionUser } from "../lib/session";
 import { isPublicPath } from "../lib/public-path";
+import { DemoLanding } from "../pages/demo";
 import { LoginScreen } from "../pages/login";
 import { OnboardingWizard } from "../pages/onboarding";
 import { FeedbackModal } from "./feedback-modal";
@@ -199,25 +201,57 @@ function ArchivedTag({ row }: { row: Record<string, unknown> }) {
   );
 }
 
+/**
+ * Default tab title for the page ("Invoices · BosBooks"). A layout effect, so a page's own
+ * usePageTitle (a normal effect) runs after it and wins. The business profile is read only once
+ * someone is signed in.
+ */
+function useDefaultPageTitle(pathname: string, signedIn: boolean) {
+  const wording = useEstimateWording(signedIn);
+  useLayoutEffect(() => {
+    document.title = formatPageTitle(wording(titleForPath(pathname)));
+  }, [pathname, wording, signedIn]);
+}
+
 export function AppShell() {
   const currentPathname = useRouterState({ select: (s) => s.location.pathname });
-  // Default tab title for the page ("Invoices · Freshbos"). A layout effect, so a page's own
-  // usePageTitle (a normal effect) runs after it and wins.
-  // Signed-out pages don't read the business profile.
-  const wording = useEstimateWording(!isPublicPath(currentPathname));
-  useLayoutEffect(() => {
-    document.title = formatPageTitle(wording(titleForPath(currentPathname)));
-  }, [currentPathname, wording]);
-  if (isPublicPath(currentPathname)) {
-    return <Outlet />;
-  }
+  if (isPublicPath(currentPathname)) return <PublicPage pathname={currentPathname} />;
   return <AuthGate pathname={currentPathname} />;
+}
+
+function PublicPage({ pathname }: { pathname: string }) {
+  useDefaultPageTitle(pathname, false);
+  return <Outlet />;
+}
+
+/** The server didn't answer something the whole app needs. */
+function UnreachableScreen({
+  error,
+  fallback,
+  onRetry,
+}: {
+  error: unknown;
+  fallback: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="auth-page">
+      <div className="auth-card">
+        <h1 className="auth-title">Can't reach the server</h1>
+        <p className="muted">{errorMessage(error, fallback)}</p>
+        <button type="button" className="btn primary" onClick={onRetry}>
+          Try again
+        </button>
+      </div>
+    </div>
+  );
 }
 
 function AuthGate({ pathname }: { pathname: string }) {
   const session = useSession();
   const navigate = useNavigate();
   const state = session.state;
+  useDefaultPageTitle(pathname, state?.authenticated === true);
 
   // Signed-in users who land on /login go to the dashboard.
   useEffect(() => {
@@ -279,17 +313,11 @@ function AuthGate({ pathname }: { pathname: string }) {
       );
     }
     return (
-      <div className="auth-page">
-        <div className="auth-card">
-          <h1 className="auth-title">Can't reach the server</h1>
-          <p className="muted">
-            {errorMessage(session.error, `${APP_NAME} couldn't load your session.`)}
-          </p>
-          <button type="button" className="btn primary" onClick={() => session.retry()}>
-            Try again
-          </button>
-        </div>
-      </div>
+      <UnreachableScreen
+        error={session.error}
+        fallback={`${APP_NAME} couldn't load your session.`}
+        onRetry={() => session.retry()}
+      />
     );
   }
 
@@ -298,6 +326,7 @@ function AuthGate({ pathname }: { pathname: string }) {
   }
 
   if (!state.authenticated || !state.user) {
+    if (state.demo) return <DemoLanding onStarted={session.refreshSession} />;
     return <LoginScreen onAuthenticated={session.refreshSession} />;
   }
 
@@ -305,6 +334,8 @@ function AuthGate({ pathname }: { pathname: string }) {
   if (pathname === "/oauth/consent") return <Outlet />;
   // The timer's pop-out window stands alone too.
   if (pathname === "/timer") return <Outlet />;
+  // And an invoice as its client sees it: the client's page has no app navigation.
+  if (/^\/invoices\/[^/]+\/client-view\/?$/.test(pathname)) return <Outlet />;
 
   return <AuthenticatedShell session={session} user={state.user} />;
 }
@@ -318,6 +349,15 @@ function AuthenticatedShell({ session, user }: { session: SessionHandle; user: S
         <LogoMark size={40} />
         <p className="muted">Loading…</p>
       </div>
+    );
+  }
+  if (profile.error) {
+    return (
+      <UnreachableScreen
+        error={profile.error}
+        fallback={`${APP_NAME} couldn't load your business settings.`}
+        onRetry={profile.retry}
+      />
     );
   }
   return <AuthenticatedApp session={session} user={user} />;
@@ -459,6 +499,7 @@ function AuthenticatedApp({ session, user }: { session: SessionHandle; user: Ses
         />
         <main className="content" id="main-content" tabIndex={-1}>
           <AccessReviewBanner />
+          {session.state?.demo ? <DemoBanner expiresAt={session.state.demo.expiresAt} /> : null}
           <UpdateBanner role={permissions.role} />
           <OffsiteBackupBanner role={permissions.role} />
           {routeAllowed ? <Outlet /> : <NoAccessScreen homeTo={firstAllowedPath(permissions)} />}
@@ -563,7 +604,12 @@ function Sidebar({
       children: entry.children?.filter((child) => canUse(permissions, child.moduleKey)),
     }),
   );
-  const visibleUtilityNav = UTILITY_NAV.filter((entry) => canUse(permissions, entry.moduleKey));
+  const visibleUtilityNav = UTILITY_NAV.filter(
+    (entry) =>
+      canUse(permissions, entry.moduleKey) &&
+      // Off in the public demo (docs/demo.md).
+      !(session.state?.demo && entry.to === "/settings/mcp"),
+  );
 
   return (
     <aside className="sidebar" id="app-sidebar" aria-label="Sidebar" inert={inert}>

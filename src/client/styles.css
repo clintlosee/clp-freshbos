@@ -1,4 +1,4 @@
-/* Freshbos design system. */
+/* BosBooks design system. */
 
 :root {
   color-scheme: light dark;
@@ -2266,6 +2266,70 @@ a {
   width: 100%;
   max-width: 100%;
 }
+/* The time entry forms (Time Tracking, a project's page) are one row, its columns in an inline style.
+   With the sidebar open that row needs about 1360px. Below it the fields take two rows, with Billable
+   and the buttons in two rows to their right, or in one row under them when the fields need the width. */
+.time-entry-boxes,
+.time-entry-actions {
+  display: contents;
+}
+@media (min-width: 641px) and (max-width: 1360px) {
+  .time-entry-fields {
+    display: flex !important;
+    flex-wrap: wrap;
+    align-items: flex-start !important;
+    gap: 0 10px !important;
+  }
+  /* The billed notice above the fields and the overnight note below them. */
+  .time-entry-fields > :not(.time-entry-boxes, .time-entry-actions) {
+    flex-basis: 100%;
+  }
+  .time-entry-fields > :first-child:not(.time-entry-boxes) {
+    margin-bottom: 10px;
+  }
+  .time-entry-fields > :last-child:not(.time-entry-actions) {
+    margin-top: 10px;
+  }
+  .time-entry-boxes {
+    display: grid;
+    flex: 9999 1 calc(var(--columns) * 148px - 10px);
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
+  }
+  .time-entry-boxes > * {
+    grid-column: span var(--span, 1);
+    min-width: 0;
+  }
+  .time-entry-boxes > .time-entry-note {
+    grid-column: 1 / span var(--span);
+  }
+  /* Beside the fields it is only as wide as the buttons, so Billable takes the line above them.
+     20px is a field's label: each line sits level with a row of fields. */
+  .time-entry-actions {
+    display: flex;
+    flex: 1 1 0;
+    flex-wrap: wrap;
+    gap: 30px 10px;
+    max-width: max-content;
+    margin-left: auto;
+    padding-top: 20px;
+  }
+  .time-entry-actions > * {
+    flex-wrap: nowrap !important;
+    margin-top: 0 !important;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 640px) {
+  .time-entry-fields {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)) !important;
+  }
+  .time-entry-boxes > *,
+  .time-entry-actions > * {
+    min-width: 0;
+  }
+}
 .field label,
 .field .field-label {
   font-size: 12px;
@@ -3306,15 +3370,23 @@ body:has(.ui-floating-timer:not(.ui-floating-timer-popout)) main.content {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
 }
-.field textarea.input {
+.field textarea.input,
+.bill-line textarea.input {
   height: auto;
   min-height: 80px;
   padding: 10px 12px;
   resize: vertical;
 }
-/* A time entry's note (NoteField): as tall as a one-line field, growing with its lines. */
-.field textarea.note-input {
+/* A text box is as tall as its text, up to most of the window; its corner still resizes it. */
+.textarea,
+.field textarea.input,
+.bill-line textarea.input {
   field-sizing: content;
+  max-height: 60vh;
+}
+/* A note or description (NoteField, TextField): as tall as a one-line field, growing with its lines. */
+.field textarea.note-input,
+.bill-line textarea.note-input {
   min-height: 36px;
   max-height: 216px;
   padding: 7px 12px;
@@ -4352,6 +4424,11 @@ table.report tr.indent td:first-child {
   font-size: 11.5px;
   color: var(--text-faint);
 }
+/* A form locked while it saves (useLockWhileSaving): dimmed only when the save takes a moment. */
+[inert][aria-busy="true"] {
+  opacity: 0.6;
+  transition: opacity 0.15s 0.3s;
+}
 .field-error {
   font-size: 12px;
   color: var(--danger-text);
@@ -4869,6 +4946,17 @@ input[data-refused]:focus {
   gap: 10px;
   align-items: start;
 }
+/* A line's name takes the first column; its description, the width of the line below. */
+.ui-paper-line-item {
+  display: contents;
+}
+.ui-paper-line-item > * {
+  min-width: 0;
+}
+.ui-paper-line-item > textarea {
+  grid-row: 2;
+  grid-column: 1 / 6;
+}
 /* The chosen client's actions and the business details link in the editor (#519). */
 .ui-paper-client-actions {
   display: flex;
@@ -4969,7 +5057,11 @@ input[data-refused]:focus {
   .ui-paper-line-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
   }
+  .ui-paper-line-item > textarea {
+    margin-top: 6px;
+  }
   .ui-paper-line-grid > :nth-child(1) {
+    display: block;
     grid-column: 1 / -1;
     grid-row: 1;
   }
@@ -5044,6 +5136,79 @@ input[data-refused]:focus {
   outline-offset: 0;
   border-color: var(--accent);
 }
+/* An invoice's or estimate's history: when, who, what. A comment stands out as a box. */
+.history-list {
+  display: grid;
+  gap: 12px;
+}
+.history-row {
+  display: grid;
+  /* Shrinks on a phone instead of pushing the text past the card. */
+  grid-template-columns: minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  padding-bottom: 10px;
+}
+.history-row:not(:last-child) {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.history-date {
+  color: var(--text-muted);
+}
+.history-actor {
+  font-weight: 600;
+}
+.history-comment {
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--surface-muted);
+}
+.history-comment-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 3px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .history-row {
+    grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+    gap: 4px 12px;
+  }
+  .history-row > :last-child {
+    grid-column: 1 / -1;
+  }
+}
+/* What an edit changed (AuditChangeList), a field to a line. */
+.audit-changes {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.audit-changes .audit-field {
+  color: var(--text-muted);
+}
+.audit-changes summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.audit-changes .audit-text {
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 2px 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  white-space: pre-wrap;
+}
 /* Expenses → Manage Categories */
 .category-manage-grid {
   display: grid;
@@ -5099,6 +5264,7 @@ input[data-refused]:focus {
   }
   .tt-day-head {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto !important;
+    column-gap: 10px;
   }
   /* The day's entries stack: who and when, then client/project, then the time, status and
      actions on their own line, so the row is never wider than the screen (#760). */
@@ -5258,13 +5424,13 @@ input[data-refused]:focus {
   padding-right: 8px !important;
 }
 /* Spinning icon while something syncs. */
-@keyframes freshbos-spin {
+@keyframes bosbooks-spin {
   to {
     transform: rotate(360deg);
   }
 }
 .spin {
-  animation: freshbos-spin 0.9s linear infinite;
+  animation: bosbooks-spin 0.9s linear infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .spin {
@@ -5772,7 +5938,8 @@ main.content:focus {
 }
 
 /* Lists: a row's amount and status under its first cell (NarrowRowSummary), on narrow screens only. */
-.list-narrow-summary {
+.list-narrow-summary,
+.btn.list-narrow-action {
   display: none;
 }
 /* A form or notice above a list's rows. */
@@ -5789,6 +5956,14 @@ main.content:focus {
     font-size: 13px;
     font-weight: 600;
     color: var(--ui-navy);
+  }
+  /* A client portal row's button, moved from its last cell, past the right edge, to its first. */
+  .btn.list-narrow-action {
+    display: inline-flex;
+    margin-top: 8px;
+  }
+  .btn.list-wide-action {
+    display: none;
   }
   /* As wide as the page (14px on each side), not as the table, and in place while it scrolls. */
   .list-notice {

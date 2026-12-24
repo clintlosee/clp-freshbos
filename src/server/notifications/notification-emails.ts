@@ -69,7 +69,7 @@ import {
   sendEmail,
 } from "../services/email-service";
 import { formatMoney, getBusinessProfile, readSettings } from "../settings-store";
-import { cardLabel, getSavedCard } from "../payments/saved-cards";
+import { cardLabel, listSavedCards } from "../payments/saved-cards";
 import { chargeExtrasFor } from "../payments/refunds";
 import { fromThousandths, toThousandths } from "../../shared/money";
 import { isBankMethodType } from "../stripe";
@@ -760,7 +760,7 @@ function buildMessages(
     const charging = text(p.charging);
     const push = {
       path,
-      summary: `Invoice ${number} for ${who} couldn't be emailed. ${charging ? `${charging} is being charged for it.` : "It's saved as a draft."}`,
+      summary: `Invoice ${number} for ${who} ${p.interrupted ? "may not have been emailed" : "couldn't be emailed"}. ${charging ? `${charging} is being charged for it.` : "It's saved as a draft."}`,
     };
     return toOwners(
       ctx,
@@ -772,16 +772,18 @@ function buildMessages(
         entityType: "notification",
         entitySourceId: inv.sourceId,
         clientSourceId: inv.clientSourceId,
-        subject: `Invoice ${number} delivery was unsuccessful`,
+        subject: p.interrupted
+          ? `Invoice ${number} may not have been emailed`
+          : `Invoice ${number} delivery was unsuccessful`,
         body: ownerBody(
           ctx,
           owner,
           [
-            `Invoice ${number} for ${who} was created ${origin}, but it couldn't be emailed to them.`,
+            `Invoice ${number} for ${who} was created ${origin}, but ${p.interrupted ? "it may not have been emailed to them" : "it couldn't be emailed to them"}.`,
             "",
             text(p.message) || "The email couldn't be delivered.",
             "",
-            `${charging ? `${charging} is being charged for it, so it's marked as sent.` : "The invoice is saved as a draft."} Check the client's email address and send it again.`,
+            `${charging ? `${charging} is being charged for it, so it's marked as sent.` : "The invoice is saved as a draft."} ${p.interrupted ? `Ask ${who} whether they got it, and send it if they didn't.` : "Check the client's email address and send it again."}`,
             ...(link ? ["", `View the invoice: ${link}`] : []),
           ],
           "An invoice couldn't be delivered",
@@ -1274,9 +1276,10 @@ function commentMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[
 
 /** Stands in for a share link in the outbox; see resolveShareLinks. */
 function shareLinkMarker(kind: "invoice" | "estimate", sourceId: string): string {
-  return `[[freshbos-share-link:${kind}:${sourceId}]]`;
+  return `[[bosbooks-share-link:${kind}:${sourceId}]]`;
 }
-const SHARE_LINK_MARKER = /\[\[freshbos-share-link:(invoice|estimate):([^\]\s]+)\]\]/g;
+/** Also matches `freshbos-share-link`, the marker emails queued before the rename to BosBooks carry. */
+const SHARE_LINK_MARKER = /\[\[(?:bosbooks|freshbos)-share-link:(invoice|estimate):([^\]\s]+)\]\]/g;
 
 /** The client a document belongs to now, or undefined when there is no such document. */
 function currentClientOf(
@@ -1308,7 +1311,7 @@ export function resolveShareLinks(
     clientSourceId: string | null;
   },
 ): { sent: string; stored: string } {
-  if (!body.includes("[[freshbos-share-link:")) return { sent: body, stored: body };
+  if (!body.includes("-share-link:")) return { sent: body, stored: body };
   return {
     sent: body.replaceAll(SHARE_LINK_MARKER, (_m, kind: "invoice" | "estimate", id: string) =>
       kind === about.entityType &&
@@ -1418,7 +1421,7 @@ function creditMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[]
 }
 
 /**
- * A refund: of an online payment (made in Freshbos or in Stripe; Settings → Notifications → "A
+ * A refund: of an online payment (made in BosBooks or in Stripe; Settings → Notifications → "A
  * refund is made"), or of a credit when "Email the client" was ticked.
  */
 function refundMessages(ctx: Context, type: string, p: Record<string, unknown>): QueuedEmail[] {
@@ -1934,39 +1937,43 @@ function projectCommentMessages(
  */
 function recurringErrorMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
   const { db } = ctx.deps;
-  const id = text(p.profileSourceId);
+  const retainerId = text(p.retainerSourceId);
+  const id = retainerId || text(p.profileSourceId);
   if (!id) return [];
-  const profile = db
-    .select()
-    .from(recurringProfiles)
-    .where(eq(recurringProfiles.sourceId, id))
-    .get();
+  const profile = retainerId
+    ? undefined
+    : db.select().from(recurringProfiles).where(eq(recurringProfiles.sourceId, id)).get();
+  const retainer = retainerId
+    ? db.select().from(retainers).where(eq(retainers.sourceId, id)).get()
+    : undefined;
+  const nextDate = profile?.nextDate ?? retainer?.nextIssueDate;
+  const [kind, source] = retainerId ? ["retainer", "retainer"] : ["recurring", "template"];
   const label = text(p.label) || text(profile?.profileNumber) || "a client";
-  const path = `/recurring-templates/${id}/edit`;
+  const path = retainerId ? "/retainers" : `/recurring-templates/${id}/edit`;
   const link = ctx.appLink(path);
   const reason = text(p.message) || "The invoice couldn't be created.";
   const push = { path, summary: reason.slice(0, 160) };
   return toOwners(
     ctx,
     "invoiceDeliveryFailed",
-    `recurring_error:${id}:${text(profile?.nextDate) || "unknown"}`,
+    `${kind}_error:${id}:${text(nextDate) || "unknown"}`,
     push,
     (owner) => ({
       kind: "recurring_error",
       entityType: "notification",
       entitySourceId: id,
-      clientSourceId: profile?.clientSourceId ?? null,
-      subject: `A recurring invoice for ${label} couldn't be created`,
+      clientSourceId: profile?.clientSourceId ?? retainer?.clientSourceId ?? null,
+      subject: `A ${kind} invoice for ${label} couldn't be created`,
       body: ownerBody(
         ctx,
         owner,
         [
-          `The recurring template for ${label} couldn't create its invoice${profile?.nextDate ? ` dated ${profile.nextDate}` : ""}.`,
+          `The ${retainerId ? "retainer" : "recurring template"} for ${label} couldn't create its invoice${nextDate ? ` dated ${nextDate}` : ""}.`,
           "",
           reason,
           "",
-          "It will be tried again tomorrow, or as soon as the template is saved.",
-          ...(link ? ["", `Open the template: ${link}`] : []),
+          `It will be tried again tomorrow, or as soon as the ${source} is saved.`,
+          ...(link ? ["", `Open the ${source}: ${link}`] : []),
         ],
         "An invoice couldn't be delivered",
       ),
@@ -2069,7 +2076,7 @@ function autoBillFailureMessages(
               ? [
                   `The automatic ${bank ? "debit" : "charge"} for invoice ${number} (${money}) is being confirmed with Stripe. Stripe didn't answer, so it's not known yet whether ${bank ? "the account was debited" : "the card was charged"}; it may well have gone through.`,
                   "",
-                  "Freshbos checks with Stripe again shortly and records the payment if it went through. Until then the invoice's pay link is off and it isn't charged again. You can also check the payment in Stripe, then use Check with Stripe in Charge Card on the invoice.",
+                  "BosBooks checks with Stripe again shortly and records the payment if it went through. Until then the invoice's pay link is off and it isn't charged again. You can also check the payment in Stripe, then use Check with Stripe in Charge Card on the invoice.",
                   ...(link ? ["", `View the invoice: ${link}`] : []),
                 ]
               : [
@@ -2334,20 +2341,17 @@ function clientFailedPaymentEmail(
   const { language, locale, quotes } = clientDocumentLocale(db, client?.sourceId);
   const t = documentTranslator(language, { quotes });
   // "Visa ending 4242" in the client's words, while the method charged is still the saved one.
-  const saved = getSavedCard(db, client?.sourceId);
-  const method =
-    saved && cardLabel(saved) === f.card
-      ? isBankMethodType(saved.methodType)
-        ? saved.last4
-          ? t("bankAccountEnding", { last4: saved.last4 })
-          : t("bankAccount")
-        : t("cardEnding", {
-            brand: saved.brand
-              ? saved.brand.charAt(0).toUpperCase() + saved.brand.slice(1)
-              : "Card",
-            last4: saved.last4 ?? "",
-          })
-      : f.card || t(f.bank ? "bankAccount" : "savedCard");
+  const saved = listSavedCards(db, client?.sourceId).find((m) => cardLabel(m) === f.card);
+  const method = saved
+    ? isBankMethodType(saved.methodType)
+      ? saved.last4
+        ? t("bankAccountEnding", { last4: saved.last4 })
+        : t("bankAccount")
+      : t("cardEnding", {
+          brand: saved.brand ? saved.brand.charAt(0).toUpperCase() + saved.brand.slice(1) : "Card",
+          last4: saved.last4 ?? "",
+        })
+    : f.card || t(f.bank ? "bankAccount" : "savedCard");
   const retryDate = retrying ? clientDate(ctx, f.retryAt ?? null, locale) : "";
   const email = composeClientEmail(ctx, "payment_failed", {
     client,
@@ -2399,7 +2403,7 @@ function paymentMessages(ctx: Context, type: string, p: Record<string, unknown>)
     ? db.select().from(payments).where(eq(payments.sourceId, paymentId)).get()
     : undefined;
   if (!online) {
-    // A payment recorded in Freshbos: the client is emailed only when "Send client a payment
+    // A payment recorded in BosBooks: the client is emailed only when "Send client a payment
     // notification email" was ticked, and the owner, who recorded it, isn't emailed.
     const raw = isRecord(payment?.rawJson) ? payment.rawJson : {};
     if (!payment || !(payment.sendClientNotification || raw.send_client_notification === true))

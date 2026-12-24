@@ -14,6 +14,7 @@ import {
   useResourceList,
 } from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
+import { writeQueryData } from "../../lib/query-cache";
 import { UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
 import { ExpenseCategoryPicker } from "../../components/expense-category-picker";
 import type { RawExpenseCategoryRow } from "../../components/expense-category-picker";
@@ -432,7 +433,7 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
   const run = async (fn: () => Promise<Detail>, success?: string) => {
     setBusy(true);
     try {
-      qc.setQueryData(key, await fn());
+      await writeQueryData(qc, key, await fn());
       await qc.invalidateQueries({ queryKey: ["reconciliations"] });
       await invalidateFinancialViews(qc);
       if (success) toast(success, "success");
@@ -636,6 +637,20 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
           </p>
         ) : null}
       </section>
+
+      {editable &&
+      rec.bankConnectionSourceId.startsWith("freshbooks-import:") &&
+      !transactions.some((t) => Number(t.amount) < 0) ? (
+        <div className="notice" role="status" style={{ marginBottom: 16 }}>
+          Your FreshBooks import brings expenses but no deposits. To add deposits, choose{" "}
+          <strong>Import statement</strong> for this account on{" "}
+          <Link className="text-link" to="/banking">
+            Bank Connections
+          </Link>
+          . Check the preview for possible duplicates. A charge for the same amount and currency
+          within 7 days of an imported expense may be left out, even if the names differ.
+        </div>
+      ) : null}
 
       <section className="card">
         {transactions.length === 0 ? (

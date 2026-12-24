@@ -10,7 +10,7 @@ import { ApiError } from "./api";
 import { RefusedAmountError } from "./refused-amount";
 import { businessStorageKey } from "./tab-business";
 
-const PREFIX = "freshbos:refund-request:";
+const PREFIX = "bosbooks:refund-request:";
 
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
@@ -50,7 +50,7 @@ export function forgetRefundRequest(paymentSourceId: string, store = storage()):
 }
 
 /**
- * Whether a failed refund request may still have refunded. A JSON answer from Freshbos is final
+ * Whether a failed refund request may still have refunded. A JSON answer from BosBooks is final
  * unless it says `uncertain` (the gateway didn't answer); a network error, or a 5xx with no JSON
  * (a proxy's error page), may have happened after the refund was made.
  */

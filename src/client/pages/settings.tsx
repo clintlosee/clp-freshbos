@@ -29,14 +29,23 @@ import { useBusinessProfile, useToday } from "../lib/business";
 import {
   ApiError,
   apiGet,
+  ensureOk,
   useCreateResource,
   useDeleteResource,
   useResourceList,
   useSaveSettings,
   useUpdateResource,
 } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { LoadError, Loading } from "../components/ui";
-import { DecimalField, Field, Modal, TextField, focusFirstInvalid } from "../components/form-bits";
+import {
+  DecimalField,
+  Field,
+  Modal,
+  TextField,
+  focusFirstInvalid,
+  useLockWhileSaving,
+} from "../components/form-bits";
 import { DatePicker, MoneyInput, Select, Toggle } from "../components/inputs";
 import { checkedHourlyRate } from "../../shared/money";
 import { PaymentTermsField } from "../components/payment-terms-field";
@@ -77,6 +86,7 @@ import { RemindersSettings } from "./settings/reminders";
 import { OidcSettingsSection } from "./settings/oidc";
 import { ErrorTrackingTest } from "./settings/error-tracking-test";
 import { ExpenseSettings } from "./settings/expenses";
+import { settingsToSave } from "./settings/changes";
 import { EmailTemplatesEditor } from "./settings/email-templates";
 import type { EmailTemplateForm } from "./settings/email-templates";
 import {
@@ -640,7 +650,11 @@ const SECTIONS: SettingsSectionMeta[] = [
 /** Sections this member sees: Backups and Single Sign-On are for the owner only, Webhooks for owners and admins. */
 function useVisibleSections(): SettingsSectionMeta[] {
   const session = useSession();
-  const allowed = new Set(visibleSettingsNavItems(session.state?.permissions).map((s) => s.id));
+  const allowed = new Set(
+    visibleSettingsNavItems(session.state?.permissions, Boolean(session.state?.demo)).map(
+      (s) => s.id,
+    ),
+  );
   return SECTIONS.filter((s) => allowed.has(s.id));
 }
 
@@ -665,7 +679,7 @@ function emailProvider(v: unknown): EmailProvider {
   return p === "cloudflare" || p === "resend" || p === "postmark" ? p : "smtp";
 }
 
-/** Secret fields per settings section. They are write-only: "" (or missing) means unchanged, null clears. */
+/** Secret fields per settings section, left out of the settings export. */
 const SECRET_FIELDS: Record<string, string[]> = {
   emails: ["smtpPass", "apiKey"],
   payments: ["stripeSecretKey", "stripeWebhookSecret", "plaidSecret"],
@@ -785,7 +799,8 @@ function useNormalizedSettings() {
           city: s(b.city),
           province: s(b.province),
           postalCode: s(b.postalCode),
-          timezone: s(b.timezone, browserTimeZone()),
+          timezone: s(b.timezone) || browserTimeZone(),
+          timezoneSet: Boolean(b.timezone),
           // The base currency is stored on the finance section (and the business row): show it here.
           baseCurrency: s(
             b.baseCurrency || b.currency || f.defaultCurrency || f.baseCurrencyCode,
@@ -932,8 +947,7 @@ function useSessionUser() {
   return useQuery({
     queryKey: ["settings", "session-user"],
     queryFn: async (): Promise<SessionUserInfo | null> => {
-      const res = await fetch("/api/auth/session", { credentials: "same-origin" });
-      if (!res.ok) return null;
+      const res = await ensureOk(await fetch("/api/auth/session", { credentials: "same-origin" }));
       const data = (await res.json()) as { user?: Record<string, unknown> | null };
       const u = data.user;
       if (!u) return null;
@@ -1068,6 +1082,7 @@ export function SettingsPage() {
       string,
       Record<string, unknown>
     >;
+    delete redacted.business.timezoneSet;
     for (const [section, keys] of Object.entries(SECRET_FIELDS)) {
       for (const k of keys) {
         if (redacted[section]) {
@@ -1087,7 +1102,7 @@ export function SettingsPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "freshbos-settings-export.json";
+    a.download = "bosbooks-settings-export.json";
     a.click();
     URL.revokeObjectURL(url);
     toast("Downloaded settings export", "success");
@@ -1358,6 +1373,10 @@ export function SettingsDetailPage() {
   const { data: allSettings, isLoading, isError } = useNormalizedSettings();
   const { data: sessionUser } = useSessionUser();
   const save = useSaveSettings(section);
+  // From sending the form until the saved settings are loaded back into it.
+  const [reloading, setReloading] = useState(false);
+  const saving = save.isPending || reloading;
+  const lock = useLockWhileSaving(saving);
   // Payment gateway keys and email sending transport decide where payments and sign-in links go:
   // only an owner can change them (src/server/ops/settings.ts).
   const sessionState = useSession().state;
@@ -1370,6 +1389,8 @@ export function SettingsDetailPage() {
   } | null>(null);
 
   const [form, setForm] = useState<Record<string, unknown>>({});
+  /** The section as the form opened with it: only what changed is saved over it. */
+  const [opened, setOpened] = useState<Record<string, unknown>>({});
   // The setting a failed save was about: its message shows on (and is tied to) that field.
   const [invalid, setInvalid] = useState<{ field: string; message: string } | null>(null);
   // Only (re)initialize the form when the section changes or data first arrives, so refetches don't wipe edits.
@@ -1405,6 +1426,8 @@ export function SettingsDetailPage() {
   // Kept apart from the date, so clearing the date to type another doesn't switch it off.
   const [feeExpensesToggle, setFeeExpensesToggle] = useState<boolean | null>(null);
   const [taxForm, setTaxForm] = useState(emptyTaxForm);
+  /** The tax as the edit form opened with it: only what changed is saved over it. */
+  const [openedTax, setOpenedTax] = useState<typeof emptyTaxForm | null>(null);
   const [taxErrors, setTaxErrors] = useState<{ name?: string; rate?: string }>({});
   const taxAccountOptions = useAccountMappingOptions("liability", "Sales tax");
   const [savingTax, setSavingTax] = useState(false);
@@ -1425,7 +1448,8 @@ export function SettingsDetailPage() {
     unsaved.reset();
     const data = (allSettings as unknown as Record<string, Record<string, unknown>>)[section];
     setForm(data ? { ...data } : {});
-  }, [allSettings, section]);
+    setOpened(data ?? {});
+  }, [allSettings, section, reloading]);
 
   const taxes = useMemo(() => {
     return (taxesRaw ?? []).map((t) => ({
@@ -1453,11 +1477,6 @@ export function SettingsDetailPage() {
   const editable = EDITABLE_SECTIONS.has(section);
   const set = (k: string) => (v: unknown) => setForm((f) => ({ ...f, [k]: v }));
   const str = (k: string) => (form[k] === null || form[k] === undefined ? "" : String(form[k]));
-  const loadedDefaultRate = String(
-    (allSettings as unknown as Record<string, Record<string, unknown>> | undefined)?.[
-      "time-tracking"
-    ]?.defaultHourlyRate ?? "",
-  );
   const bool = (k: string) => Boolean(form[k]);
 
   const fieldError = (k: string) => (invalid?.field === k ? invalid.message : null);
@@ -1480,7 +1499,7 @@ export function SettingsDetailPage() {
         `Payment terms must be a whole number of days from 0 (due on receipt) to ${MAX_PAYMENT_TERMS_DAYS}`,
       );
     // A rate as loaded is saved as it is (an imported one may have more decimals).
-    if (section === "time-tracking" && str("defaultHourlyRate") !== loadedDefaultRate) {
+    if (section === "time-tracking" && form.defaultHourlyRate !== opened.defaultHourlyRate) {
       const checked = checkedHourlyRate(str("defaultHourlyRate"), "the default hourly rate");
       if ("error" in checked) return at("defaultHourlyRate", checked.error);
     }
@@ -1532,46 +1551,13 @@ export function SettingsDetailPage() {
       focusFirstInvalid();
       return false;
     }
-    const payload: Record<string, unknown> = { ...form };
-    // Secrets are write-only: "" means unchanged (omit it), null clears it. Never send the "is set" flags back.
-    for (const k of SECRET_FIELDS[section] ?? []) {
-      delete payload[`${k}Set`];
-      if (payload[k] === "" || payload[k] === undefined) delete payload[k];
-    }
-    if (section === "emails") {
-      for (const k of ["configured", "problem", "activeProvider", "transportNeedsOwnerReview"]) {
-        delete payload[k]; // server-computed, read-only
-      }
-    }
-    if (section === "payments") {
-      for (const k of [
-        "stripeConfigured",
-        "stripeSecretKeyConfigured",
-        "stripeWebhookSecretConfigured",
-        "stripeSecretsFromEnv",
-        "stripePublishableKeyFromEnv",
-        "stripeKeyModeMismatch",
-        "stripeCurrencyWarning",
-        "stripeCurrencies",
-        "paypalConfigured",
-        "paypalCredentialsConfigured",
-        "paypalWebhookIdConfigured",
-        "plaidConfigured",
-        "plaidEnvironment",
-      ]) {
-        delete payload[k]; // server-computed, read-only
-      }
-    }
-    if (section === "brand") {
-      // The logo is saved on the business when uploaded; don't mirror it into brand settings.
-      delete payload.logoId;
-      delete payload.logoUrl;
-    }
-    if (section === "invoices")
+    const payload = settingsToSave(opened, form, {
+      confirmSending:
+        section === "emails" && isOwner && allSettings?.emails.transportNeedsOwnerReview,
+    });
+    if (payload.paymentTermsDays !== undefined)
       payload.paymentTermsDays = normalizePaymentTermsDays(payload.paymentTermsDays);
-    if (section === "emails" && payload.smtpPort !== undefined && payload.smtpPort !== "") {
-      payload.smtpPort = Number(payload.smtpPort);
-    }
+    if (payload.smtpPort) payload.smtpPort = Number(payload.smtpPort);
     try {
       await save.mutateAsync(payload);
       await afterSaved();
@@ -1588,10 +1574,24 @@ export function SettingsDetailPage() {
     }
   };
   const afterSaved = async () => {
-    loadedSectionRef.current = null; // re-sync the form (and secret flags) from the saved server state
-    await qc.invalidateQueries({ queryKey: ["settings"] });
-    await qc.invalidateQueries({ queryKey: ["business-profile"] });
-    await qc.invalidateQueries({ queryKey: ["auth-session"] });
+    setReloading(true);
+    // Saved: not sent again, even if the reload below fails and the form stays as it is.
+    setOpened(form);
+    try {
+      await qc.invalidateQueries({ queryKey: ["settings"] });
+      await qc.invalidateQueries({ queryKey: ["business-profile"] });
+      await qc.invalidateQueries({ queryKey: ["auth-session"] });
+      // A failed or paused reload must not replace later edits when the connection returns.
+      const result = qc.getQueryState(["settings"]);
+      if (
+        result?.status === "success" &&
+        result.fetchStatus === "idle" &&
+        loadedSectionRef.current === section
+      )
+        loadedSectionRef.current = null;
+    } finally {
+      setReloading(false);
+    }
     // Saving can add expenses for fees already paid: lists and reports are read again.
     if (feeExpensesOn) void qc.invalidateQueries();
     setFeeExpensesToggle(null);
@@ -1608,14 +1608,16 @@ export function SettingsDetailPage() {
 
   const openEditTax = (t: (typeof taxes)[number]) => {
     setEditingTaxId(t.id);
-    setTaxForm({
+    const opened = {
       name: t.name,
       rate: String(t.rate),
       number: t.number,
       compound: t.compound,
       accountSourceId: t.accountSourceId,
       recoverable: t.recoverable,
-    });
+    };
+    setTaxForm(opened);
+    setOpenedTax(opened);
     setTaxErrors({});
     setTaxModalOpen(true);
   };
@@ -1636,24 +1638,28 @@ export function SettingsDetailPage() {
       focusFirstInvalid();
       return;
     }
-    const payload = {
-      name: taxForm.name.trim(),
-      rate: rateNum,
-      amount: String(rateNum),
-      number: taxForm.number.trim() || null,
-      taxNumber: taxForm.number.trim() || null,
-      compound: taxForm.compound,
-      recoverable: taxForm.recoverable === "" ? null : taxForm.recoverable === "yes",
+    const taxBody = (form: typeof taxForm) => ({
+      name: form.name.trim(),
+      rate: Number(form.rate),
+      amount: String(Number(form.rate)),
+      number: form.number.trim() || null,
+      taxNumber: form.number.trim() || null,
+      compound: form.compound,
+      recoverable: form.recoverable === "" ? null : form.recoverable === "yes",
       // On edit, null clears the mapping to default. On create, leaving Default omits the field so
       // the server creates a sub-account under Sales Taxes Payable (#998).
-      ...(taxAccountOptions.length > 0 && (editingTaxId || taxForm.accountSourceId)
-        ? { accountSourceId: taxForm.accountSourceId || null }
+      ...(taxAccountOptions.length > 0 && (editingTaxId || form.accountSourceId)
+        ? { accountSourceId: form.accountSourceId || null }
         : {}),
-    };
+    });
+    const payload = taxBody(taxForm);
     setSavingTax(true);
     try {
       if (editingTaxId) {
-        await updateTax.mutateAsync({ sourceId: editingTaxId, body: payload });
+        await updateTax.mutateAsync({
+          sourceId: editingTaxId,
+          body: openedTax ? changedFields(taxBody(openedTax), payload) : payload,
+        });
         toast(`Updated tax "${payload.name}"`, "success");
       } else {
         await createTax.mutateAsync(payload);
@@ -2880,7 +2886,7 @@ export function SettingsDetailPage() {
               )}
               With it, owners and admins can enter a client's card themselves from an invoice (
               <strong>Charge card</strong>, FreshBooks Advanced Payments). The card goes straight to
-              Stripe in Stripe's own secure field; Freshbos never sees it.
+              Stripe in Stripe's own secure field; BosBooks never sees it.
             </div>
             {allSettings?.payments.stripeCurrencyWarning ? (
               <StripeCurrencyWarning warning={allSettings.payments.stripeCurrencyWarning} />
@@ -2944,7 +2950,7 @@ export function SettingsDetailPage() {
                     }}
                   >
                     Clients can choose PayPal instead of a card when they pay an invoice. Payments
-                    are recorded when PayPal confirms them, and can be refunded from Freshbos.
+                    are recorded when PayPal confirms them, and can be refunded from BosBooks.
                   </div>
                 </div>
               </div>
@@ -3346,9 +3352,9 @@ export function SettingsDetailPage() {
                 minWidth: 130,
               }}
               onClick={doSave}
-              disabled={save.isPending || isError || !allSettings}
+              disabled={saving || isError || !allSettings}
             >
-              {save.isPending ? "Saving…" : "Save Changes"}
+              {saving ? "Saving…" : "Save Changes"}
             </button>
           </div>
         ) : null}
@@ -3365,6 +3371,7 @@ export function SettingsDetailPage() {
 
         <section
           className="card pad settings-detail-body"
+          {...lock}
           style={{
             background: "var(--surface)",
             border: "1px solid var(--border)",
@@ -3515,17 +3522,18 @@ export function ProfileSection({ hasPassword = true }: { hasPassword?: boolean }
   const [savingPw, setSavingPw] = useState(false);
   /** Asked for when the sign-in email changes. */
   const [emailPassword, setEmailPassword] = useState("");
-  const loadedRef = useRef(false);
+  /** The profile as the form opened with it: only what changed is saved over it. */
+  const [opened, setOpened] = useState<SessionUserInfo | null>(null);
 
   useEffect(() => {
-    if (user && !loadedRef.current) {
-      loadedRef.current = true;
+    if (user && !opened) {
+      setOpened(user);
       setProfile({ ...user, timezone: user.timezone || browserTimeZone() });
     }
-  }, [user]);
+  }, [user, opened]);
 
-  if (isLoading) return <Loading />;
-  if (isError || !user) {
+  if (isLoading || (user && !opened)) return <Loading />;
+  if (isError || !opened) {
     return (
       <p style={{ fontSize: 13.5, color: "var(--danger-text)" }}>
         Couldn't load your profile. Try signing in again.
@@ -3543,30 +3551,45 @@ export function ProfileSection({ hasPassword = true }: { hasPassword?: boolean }
       return;
     }
     setProfileEmailError(null);
-    const emailChanging = profile.email.trim().toLowerCase() !== user.email.toLowerCase();
+    const edited = {
+      firstName: profile.firstName.trim(),
+      lastName: profile.lastName.trim(),
+      email: profile.email.trim(),
+      phone: profile.phone.trim(),
+      timezone: profile.timezone,
+    };
+    const emailChanging = edited.email.toLowerCase() !== opened.email.toLowerCase();
     if (emailChanging && !emailPassword) {
       toast("Enter your current password to change your email", "error");
       return;
     }
     setSavingProfile(true);
     try {
-      const saved = await sendJson<{ pendingEmail?: string | null }>("/api/auth/profile", "PUT", {
-        firstName: profile.firstName.trim(),
-        lastName: profile.lastName.trim(),
-        email: profile.email.trim(),
-        ...(emailChanging ? { currentPassword: emailPassword } : {}),
-        // The session may not include a phone; don't send "" (which would wipe a stored one) unless it was edited.
-        ...(profile.phone.trim() || user.phone ? { phone: profile.phone.trim() } : {}),
-        timezone: profile.timezone,
-      });
+      const saved = await sendJson<{ pendingEmail?: string | null; user?: SessionUserInfo }>(
+        "/api/auth/profile",
+        "PUT",
+        {
+          ...changedFields(opened, edited),
+          ...(!opened.timezone && edited.timezone === browserTimeZone()
+            ? { timezoneIfUnset: true }
+            : {}),
+          ...(emailChanging ? { currentPassword: emailPassword } : {}),
+        },
+      );
+      const timezone = saved?.user?.timezone;
+      if (timezone && timezone !== edited.timezone) {
+        setProfile((p) => (p.timezone === profile.timezone ? { ...p, timezone } : p));
+        edited.timezone = timezone;
+      }
+      setOpened(saved?.pendingEmail ? { ...edited, email: opened.email } : edited);
       await qc.invalidateQueries({ queryKey: ["settings", "session-user"] });
       await qc.invalidateQueries({ queryKey: ["auth-session"] });
       setEmailPassword("");
       if (saved?.pendingEmail) {
         // The sign-in email changes only once the new address opens its link.
-        setProfile((p) => ({ ...p, email: user.email }));
+        setProfile((p) => ({ ...p, email: opened.email }));
         toast(
-          `We sent a link to ${saved.pendingEmail}. Your sign-in email changes when you open it; until then, keep using ${user.email}.`,
+          `We sent a link to ${saved.pendingEmail}. Your sign-in email changes when you open it; until then, keep using ${opened.email}.`,
           "success",
         );
       } else toast("Profile saved", "success");
@@ -3627,7 +3650,7 @@ export function ProfileSection({ hasPassword = true }: { hasPassword?: boolean }
             type="email"
             required
           />
-          {profile.email.trim().toLowerCase() !== user.email.toLowerCase() ? (
+          {profile.email.trim().toLowerCase() !== opened.email.toLowerCase() ? (
             <TextField
               label="Current Password (to change your email)"
               value={emailPassword}

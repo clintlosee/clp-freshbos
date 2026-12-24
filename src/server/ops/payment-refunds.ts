@@ -144,7 +144,7 @@ function loadRefundable(ctx: OpContext, sourceId: string) {
   if (!order || !paymentIntentId)
     throw new OpError(
       409,
-      "Only payments made online through Stripe or PayPal can be refunded from Freshbos. Record other refunds by editing the payment.",
+      "Only payments made online through Stripe or PayPal can be refunded from BosBooks. Record other refunds by editing the payment.",
     );
   // One charge paid several invoices (#698): this invoice's part is refunded against the charge, and
   // its refunds are shared out across the invoices' payments (applySharedChargeRefunds).
@@ -172,10 +172,10 @@ function loadRefundable(ctx: OpContext, sourceId: string) {
         reason,
         idempotencyKey,
         metadata: {
-          freshbos_kind: "refund",
-          freshbos_payment_source_id: paymentSourceId,
+          bosbooks_kind: "refund",
+          bosbooks_payment_source_id: paymentSourceId,
           ...(invoiceSourceId ? { invoice_source_id: invoiceSourceId } : {}),
-          ...(requestId ? { freshbos_request_id: requestId } : {}),
+          ...(requestId ? { bosbooks_request_id: requestId } : {}),
         },
       }),
   };
@@ -235,8 +235,7 @@ function replayOf(state: ReturnType<typeof refundState>, requestId: string) {
 
 /**
  * What the refund goes back to: "bank" when the payment was a bank debit (recorded as ACH or Bank
- * Transfer, or Stripe gave a refund of it a `pyr_` id, #363), and null when Freshbos can't tell (a Checkout payment is recorded as Credit Card whatever the client
- * paid with).
+ * Transfer, or Stripe gave a refund of it a `pyr_` id, #363), and null when BosBooks can't tell.
  */
 export function refundMethodOf(
   payment: { type?: string | null },
@@ -322,10 +321,10 @@ async function createRefund(
   if (warning)
     throw new OpError(
       502,
-      `Nothing was refunded: Freshbos couldn't bring this payment's refunds up to date with ${gateway.name} first. ${warning}`,
+      `Nothing was refunded: BosBooks couldn't bring this payment's refunds up to date with ${gateway.name} first. ${warning}`,
       { uncertain: true, code: "refunds_unchecked" },
     );
-  // The gateway may have made it even though Freshbos never recorded it: the sync just did.
+  // The gateway may have made it even though BosBooks never recorded it: the sync just did.
   if (requestId) {
     const replay = replayOf(state, requestId);
     if (replay) return replay;
@@ -344,7 +343,7 @@ async function createRefund(
       `You can refund up to ${fromThousandths(state.refundableMinor)} ${state.currency} of this payment`,
     );
   // A part the gateway can't refund exactly (KWD 1.005 on Stripe, HUF 10.50 on PayPal) is refused
-  // here, not rounded by Stripe or refused by PayPal: what Freshbos records is what was refunded (#546).
+  // here, not rounded by Stripe or refused by PayPal: what BosBooks records is what was refunded (#546).
   const stepProblem = fullRefund
     ? null
     : refundAmountProblem(
@@ -375,7 +374,7 @@ async function createRefund(
           },
         ],
         authoritative: false,
-        source: "freshbos",
+        source: "bosbooks",
         actor: "domain-api",
       });
       throw rollback;
@@ -436,7 +435,7 @@ async function createRefund(
               orders: shared,
               incoming: [made],
               authoritative: false,
-              source: "freshbos",
+              source: "bosbooks",
               actor: "domain-api",
             }).states.get(payment.sourceId) ?? refundState(payment, order),
         }
@@ -445,7 +444,7 @@ async function createRefund(
           order,
           incoming: [made],
           authoritative: false,
-          source: "freshbos",
+          source: "bosbooks",
           actor: "domain-api",
         });
   } catch (err) {
@@ -453,7 +452,7 @@ async function createRefund(
     // was used). Say so: the next sync records it once the credit is freed.
     throw new OpError(
       409,
-      `${gateway.name} refunded ${fromThousandths(amountMinor)} ${state.currency}, but Freshbos couldn't record it: ${err instanceof Error ? err.message : String(err)}`,
+      `${gateway.name} refunded ${fromThousandths(amountMinor)} ${state.currency}, but BosBooks couldn't record it: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
   return {

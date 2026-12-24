@@ -11,7 +11,13 @@ import {
   useUpdateResource,
 } from "../lib/api";
 import type { GenericRow } from "../lib/api";
-import { ListTable as DataTable, OnboardingBanner, StackedCell } from "../components/kit";
+import { changedFields } from "../lib/changed-fields";
+import {
+  ListTable as DataTable,
+  NarrowRowSummary,
+  OnboardingBanner,
+  StackedCell,
+} from "../components/kit";
 import type { ListColumn } from "../components/kit";
 import { Loading, useMenuDismiss } from "../components/ui";
 import { TeamMemberModal } from "./forms";
@@ -236,7 +242,7 @@ const ACCOUNTING_REPORTS: ReportCardItem[] = [
 // 1. ACCOUNTING HUB PAGE
 // ============================================================================
 
-const STARRED_REPORTS_KEY = "freshbos:starred-accounting-reports";
+const STARRED_REPORTS_KEY = "bosbooks:starred-accounting-reports";
 const LEGACY_STARRED_REPORTS_KEY = "fb:starred-accounting-reports";
 
 export function AccountingPage() {
@@ -955,6 +961,9 @@ export function JournalEntriesPage() {
   const entryDate = entryDateSel || today;
   const entryCurrency = entryCurrencySel || profile.currency;
 
+  /** The entry's fields as it was opened: only what changed is saved over it. */
+  const [openedEntry, setOpenedEntry] = useState<Record<string, unknown> | null>(null);
+
   const openNewEntry = () => {
     setEditingEntryId(null);
     setEntryName("");
@@ -994,6 +1003,13 @@ export function JournalEntriesPage() {
     }));
     while (draft.length < 2) draft.push(emptyLine());
     setDraftLines(draft);
+    setOpenedEntry({
+      name: String(entry.name ?? entry.title ?? "").trim(),
+      userEnteredDate: String(entry.userEnteredDate ?? ""),
+      currencyCode: String(entry.currencyCode ?? ""),
+      description: String(entry.description ?? ""),
+      draft,
+    });
     setShowNewModal(true);
   };
 
@@ -1124,9 +1140,16 @@ export function JournalEntriesPage() {
     };
     try {
       // Editing saves the entry in place: it keeps its number (as in FreshBooks).
-      if (editingEntryId)
-        await updateManualEntry.mutateAsync({ sourceId: editingEntryId, body: entry });
-      else await createManualEntry.mutateAsync(entry);
+      if (editingEntryId) {
+        const { draft, ...opened } = openedEntry ?? {};
+        const { lines: _, ...header } = entry;
+        const changes = changedFields(opened, header);
+        const sendLines = JSON.stringify(draft) !== JSON.stringify(draftLines);
+        await updateManualEntry.mutateAsync({
+          sourceId: editingEntryId,
+          body: { ...changes, ...(sendLines ? { lines } : {}) },
+        });
+      } else await createManualEntry.mutateAsync(entry);
     } catch (err) {
       toast(apiErrorMessage(err, "Could not save the journal entry"), "error");
       return;
@@ -1145,7 +1168,16 @@ export function JournalEntriesPage() {
       sortable: true,
       sortValue: (r) => r.date,
       render: (r) => (
-        <span style={{ whiteSpace: "nowrap", fontWeight: 500 }}>{formatDate(r.date)}</span>
+        <>
+          <span style={{ whiteSpace: "nowrap", fontWeight: 500 }}>{formatDate(r.date)}</span>
+          <NarrowRowSummary>
+            <span>
+              {r.debit > 0
+                ? `Debit ${money(r.debit, r.currency)}`
+                : `Credit ${money(r.credit, r.currency)}`}
+            </span>
+          </NarrowRowSummary>
+        </>
       ),
     },
     {

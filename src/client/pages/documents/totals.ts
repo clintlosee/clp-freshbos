@@ -3,12 +3,14 @@
 import { fromMinor, toMinor } from "../../../shared/business";
 import { computeDocumentMath, lineCompounding } from "../../../shared/document-math";
 import { lineAmountMinor, moneyScale } from "../../../shared/money";
-import { isLateFeeLine } from "../../../shared/late-payments";
+import { isDiscountableLine, isLateFeeLine } from "../../../shared/late-payments";
 
 export type TotalsLine = {
   /** A late fee line (marked, or an imported "Late Fee") is left out of the invoice discount, as on the server. */
   name?: string | null;
   lateFee?: boolean;
+  /** An imported invoice's difference line: left out of the discount too. */
+  importAdjustment?: boolean;
   rate: number | string;
   qty: number | string;
   taxName1?: string | null;
@@ -72,11 +74,16 @@ export function computeDocumentTotals(
      * compounds when it says so (`compoundedTax`, as stored).
      */
     isCompound?: (taxName: string) => boolean;
+    /** A credit reverses the invoice's taxes even if their settings have since changed. */
+    keepStoredCompounding?: boolean;
+    /** Each tax is rounded once on the document, as some imported invoices' are (isTaxRoundedOnce). */
+    taxRoundedOnce?: boolean;
   } = {},
 ): DocumentTotals {
   // Each line in the order its taxes are charged: a compound tax goes second, on top of the first.
   const ordered = lines.map((l) => {
-    if (!opts.isCompound) return { ...l, compounded: Boolean(l.compoundedTax) };
+    if (!opts.isCompound || (opts.keepStoredCompounding && l.compoundedTax != null))
+      return { ...l, compounded: Boolean(l.compoundedTax) };
     const { swap, compounded } = lineCompounding(l, opts.isCompound);
     return swap
       ? {
@@ -95,13 +102,16 @@ export function computeDocumentTotals(
       unitCost: n(l.rate),
       taxRate1: l.taxName1 ? n(l.taxPercent1) : 0,
       taxRate2: l.taxName2 ? n(l.taxPercent2) : 0,
+      taxName1: l.taxName1,
+      taxName2: l.taxName2,
       compoundedTax: l.compounded,
-      discountable: !isLateFeeLine(l),
+      discountable: isDiscountableLine(l),
     })),
     {
       discountPercent: n(opts.discountPercent),
       discountAmount: n(opts.discountAmount),
       currency: opts.currency,
+      taxRoundedOnce: opts.taxRoundedOnce,
     },
   );
 
@@ -179,12 +189,13 @@ export function storedDocumentTotals(
   taxNumbers?: Record<string, string | undefined>,
 ): Pick<DocumentTotals, "subtotal" | "discountAmount" | "taxes" | "taxTotal" | "total"> {
   const taxMap = new Map<string, { name: string; percent: number; minor: number }>();
-  const add = (name: unknown, rate: unknown, amount: unknown) => {
+  const add = (rawName: unknown, rate: unknown, amount: unknown) => {
     const minor = toMinor(money(amount), 3);
-    if (!name || !minor) return;
+    if (!minor) return;
+    const name = String(rawName ?? "").trim() || "Tax";
     const pct = n(rate);
-    const key = `${String(name)}:${pct}`;
-    const cur = taxMap.get(key) ?? { name: String(name), percent: pct, minor: 0 };
+    const key = `${name}:${pct}`;
+    const cur = taxMap.get(key) ?? { name, percent: pct, minor: 0 };
     cur.minor += minor;
     taxMap.set(key, cur);
   };
