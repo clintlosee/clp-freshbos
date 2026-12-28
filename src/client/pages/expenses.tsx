@@ -1901,7 +1901,6 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         }
         rows={filteredRows}
         columns={columns}
-        defaultSortKey="date"
         rowKey={(e) => expId(e)}
         server={{
           total: pageData?.total ?? 0,
