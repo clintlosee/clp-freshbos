@@ -11,7 +11,7 @@ import {
 } from "../banking/ledger-account";
 import { copyProjectTeam, takeDuplicateOf } from "./project-duplicate";
 import { invalidDateMessage, isRealIsoDate, isRealIsoDay } from "../../shared/iso-date";
-import { moneyAmountProblem, parseMinor, storedMoney } from "../../shared/money";
+import { moneyAmountProblem, moneyDecimals, parseMinor, storedMoney } from "../../shared/money";
 import {
   CLIENT_REQUEST_ID_KEY,
   EXPECTED_VERSION_KEY,
@@ -27,8 +27,11 @@ import {
   businessResources,
   clients,
   expenseCategories,
+  invoiceLines,
+  invoices,
   timeEntries,
 } from "../../db/schema";
+import { ACTIVE_TIMER_WHERE_SQL } from "../../db/idle-read-indexes";
 import type { DatabaseClient } from "../../db/client";
 import {
   assertInvoiceTakesPayments,
@@ -74,6 +77,8 @@ import { canSeeProject } from "../services/record-scope";
 import type { ListPageScope, ResourceLookupOptions, ResourceName } from "../repositories/resources";
 import {
   assertBankTransactionUnlocked,
+  isBankTransactionLocked,
+  reconciledLockError,
   forgetBankTransaction,
   removeBankMatch,
 } from "../repositories/reconciliation-lock";
@@ -98,6 +103,8 @@ import {
 } from "../services/auth-service";
 import { generateNow, resumeClientTemplates, resumeTemplateSchedule } from "../recurring/recurring";
 import { getStripeCheckoutConfig } from "./public-shared";
+import { closeOtherPayments } from "./virtual-terminal";
+import { oneAtATime } from "../payments/charge-lock";
 import { sendReminderNow } from "../reminders/reminders";
 import {
   generateRetainerInvoice,
@@ -253,6 +260,17 @@ function assertNewServiceAllowed(ctx: OpContext, body: Record<string, unknown>):
       403,
       "Setting a service's rate, taxes or billing needs Items & Services or Create Invoices",
     );
+}
+
+/** An item's or service's income account is a posting rule too (see the expense categories below). */
+function assertIncomeAccountAllowed(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+  existing?: Record<string, unknown>,
+): void {
+  const sent = body.accountSourceId !== undefined ? body.accountSourceId : body.account_source_id;
+  if (sent !== undefined && (stringOrNull(sent) || null) !== (existing?.accountSourceId ?? null))
+    requirePermission(ctx, "POST", "/api/resources/journalEntryAccounts");
 }
 
 /**
@@ -674,6 +692,14 @@ function createBankTransaction(
   const matchedExpenseSourceId = stringOrNull(
     body.matchedExpenseSourceId ?? body.matched_expense_source_id,
   );
+  // The same line sent again is the saved one; a different line needs its own ID.
+  const saved = getResource(ctx.db, "bankTransactions", sourceId);
+  if (saved) {
+    const same = { bankConnectionSourceId, date, amount, currencyCode };
+    if (Object.entries(same).some(([key, value]) => saved[key as keyof typeof saved] !== value))
+      throw new OpError(409, `A different bank transaction already has the ID ${sourceId}`);
+    return saved;
+  }
   if (matchedExpenseSourceId) assertExpenseUnmatched(ctx.db, matchedExpenseSourceId, sourceId);
   // In an account with its own ledger account a match posts on the transaction's date.
   if (matchedExpenseSourceId) assertBankMatchUnlocked(ctx.db, { bankConnectionSourceId, date });
@@ -1170,7 +1196,7 @@ function assertRecurringAutoBillAllowed(
     throw new OpError(403, billingError);
 }
 
-async function createResource(
+export async function createResource(
   ctx: OpContext,
   input: z.infer<typeof CreateResourceInput>,
   saveMoneyReceipt?: (result: unknown) => void,
@@ -1180,6 +1206,7 @@ async function createResource(
   if (resource === "expenses") assertReceiptAllowed(ctx, body);
   if (resource === "services") assertNewServiceAllowed(ctx, body);
   if (resource === "expenseCategories") assertExpenseCategoryPostingAllowed(ctx, body);
+  if (resource === "items" || resource === "services") assertIncomeAccountAllowed(ctx, body);
   const sendClientInvite = resource === "projects" && takeSendClientInvite(body, ctx);
   // Duplicate Project (#615): the copy keeps the source's settings, team and team rates.
   const duplicateOf = resource === "projects" ? takeDuplicateOf(ctx, body) : null;
@@ -1357,6 +1384,73 @@ function assertExpenseUnmatched(db: DatabaseClient, expenseSourceId: string, txS
     throw new OpError(409, "That expense is already matched to another bank transaction");
 }
 
+/**
+ * Before an invoice moves to another client: a card form or Stripe page still open for the current one
+ * is closed, so their payment, and a card they asked to save, can't end up with the other client.
+ * Refused when someone else saved the invoice while Stripe was answering.
+ */
+async function closeBeforeMove(ctx: OpContext, sourceId: string, clientSourceId: string | null) {
+  const stripe = getStripeCheckoutConfig(ctx.services);
+  if (!stripe) return;
+  const load = () => ctx.db.select().from(invoices).where(eq(invoices.sourceId, sourceId)).get();
+  // The payment that is closed is noted in rawJson. updatedAt has no parts of a second, so the lines
+  // are compared themselves.
+  const version = () =>
+    recordVersion({
+      ...load(),
+      rawJson: null,
+      lines: ctx.db
+        .select()
+        .from(invoiceLines)
+        .where(eq(invoiceLines.invoiceSourceId, sourceId))
+        .orderBy(invoiceLines.id)
+        .all(),
+    });
+  const read = load();
+  if (!read || read.clientSourceId === clientSourceId) return;
+  const before = version();
+  await oneAtATime(ctx.db, sourceId, async () => {
+    const inv = load();
+    if (inv) await closeOtherPayments(ctx, stripe, inv);
+    // Compared with what this save was checked against, before it waited for its turn.
+    if (version() !== before)
+      throw new OpError(409, editConflictMessage("invoices"), { conflict: true });
+  });
+}
+
+/** The fields a reconciled bank line may still change: its words, not its money (#1523). */
+const RECONCILED_LINE_EDITABLE = new Set(["merchant", "description", "notes"]);
+
+/**
+ * Refuses an update to a reconciled bank line that changes anything but its merchant or description:
+ * its amount, date, currency, account, status or match stay as the reconciliation counted them.
+ */
+function assertOnlyLabelsChange(
+  db: DatabaseClient,
+  body: Record<string, unknown>,
+  existing: Record<string, unknown>,
+) {
+  const base = getBusinessProfile(db).currency.toUpperCase();
+  const currencyOf = (v: unknown) => (stringOrNull(v) || base).toUpperCase();
+  const decimals = moneyDecimals(currencyOf(existing.currencyCode));
+  const same: Record<string, (v: unknown) => boolean> = {
+    amount: (v) =>
+      v === undefined ||
+      parseMinor(String(v), decimals) === parseMinor(stringOrNull(existing.amount), decimals),
+    date: (v) => v === undefined || String(v).slice(0, 10) === String(existing.date).slice(0, 10),
+    currencyCode: (v) => v === undefined || currencyOf(v) === currencyOf(existing.currencyCode),
+    currency_code: (v) => v === undefined || currencyOf(v) === currencyOf(existing.currencyCode),
+    status: (v) => v === undefined || v === existing.status,
+    matchedExpenseSourceId: (v) =>
+      v === undefined || stringOrNull(v) === stringOrNull(existing.matchedExpenseSourceId),
+  };
+  for (const [key, value] of Object.entries(body)) {
+    if (RECONCILED_LINE_EDITABLE.has(key) || value === undefined) continue;
+    const check = same[key];
+    if (check ? !check(value) : value !== existing[key]) throw reconciledLockError();
+  }
+}
+
 async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResourceInput>) {
   const { db } = ctx;
   const resource = writableResource(ctx, "PUT", input);
@@ -1375,6 +1469,8 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
   if (resource === "expenses") assertReceiptAllowed(ctx, body);
   if (resource === "expenseCategories")
     assertExpenseCategoryPostingAllowed(ctx, body, existing as Record<string, unknown>);
+  if (resource === "items" || resource === "services")
+    assertIncomeAccountAllowed(ctx, body, existing as Record<string, unknown>);
   assertClientExists(db, resource, body, existing as Record<string, unknown>);
   if (resource === "projects") checkProjectManager(ctx, body, existing as Record<string, unknown>);
   const projectServiceList = resource === "projects" ? takeProjectServiceIds(ctx, body) : null;
@@ -1406,7 +1502,10 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
     clientIdOf(body) !== stringOrNull(existingRecord.clientSourceId)
   )
     assertClientBillable(db, body, resource);
-  if (resource === "invoices") assertInvoiceWritable(existingRecord, input.body);
+  if (resource === "invoices") {
+    assertInvoiceWritable(existingRecord, input.body);
+    if (clientIdOf(body) !== null) await closeBeforeMove(ctx, sourceId, clientIdOf(body));
+  }
   if (resource === "payments") assertPaymentNotDeleted(existingRecord, input.body);
   const currentRaw = isRecord(existingRecord.rawJson) ? existingRecord.rawJson : {};
 
@@ -1525,7 +1624,10 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
   }
 
   if (resource === "bankTransactions") {
-    assertBankTransactionUnlocked(db, sourceId);
+    // In a completed reconciliation only the merchant and description may change (#1523); the
+    // category, split or transfer change through …/reclassify.
+    if (isBankTransactionLocked(db, sourceId))
+      assertOnlyLabelsChange(db, body, existingRecord as Record<string, unknown>);
     for (const account of [body.bankConnectionSourceId, body.bank_connection_source_id]) {
       if (account !== undefined && stringOrNull(account) !== existingRecord.bankConnectionSourceId)
         throw new OpError(
@@ -1556,7 +1658,9 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
     );
     if (settingNewExpenseMatch) assertExpenseUnmatched(db, newExpenseMatch!, sourceId);
     const currencyCode =
-      stringOrNull(body.currencyCode ?? existingRecord.currencyCode)?.toUpperCase() ?? null;
+      stringOrNull(
+        body.currencyCode ?? body.currency_code ?? existingRecord.currencyCode,
+      )?.toUpperCase() ?? null;
     // Reconciliation treats an imported line without a code as the business currency.
     const baseCurrency = getBusinessProfile(db).currency.toUpperCase();
     const effectiveCurrency = currencyCode || baseCurrency;
@@ -1605,7 +1709,15 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
         .where(eq(bankTransactions.sourceId, sourceId))
         .run();
     });
-    return { ok: true as const, data: getResource(db, "bankTransactions", sourceId) };
+    const updatedLine = getResource(db, "bankTransactions", sourceId);
+    ctx.services.recordEvent("bankTransactions.update", "local-api", {
+      userSourceId: ctx.session?.userSourceId ?? null,
+      resource,
+      sourceId,
+      fields: Object.keys(body),
+      ...(isRecord(updatedLine) ? { changes: diffValues(existingRecord, updatedLine) } : {}),
+    });
+    return { ok: true as const, data: updatedLine };
   }
 
   if (isTypedResource(resource)) {
@@ -1864,7 +1976,7 @@ export const ACTION_RESOURCES: Record<string, readonly string[]> = {
   // Documents the app emails, as POST /api/emails/send does for them.
   send_by_email: ["invoices", "estimates", "creditNotes"],
   share_link: ["invoices", "estimates"],
-  mark_sent: ["invoices", "estimates"],
+  mark_sent: ["invoices", "estimates", "creditNotes"],
   accept: ["estimates"],
   decline: ["estimates"],
   convert_to_invoice: ["estimates"],
@@ -1885,6 +1997,7 @@ export const ACTION_RESOURCES: Record<string, readonly string[]> = {
   generate_now: ["recurringProfiles"],
   invoice_excess: ["retainers"],
   mark_unbilled: ["timeEntries"],
+  apply_to_retainer: ["timeEntries"],
   copy_previous_week: ["timeEntries"],
   send_reminder: ["invoices"],
   link_bill: ["billPayments"],
@@ -1925,6 +2038,7 @@ export const KNOWN_ACTIONS = new Set([
   "generate_now",
   "invoice_excess",
   "mark_unbilled",
+  "apply_to_retainer",
   // Time Tracking → Week → Copy Previous Week (src/server/repositories/time-copy.ts).
   "copy_previous_week",
   // A one-off late-payment reminder (src/server/reminders).
@@ -2101,7 +2215,8 @@ const anyAction = {
     if (
       (input.action === "mark_billed" ||
         input.action === "generate_invoice" ||
-        input.action === "mark_unbilled") &&
+        input.action === "mark_unbilled" ||
+        input.action === "apply_to_retainer") &&
       Array.isArray(body.timeEntryIds ?? body.sourceIds)
     ) {
       // Time entry ids, whichever record the action is on (a project's generate_invoice too).
@@ -2138,7 +2253,7 @@ const anyAction = {
         ctx.db
           .select()
           .from(timeEntries)
-          .where(and(eq(timeEntries.activeTimer, true), eq(timeEntries.isLogged, false)))
+          .where(sql.raw(ACTIVE_TIMER_WHERE_SQL))
           .all()
           .find((t) => !mine || !t.identitySourceId || t.identitySourceId === mine);
       if (activeTimer) {
@@ -2272,12 +2387,17 @@ const anyAction = {
         (input.action === "resolve_duplicate" &&
           Boolean(body.archive ?? body.resolution === "archive"))) &&
       Number((existing as Record<string, unknown> | undefined)?.visibilityState ?? 0) === 1;
+    // Imported credits can have a display status different from the ledger's v3Status.
+    const doc = existing as Parameters<typeof isDraftInvoice>[0];
+    const postsDraft =
+      (resource === "invoices" && isDraftInvoice(doc)) ||
+      (resource === "creditNotes" &&
+        (doc.v3Status?.toLowerCase() === "draft" || doc.status?.toLowerCase() === "draft"));
+    const creditSent = resource === "creditNotes" && input.action === "mark_sent";
     if (
-      LOCKED_PERIOD_ACTIONS.has(input.action) ||
+      (LOCKED_PERIOD_ACTIONS.has(input.action) && !(creditSent && !postsDraft)) ||
       archivesDeleted ||
-      (DRAFT_POSTING_ACTIONS.has(input.action) &&
-        resource === "invoices" &&
-        isDraftInvoice(existing as Parameters<typeof isDraftInvoice>[0]))
+      (DRAFT_POSTING_ACTIONS.has(input.action) && postsDraft)
     )
       assertTransactionUnlocked(ctx.db, resource, input.sourceId);
     // The document's attachments go with the email, like FreshBooks includes them with the PDF.

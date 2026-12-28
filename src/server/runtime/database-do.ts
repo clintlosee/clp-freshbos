@@ -38,6 +38,8 @@ import { documentAlertsPendingAt, runDocumentAlertsStep } from "../notifications
 import { recurringPendingAt, runRecurringStep } from "../recurring/recurring";
 import { dohResolver } from "../webhooks/destination";
 import { deliverWebhooks, webhooksPendingAt } from "../webhooks/webhooks";
+import { pluginsPendingAt, runPluginsStep } from "../plugins/connections";
+import { pluginRunner } from "../plugins/sandbox";
 import { offsiteBackupPendingAt, runOffsiteBackupStep } from "../offsite/run";
 import { offsiteRestorePendingAt, runOffsiteRestoreStep } from "../offsite/restore";
 import { runSecurityAlertsStep, securityAlertsPendingAt } from "../notifications/security-alerts";
@@ -98,10 +100,12 @@ import { getPayPalConfig, getStripeCheckoutConfig, getStripeConfig } from "../op
 import { runFeeExpensesStep } from "../payments/fee-expenses";
 import { runStripeCurrenciesStep, stripeCurrenciesPendingAt } from "../payments/stripe-currencies";
 import { paypalReconcilePendingAt, runPayPalReconcileStep } from "../ops/paypal";
+import { refundsPendingAt, runRefundStep } from "../ops/payment-refunds";
 import {
   runSavedChargeReconcileStep,
   savedChargesPendingAt,
 } from "../payments/saved-charge-reconcile";
+import { runTypedChargeStep, typedChargesPendingAt } from "../payments/virtual-terminal";
 import { prepareSetupCode } from "../ops/setup";
 import { ingestReceiptEmail } from "../receipts/inbox";
 import type { InboundReceiptEmail, IngestResult } from "../receipts/types";
@@ -238,8 +242,8 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
           return;
         }
         await createUpdateRestorePoint(this.sqlite, APP_VERSION);
+        ensureWorkerSchema(this.sqlite);
       }
-      ensureWorkerSchema(this.sqlite);
       // Every migration ran: the update is done. Recovery never offers its restore point for a
       // later start-up failure, which isn't the update's.
       markUpdateCompleted(this.sqlite);
@@ -307,6 +311,7 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       ),
       env: businessRuntimeEnv(this.config.runtimeEnv, this.doName === PRIMARY_DO_NAME),
       scheduleAlarm: (atMs) => this.scheduleAlarm(atMs),
+      runPlugin: pluginRunner((this.env as { LOADER?: WorkerLoader }).LOADER),
       defer: (task) => this.ctx.waitUntil(this.demoWork(task)),
       directory: this.directory(),
       businessDoName: this.doName,
@@ -334,6 +339,7 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     pending = earliest(pending, documentAlertsPendingAt({ db: this.db, sqlite }));
     pending = earliest(pending, this.offsiteRestoreAt());
     pending = earliest(pending, this.offsiteBackupAt());
+    pending = earliest(pending, pluginsPendingAt(this.services));
     pending = earliest(
       pending,
       securityAlertsPendingAt({ db: this.db, sqlite }, this.config.runtimeEnv.vars),
@@ -631,10 +637,13 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         getStripeCheckoutConfig(this.services)
           ? earliest(
               earliest(checkoutReconcilePendingAt(this.db), cardSetupPendingAt(this.db)),
-              savedChargesPendingAt(this.db),
+              earliest(savedChargesPendingAt(this.db), typedChargesPendingAt(this.db)),
             )
           : null,
-        getPayPalConfig(this.services) ? paypalReconcilePendingAt(this.db) : null,
+        earliest(
+          getPayPalConfig(this.services) ? paypalReconcilePendingAt(this.db) : null,
+          refundsPendingAt(this.db),
+        ),
       );
     } catch {
       return null;
@@ -735,7 +744,7 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       hosts: freshbooksHosts(this.config.runtimeEnv),
       // Imported invoices already took their stock in FreshBooks: record it without changing counts.
       onCompleted: () => baselineAllInventory(this.db),
-      onRecordsDeleted: (endpointId, records) =>
+      refreshBalances: (endpointId, records) =>
         refreshAfterFreshBooksDeletions(this.db, endpointId, records),
       db: this.db,
     });
@@ -800,6 +809,13 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       services: this.services,
       stripe: getStripeCheckoutConfig(this.services),
     });
+    // Typed cards the browser never told BosBooks about, whose webhook never came. Never throws.
+    const typedChargesAt = await runTypedChargeStep({
+      db: this.db,
+      sqlite: this.sqlite!,
+      recordEvent: this.services.recordEvent,
+      stripe: getStripeCheckoutConfig(this.services),
+    });
     // After recurring invoices, so an invoice issued today is looked at too.
     let remindersAt: number | null = null;
     try {
@@ -840,6 +856,12 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       sqlite: this.sqlite!,
       services: this.services,
       stripe: getStripeCheckoutConfig(this.services),
+    });
+    // Refunds whose answer was lost and whose webhook never came. Never throws.
+    const refundsAt = await runRefundStep({
+      db: this.db,
+      env: this.services.env,
+      services: this.services,
     });
     // Stripe's processing fee on recent payments recorded without one (#447). Never throws.
     const stripeFeesAt = await runStripeFeeStep({
@@ -929,6 +951,8 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         set: (value) => this.services.directory.setSecurityAlertsCache(value),
       },
     });
+    // Plugins (#1017): the hourly sync of whichever connection is due first. Never throws.
+    const pluginsAt = await runPluginsStep(this.services);
     // Last, so emails queued by the steps above (a recurring invoice sent) go out in this run.
     const emailsAt = await deliverNotificationEmails({ db: this.db, sqlite: this.sqlite! });
     const pushesAt = await deliverPushNotifications({
@@ -951,14 +975,14 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       earliest(
         earliest(earliest(recurringAt, recurringExpensesAt), earliest(remindersAt, notifyAt)),
         earliest(
-          earliest(retriesAt, savedChargesAt),
+          earliest(earliest(retriesAt, savedChargesAt), earliest(typedChargesAt, refundsAt)),
           earliest(earliest(checkoutsAt, cardSetupsAt), paypalAt),
         ),
       ),
     );
     const nextWithFees = earliest(
       earliest(earliest(next, earliest(stripeFeesAt, feeExpensesAt)), alertsAt),
-      earliest(earliest(offsiteRestoreAt, offsiteAt), securityAt),
+      earliest(earliest(offsiteRestoreAt, offsiteAt), earliest(securityAt, pluginsAt)),
     );
     if (nextWithFees !== null) await this.scheduleAlarm(nextWithFees);
   }

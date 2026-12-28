@@ -1,14 +1,15 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useEstimateWording } from "../lib/estimate-wording";
-import type { ChangeEvent } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useOpenNewParam } from "../lib/new-document-search";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
   ChevronDown,
+  CircleDollarSign,
   Download,
-  FileSpreadsheet,
+  FolderPlus,
+  Landmark,
   Plus,
   RotateCcw,
   Send,
@@ -26,6 +27,7 @@ import {
 } from "../lib/api";
 import { ConfirmAuthModal } from "../components/confirm-auth-modal";
 import type { GenericRow, Raw } from "../lib/api";
+import { useCanRequest } from "../lib/can";
 import { changedFields } from "../lib/changed-fields";
 import { useClientSearch, useClientsByIds } from "../lib/client-picker";
 import { useDebouncedValue } from "../lib/use-debounced-value";
@@ -47,14 +49,18 @@ import {
 } from "../components/kit";
 import type { BulkAction, ListColumn } from "../components/kit";
 import { useToast } from "../components/toast";
-import { exportCsv, parseCsvRecords, readFileText } from "../lib/csv";
-import { planItemImport, unknownItemCsvHeaders } from "../lib/item-csv";
-import type { ImportedItem } from "../lib/item-csv";
-import { defaultCurrency, defaultLocale, initials, money } from "../lib/format";
+import { exportCsv } from "../lib/csv";
+import { defaultCurrency, defaultLocale, initials, money, unitPrice } from "../lib/format";
 import { useBusinessProfile } from "../lib/business";
+import { useIncomeAccountOptions } from "./reporting/chart-of-accounts";
 import { useSession } from "../lib/session";
 import { fromMinor, toMinor } from "../../shared/business";
-import { hourlyRateProblem, parseLocalizedAmount, storedMoney } from "../../shared/money";
+import {
+  hourlyRateProblem,
+  parseLocalizedAmount,
+  storedItemRate,
+  storedMoney,
+} from "../../shared/money";
 import { permissionOverrides, ROLE_DEFINITIONS } from "../../shared/roles";
 import type { RoleName } from "../../shared/roles";
 import { DEFAULT_CLIENT_ACCESS, normalizeClientAccess } from "../../shared/client-access";
@@ -69,6 +75,7 @@ import {
   CreateTaxModal,
   useInlineCreateTax,
 } from "../components/kit/paper-editor-modals";
+import { ImportItemsWindow } from "./csv-imports";
 export { SettingsPage } from "./settings";
 export { BankingPage } from "./misc/banking";
 export { AppsPage } from "./misc/apps";
@@ -170,12 +177,18 @@ type ItemRecord = GenericRow & {
   unitCostCurrencyCode?: string | null;
   tax1SourceId?: string | null;
   tax2SourceId?: string | null;
+  /** The income account its new invoice lines post to; null is the default, Sales. */
+  accountSourceId?: string | null;
   visibilityState?: number | null;
 };
 
 type ServiceRecord = GenericRow & {
   name?: string | null;
   billable?: boolean | number | null;
+  /** New projects start with it (the same list as Settings → Time Tracking → Project Services). */
+  addToProjects?: boolean;
+  /** The income account its new invoice lines post to; null is the default, Sales. */
+  accountSourceId?: string | null;
   visibilityState?: number | null;
 };
 
@@ -195,6 +208,30 @@ export function ItemsPage() {
     currentCurrency?: string;
     rateSourceId?: string;
   } | null>(null);
+  /** The ticked services, and which of their settings is being changed. */
+  const [serviceBulkEdit, setServiceBulkEdit] = useState<{
+    field: keyof typeof SERVICE_BULK_EDITS;
+    rows: ServiceRecord[];
+    clear: () => void;
+  } | null>(null);
+
+  /** The ticked items or services whose income account is being changed. */
+  const [accountBulkEdit, setAccountBulkEdit] = useState<{
+    noun: "item" | "service";
+    rows: Array<{ sourceId: string; accountSourceId?: string | null }>;
+    clear: () => void;
+  } | null>(null);
+  // Empty for someone who can't see the chart of accounts: no column, field or action then.
+  const incomeAccounts = useIncomeAccountOptions();
+  const incomeAccountName = (id: string | null | undefined) => {
+    const label = incomeAccounts.find((o) => o.value === (id ?? ""))?.label ?? "";
+    return (/^Default \((.*)\)$/.exec(label)?.[1] ?? label).trim();
+  };
+
+  // A copy keeps the account for someone who may set one, also while the chart is still loading.
+  const maySetAccount = useCanRequest()("POST", "/api/resources/journalEntryAccounts");
+  const copiedAccount = (row: { accountSourceId?: string | null }) =>
+    maySetAccount ? { accountSourceId: row.accountSourceId ?? null } : {};
 
   // Archived and deleted rows too: the Archived / Deleted views filter them here.
   const itemsQuery = useResourceList<ItemRecord>("items", undefined, {
@@ -212,6 +249,13 @@ export function ItemsPage() {
 
   const createService = useCreateResource("services");
   const updateService = useUpdateResource("services");
+  const qc = useQueryClient();
+  /** New Project and Settings read the services every new project starts with from these. */
+  const refreshProjectDefaults = () => {
+    void qc.invalidateQueries({ queryKey: ["business-profile"] });
+    // Settings initializes its form only once, so it must not open with a stale checklist.
+    qc.removeQueries({ queryKey: ["settings"], exact: true });
+  };
   const deleteService = useDeleteResource("services");
 
   // Map tax sourceId -> formatted tax label (e.g. "1" -> "VAT (20%)")
@@ -458,7 +502,8 @@ export function ItemsPage() {
         qty: info.stock === "—" ? "1" : info.stock,
         tax1: row.tax1SourceId ?? null,
         tax2: row.tax2SourceId ?? null,
-        amount: moneyString(info.rate, info.currency),
+        ...copiedAccount(row),
+        amount: storedItemRate(info.rate, info.currency),
         currencyCode: info.currency,
         vis_state: VIS_ACTIVE,
       });
@@ -511,12 +556,15 @@ export function ItemsPage() {
         title: copyName,
         description: info.description,
         billable: info.billable,
+        addToProjects: row.addToProjects,
+        ...copiedAccount(row),
         tax1: info.tax1,
         tax2: info.tax2,
         rate: moneyString(info.rate, info.currency),
         currencyCode: info.currency,
       });
       toast(`Duplicated service "${info.name}"`, "success");
+      if (row.addToProjects) refreshProjectDefaults();
     } catch (e) {
       toast(`Couldn't duplicate "${info.name}": ${errMsg(e)}`, "error");
     }
@@ -538,6 +586,20 @@ export function ItemsPage() {
     }
   };
 
+  const incomeAccountColumn = <T extends { accountSourceId?: string | null }>(): ListColumn<T>[] =>
+    incomeAccounts.length === 0
+      ? []
+      : [
+          {
+            key: "incomeAccount",
+            header: "Income Account",
+            sortable: true,
+            width: "16%",
+            sortValue: (r) => incomeAccountName(r.accountSourceId).toLowerCase(),
+            render: (r) => incomeAccountName(r.accountSourceId),
+          },
+        ];
+
   const itemColumns: ListColumn<ItemRecord>[] = [
     {
       key: "name",
@@ -558,7 +620,7 @@ export function ItemsPage() {
               </div>
             )}
             <NarrowRowSummary>
-              <span>{money(info.rate, info.currency)}</span>
+              <span>{unitPrice(info.rate, info.currency)}</span>
             </NarrowRowSummary>
           </div>
         );
@@ -579,6 +641,7 @@ export function ItemsPage() {
         );
       },
     },
+    ...incomeAccountColumn<ItemRecord>(),
     {
       key: "stock",
       header: "Current Stock",
@@ -640,7 +703,7 @@ export function ItemsPage() {
                 fontVariantNumeric: "tabular-nums",
               }}
             >
-              {money(rate, currency)}
+              {unitPrice(rate, currency)}
             </span>
             <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{currency}</span>
           </div>
@@ -654,7 +717,7 @@ export function ItemsPage() {
       key: "name",
       header: "Name",
       sortable: true,
-      width: "28%",
+      width: "26%",
       sortValue: (s) => extractService(s).name.toLowerCase(),
       render: (s) => {
         const info = extractService(s);
@@ -674,7 +737,7 @@ export function ItemsPage() {
       key: "description",
       header: "Description",
       sortable: true,
-      width: "28%",
+      width: "20%",
       sortValue: (s) => extractService(s).description.toLowerCase(),
       render: (s) => {
         const info = extractService(s);
@@ -685,11 +748,12 @@ export function ItemsPage() {
         );
       },
     },
+    ...incomeAccountColumn<ServiceRecord>(),
     {
       key: "billable",
       header: "Billable",
       sortable: true,
-      width: "14%",
+      width: "13%",
       sortValue: (s) => (extractService(s).billable ? 1 : 0),
       render: (s) => {
         const { billable } = extractService(s);
@@ -697,9 +761,17 @@ export function ItemsPage() {
       },
     },
     {
+      key: "addToProjects",
+      header: "Add to Projects",
+      sortable: true,
+      width: "14%",
+      sortValue: (s) => (s.addToProjects ? 1 : 0),
+      render: (s) => (s.addToProjects ? "Always" : <span className="faint">—</span>),
+    },
+    {
       key: "taxes",
       header: "Taxes",
-      width: "14%",
+      width: "11%",
       render: (s) => {
         const { taxesText } = extractService(s);
         return taxesText === "—" ? (
@@ -729,7 +801,9 @@ export function ItemsPage() {
             >
               {money(rate, currency)}
             </span>
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>/ hr</span>
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+              / hr
+            </span>
           </div>
         );
       },
@@ -789,11 +863,41 @@ export function ItemsPage() {
   const itemBulkActions = buildBulkActions<ItemRecord>("item", setItemVisibility, (id) =>
     deleteItem.mutateAsync(id),
   );
-  const serviceBulkActions = buildBulkActions<ServiceRecord>(
-    "service",
-    setServiceVisibility,
-    (id) => deleteService.mutateAsync(id),
-  );
+  const serviceBulkActions: BulkAction<ServiceRecord>[] = [
+    ...buildBulkActions<ServiceRecord>("service", setServiceVisibility, (id) =>
+      deleteService.mutateAsync(id),
+    ),
+  ];
+  // FreshBooks: More → Change Billable, Change Add to Projects.
+  if (statusFilter !== "deleted")
+    serviceBulkActions.unshift(
+      {
+        label: "Change Billable",
+        icon: <CircleDollarSign size={13} />,
+        onClick: (rows, clear) => setServiceBulkEdit({ field: "billable", rows, clear }),
+      },
+      {
+        label: "Change Add to Projects",
+        icon: <FolderPlus size={13} />,
+        onClick: (rows, clear) => setServiceBulkEdit({ field: "addToProjects", rows, clear }),
+      },
+    );
+
+  // FreshBooks: More → Change Income Account, on both lists.
+  if (statusFilter !== "deleted" && maySetAccount && incomeAccounts.length > 0) {
+    const change = {
+      label: "Change Income Account",
+      icon: <Landmark size={13} />,
+    };
+    itemBulkActions.unshift({
+      ...change,
+      onClick: (rows, clear) => setAccountBulkEdit({ noun: "item", rows, clear }),
+    });
+    serviceBulkActions.unshift({
+      ...change,
+      onClick: (rows, clear) => setAccountBulkEdit({ noun: "service", rows, clear }),
+    });
+  }
 
   const handleExportCsv = () => {
     if (tab === "items") {
@@ -806,7 +910,7 @@ export function ItemsPage() {
             description: info.description,
             sku: info.sku,
             current_stock: info.stock === "—" ? "" : info.stock,
-            rate: moneyString(info.rate, info.currency),
+            rate: storedItemRate(info.rate, info.currency),
             currency: info.currency,
             taxes: info.taxesText === "—" ? "" : info.taxesText,
           };
@@ -1162,42 +1266,69 @@ export function ItemsPage() {
 
       {/* Import Items CSV Modal */}
       {showImportModal && (
-        <ImportItemsCsvModal
+        <ImportItemsWindow
           existingNames={importExistingNames}
+          lookup={itemsQuery}
           onClose={() => setShowImportModal(false)}
-          onImport={async (items, duplicates, ignored) => {
-            // Every row was checked first (planItemImport); create them in order and say how far it got.
-            let imported = 0;
-            try {
-              for (const row of items) {
-                await createItem.mutateAsync({
-                  name: row.name,
-                  title: row.name,
-                  type: "item",
-                  description: row.description,
-                  sku: row.sku,
-                  ...(row.stock === null
-                    ? { trackInventory: false }
-                    : { trackInventory: true, inventory: row.stock }),
-                  amount: row.rate,
-                  unit_cost: { amount: row.rate, code: row.currency },
-                  currencyCode: row.currency,
-                  vis_state: VIS_ACTIVE,
-                });
-                imported++;
-              }
-            } catch (e) {
+        />
+      )}
+
+      {serviceBulkEdit && (
+        <ServiceBulkEditModal
+          field={serviceBulkEdit.field}
+          count={serviceBulkEdit.rows.length}
+          initial={
+            serviceBulkEdit.field === "billable"
+              ? extractService(serviceBulkEdit.rows[0]).billable
+              : Boolean(serviceBulkEdit.rows[0].addToProjects)
+          }
+          onClose={() => setServiceBulkEdit(null)}
+          onSave={async (on) => {
+            const { field, rows, clear } = serviceBulkEdit;
+            const res = await forEachRow(rows, (s) =>
+              updateService.mutateAsync({ sourceId: s.sourceId, body: { [field]: on } }),
+            );
+            if (res.ok) toast(SERVICE_BULK_EDITS[field].done(res.ok, on), "success");
+            if (res.ok && field === "addToProjects") refreshProjectDefaults();
+            if (res.failed)
               toast(
-                `Imported ${imported} of ${items.length} items, then stopped: ${errMsg(e)}. Importing the same file again skips the ones already created.`,
+                `${res.failed} service(s) couldn't be changed: ${res.firstError ?? "unknown error"}`,
                 "error",
               );
-              return;
-            }
-            toast(
-              `Imported ${imported} item${imported === 1 ? "" : "s"}${duplicates ? `; skipped ${duplicates} already in your list` : ""}${ignored.length ? `. Ignored column${ignored.length === 1 ? "" : "s"}: ${ignored.join(", ")}` : ""}`,
-              ignored.length ? "default" : "success",
+            if (res.ok) clear();
+            setServiceBulkEdit(null);
+          }}
+        />
+      )}
+
+      {accountBulkEdit && (
+        <IncomeAccountBulkEditModal
+          noun={accountBulkEdit.noun}
+          count={accountBulkEdit.rows.length}
+          initial={accountBulkEdit.rows[0].accountSourceId ?? ""}
+          options={incomeAccounts}
+          onClose={() => setAccountBulkEdit(null)}
+          onSave={async (accountSourceId) => {
+            const { noun, rows, clear } = accountBulkEdit;
+            const update = noun === "item" ? updateItem : updateService;
+            const res = await forEachRow(rows, (r) =>
+              update.mutateAsync({
+                sourceId: r.sourceId,
+                body: { accountSourceId: accountSourceId || null },
+              }),
             );
-            setShowImportModal(false);
+            if (res.ok)
+              toast(
+                `Changed the income account of ${res.ok} ${noun}(s) to ${incomeAccountName(accountSourceId)}`,
+                "success",
+              );
+            if (res.failed)
+              toast(
+                `${res.failed} ${noun}(s) couldn't be changed: ${res.firstError ?? "unknown error"}`,
+                "error",
+              );
+            if (res.ok) clear();
+            setAccountBulkEdit(null);
           }}
         />
       )}
@@ -1210,6 +1341,7 @@ export function ItemsPage() {
           initialRate={serviceModalState.currentRate}
           initialCurrency={serviceModalState.currentCurrency}
           rateSourceId={serviceModalState.rateSourceId}
+          incomeAccounts={maySetAccount ? incomeAccounts : []}
           taxOptions={(taxesQuery.data ?? []).map((t) => {
             const raw = (t.rawJson ?? {}) as Raw;
             const name = String((t as any).name ?? raw.name ?? t.title ?? t.sourceId);
@@ -1227,6 +1359,8 @@ export function ItemsPage() {
                   title: values.name,
                   description: values.description,
                   billable: values.billable,
+                  addToProjects: values.addToProjects,
+                  ...(values.accountSourceId ? { accountSourceId: values.accountSourceId } : {}),
                   tax1: values.tax1,
                   tax2: values.tax2,
                   rate,
@@ -1248,6 +1382,7 @@ export function ItemsPage() {
                 });
                 toast(`Service "${values.name}" updated`, "success");
               }
+              if (values.addToProjects !== opened.addToProjects) refreshProjectDefaults();
               setServiceModalState(null);
             } catch (e) {
               toast(`Couldn't save service: ${errMsg(e)}`, "error");
@@ -1259,12 +1394,135 @@ export function ItemsPage() {
   );
 }
 
+/** The service settings that Bulk Actions change for every ticked service. */
+const SERVICE_BULK_EDITS = {
+  billable: {
+    title: "Change Billable",
+    label: (these: string) => `Mark hours tracked against ${these} as billable to clients`,
+    note: "This applies to new time. Hours already logged don't change.",
+    done: (n: number, on: boolean) =>
+      `Marked ${n} service(s) as ${on ? "Billable" : "Non-Billable"}`,
+  },
+  addToProjects: {
+    title: "Change Add to Projects",
+    label: (these: string) => `Automatically add ${these} to all new projects`,
+    note: "This applies to new projects. Projects you already have don't change.",
+    done: (n: number, on: boolean) =>
+      on ? `New projects will start with ${n} service(s)` : `Took ${n} service(s) off new projects`,
+  },
+};
+
+function ServiceBulkEditModal({
+  field,
+  count,
+  initial,
+  onClose,
+  onSave,
+}: {
+  field: keyof typeof SERVICE_BULK_EDITS;
+  count: number;
+  initial: boolean;
+  onClose: () => void;
+  onSave: (on: boolean) => Promise<void>;
+}) {
+  const [on, setOn] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  const text = SERVICE_BULK_EDITS[field];
+  return (
+    <Modal
+      title={text.title}
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={saving}
+            onClick={() => {
+              setSaving(true);
+              void onSave(on);
+            }}
+          >
+            {saving ? "Saving…" : `Update ${count} ${count === 1 ? "Service" : "Services"}`}
+          </button>
+        </>
+      }
+    >
+      <Toggle
+        checked={on}
+        onChange={setOn}
+        label={text.label(count === 1 ? "this service" : "these services")}
+      />
+      <p className="muted" style={{ marginBottom: 0 }}>
+        {text.note}
+      </p>
+    </Modal>
+  );
+}
+
+/** Bulk Actions → Change Income Account, for items and services. */
+function IncomeAccountBulkEditModal({
+  noun,
+  count,
+  initial,
+  options,
+  onClose,
+  onSave,
+}: {
+  noun: "item" | "service";
+  count: number;
+  initial: string;
+  options: Option[];
+  onClose: () => void;
+  onSave: (accountSourceId: string) => Promise<void>;
+}) {
+  const [value, setValue] = useState(initial);
+  const [saving, setSaving] = useState(false);
+  const label = noun === "item" ? "Item" : "Service";
+  return (
+    <Modal
+      title="Change Income Account"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={saving}
+            onClick={() => {
+              setSaving(true);
+              void onSave(value);
+            }}
+          >
+            {saving ? "Saving…" : `Update ${count} ${count === 1 ? label : `${label}s`}`}
+          </button>
+        </>
+      }
+    >
+      <Field label="Income Account">
+        <Select value={value} options={options} onChange={setValue} />
+      </Field>
+      <p className="muted" style={{ marginBottom: 0 }}>
+        This applies to new invoice lines. Invoices you already have don't change.
+      </p>
+    </Modal>
+  );
+}
+
 type ServiceValues = {
   name: string;
   description: string;
   rate: string;
   currency: string;
   billable: boolean;
+  addToProjects: boolean;
+  accountSourceId: string;
   tax1: string;
   tax2: string;
 };
@@ -1275,6 +1533,7 @@ function ServiceFormModal({
   initialRate = "0.00",
   initialCurrency = defaultCurrency(),
   taxOptions,
+  incomeAccounts,
   onClose,
   onSave,
 }: {
@@ -1284,6 +1543,7 @@ function ServiceFormModal({
   initialCurrency?: string;
   rateSourceId?: string;
   taxOptions: Option[];
+  incomeAccounts: Option[];
   onClose: () => void;
   onSave: (values: ServiceValues, opened: ServiceValues) => Promise<void>;
 }) {
@@ -1302,6 +1562,8 @@ function ServiceFormModal({
         ? Boolean(raw.billable)
         : true,
   );
+  const [addToProjects, setAddToProjects] = useState(Boolean(service?.addToProjects));
+  const [accountSourceId, setAccountSourceId] = useState(service?.accountSourceId ?? "");
   const initialTax1 = String((service as any)?.tax1 ?? raw.tax1 ?? "");
   const initialTax2 = String((service as any)?.tax2 ?? raw.tax2 ?? "");
   const [tax1, setTax1] = useState(initialTax1 && initialTax1 !== "0" ? initialTax1 : "");
@@ -1325,6 +1587,8 @@ function ServiceFormModal({
     rate: rate || "0.00",
     currency,
     billable,
+    addToProjects,
+    accountSourceId,
     tax1,
     tax2,
   };
@@ -1416,11 +1680,27 @@ function ServiceFormModal({
               }}
             />
           </Field>
+          {incomeAccounts.length > 0 && (
+            <Field label="Income Account" full>
+              <Select
+                value={accountSourceId}
+                options={incomeAccounts}
+                onChange={setAccountSourceId}
+              />
+            </Field>
+          )}
           <Field label="Billable Service" full>
             <Toggle
               checked={billable}
               onChange={setBillable}
               label="Mark hours tracked against this service as billable to clients"
+            />
+          </Field>
+          <Field label="Add to Projects" full>
+            <Toggle
+              checked={addToProjects}
+              onChange={setAddToProjects}
+              label="Automatically add this service to all new projects"
             />
           </Field>
         </div>
@@ -1437,202 +1717,6 @@ function ServiceFormModal({
         />
       ) : null}
     </>
-  );
-}
-
-function ImportItemsCsvModal({
-  existingNames,
-  onClose,
-  onImport,
-}: {
-  existingNames: string[];
-  onClose: () => void;
-  onImport: (items: ImportedItem[], duplicates: number, ignored: string[]) => Promise<void>;
-}) {
-  const toast = useToast();
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const [csvText, setCsvText] = useState("");
-  const [importing, setImporting] = useState(false);
-
-  // Read by header names with the shared CSV parser, and check every row before anything is created (#685).
-  const parsed = useMemo(() => {
-    if (!csvText.trim()) return { items: [], problems: [], duplicates: 0, ignored: [] as string[] };
-    try {
-      const { rows, lines } = parseCsvRecords(csvText);
-      return {
-        ...planItemImport(rows, {
-          lines,
-          existingNames,
-          defaultCurrency: defaultCurrency(),
-          locale: defaultLocale(),
-        }),
-        ignored: unknownItemCsvHeaders(Object.keys(rows[0] ?? {})),
-      };
-    } catch (e) {
-      return { items: [], problems: [errMsg(e)], duplicates: 0, ignored: [] as string[] };
-    }
-  }, [csvText, existingNames]);
-  const parsedRows = parsed.items;
-  const blocked = parsed.problems.length > 0;
-
-  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    try {
-      setCsvText(await readFileText(file));
-    } catch (err) {
-      toast(`Couldn't read "${file.name}": ${errMsg(err)}`, "error");
-    }
-  };
-
-  return (
-    <Modal
-      title="Import Items from CSV"
-      onClose={onClose}
-      footer={
-        <>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn primary"
-            disabled={importing || blocked || parsedRows.length === 0}
-            onClick={async () => {
-              setImporting(true);
-              try {
-                await onImport(parsedRows, parsed.duplicates, parsed.ignored);
-              } finally {
-                setImporting(false);
-              }
-            }}
-          >
-            {importing ? "Importing…" : `Import ${parsedRows.length} Item(s)`}
-          </button>
-        </>
-      }
-    >
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "12px 14px",
-            background: "var(--surface-subtle)",
-            border: "1px dashed var(--control-border)",
-            borderRadius: 8,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <FileSpreadsheet size={20} style={{ color: "var(--accent)" }} />
-            <div>
-              <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                Upload a CSV file or edit rows below
-              </div>
-              <div className="muted" style={{ fontSize: 12 }}>
-                Columns: Name, Description, SKU, Stock, Rate, Currency
-              </div>
-            </div>
-          </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".csv,text/csv"
-            style={{ display: "none" }}
-            onChange={handleFileChange}
-          />
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className="btn sm ghost"
-              onClick={() => {
-                const blob = new Blob([`Name,Description,SKU,Stock,Rate,Currency\n`], {
-                  type: "text/csv",
-                });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = "bosbooks-items-template.csv";
-                a.click();
-                URL.revokeObjectURL(url);
-              }}
-            >
-              <Download size={14} /> Template
-            </button>
-            <button type="button" className="btn sm" onClick={() => fileInputRef.current?.click()}>
-              <Upload size={14} /> Choose CSV File
-            </button>
-          </div>
-        </div>
-
-        <Field label="CSV Content" full>
-          <textarea
-            className="input"
-            style={{ minHeight: 110, fontFamily: "monospace", fontSize: 12.5, padding: 10 }}
-            value={csvText}
-            onChange={(e) => setCsvText(e.target.value)}
-            placeholder={`Name,Description,SKU,Stock,Rate,Currency\n"Sample Service","Example description",SKU-001,10,100.00,${defaultCurrency()}`}
-          />
-        </Field>
-
-        {blocked && (
-          <div role="alert" style={{ fontSize: 12.5, color: "var(--danger)" }}>
-            <strong>
-              Fix {parsed.problems.length} problem{parsed.problems.length === 1 ? "" : "s"} in the
-              CSV; nothing will be imported until every row is valid.
-            </strong>
-            <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
-              {parsed.problems.slice(0, 20).map((p) => (
-                <li key={p}>{p}</li>
-              ))}
-              {parsed.problems.length > 20 && <li>…and {parsed.problems.length - 20} more</li>}
-            </ul>
-          </div>
-        )}
-        {!blocked && (parsed.duplicates > 0 || parsed.ignored.length > 0) && (
-          <div className="muted" style={{ fontSize: 12.5 }}>
-            {parsed.duplicates > 0 &&
-              `${parsed.duplicates} row${parsed.duplicates === 1 ? "" : "s"} skipped: an item with that name already exists. `}
-            {parsed.ignored.length > 0 &&
-              `Ignored column${parsed.ignored.length === 1 ? "" : "s"}: ${parsed.ignored.join(", ")}.`}
-          </div>
-        )}
-
-        {!blocked && parsedRows.length > 0 && (
-          <div>
-            <div
-              style={{ fontSize: 12, fontWeight: 700, color: "var(--text-muted)", marginBottom: 6 }}
-            >
-              Preview ({parsedRows.length} item{parsedRows.length === 1 ? "" : "s"} ready to import)
-            </div>
-            <div style={{ border: "1px solid var(--border)", borderRadius: 6, overflow: "hidden" }}>
-              <table className="tbl">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>SKU</th>
-                    <th className="num">Stock</th>
-                    <th className="num">Rate</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {parsedRows.slice(0, 5).map((r, i) => (
-                    <tr key={i}>
-                      <td style={{ fontWeight: 600 }}>{r.name}</td>
-                      <td className="muted">{r.sku || "—"}</td>
-                      <td className="num">{r.stock || "—"}</td>
-                      <td className="num">{money(r.rate, r.currency)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-      </div>
-    </Modal>
   );
 }
 

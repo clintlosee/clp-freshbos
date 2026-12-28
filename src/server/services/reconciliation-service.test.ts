@@ -265,6 +265,38 @@ describe("matching bank transactions", () => {
     expect(findMatchCandidates(db, "tx-in-2").candidates.map((c) => c.sourceId)).toEqual(["pay-1"]);
   });
 
+  it("lists each candidate payment's payment method (#1519)", () => {
+    addTx("tx-dep", "2026-03-05", "-150.00");
+    addPayment("pay-cheque", "2026-03-04", "150.00");
+    addPayment("pay-none", "2026-03-03", "150.00");
+    db.update(schema.payments)
+      .set({ type: "Check" })
+      .where(eq(schema.payments.sourceId, "pay-cheque"))
+      .run();
+    db.insert(schema.otherIncomes)
+      .values({
+        sourceId: "oi-1",
+        amount: "150.00",
+        currencyCode: "USD",
+        date: "2026-03-02",
+        paymentType: "PayPal",
+        visibilityState: 0,
+        rawJson: {},
+      })
+      .run();
+
+    const { candidates } = findMatchCandidates(db, "tx-dep");
+    const byId = new Map(candidates.map((c) => [c.sourceId, c]));
+    expect(byId.get("pay-cheque")?.method).toBe("Check");
+    expect(byId.get("oi-1")?.method).toBe("PayPal");
+    // No stored method: the field is left out.
+    expect(byId.get("pay-none")).not.toHaveProperty("method");
+
+    // Match several lists it too, and its search finds records by method.
+    const several = findMatchCandidates(db, "tx-dep", { several: true, search: "paypal" });
+    expect(several.candidates.map((c) => [c.sourceId, c.method])).toEqual([["oi-1", "PayPal"]]);
+  });
+
   it("marking an imported charge as a transfer deletes the expense the import created for it", () => {
     addTx("tx-out", "2026-03-05", "80.00");
     addExpense("local-bank-1", "2026-03-05", "80.00", "tx-out");
@@ -677,7 +709,11 @@ describe("reconciling a statement period", () => {
     expectError(() => updateReconciliation(db, id, { endingBalance: "1" }), 409);
     expectError(() => deleteReconciliation(db, id), 409);
     expectError(() => unmatchBankTransaction(db, "tx-2"), 409, /completed bank reconciliation/);
-    expectError(() => matchBankTransaction(db, "tx-3", { type: "owner_equity" }), 409);
+    expectError(
+      () => matchBankTransaction(db, "tx-3", { type: "expense", sourceId: "exp-1" }),
+      409,
+      /completed bank reconciliation/,
+    );
     expectError(() => assertBankTransactionUnlocked(db, "tx-1"), 409);
     expect(isRecordReconciled(db, "payments", "pay-1")).toBe(true);
     expectError(() => deleteTypedResource(db, "expenses", "exp-1"), 409);

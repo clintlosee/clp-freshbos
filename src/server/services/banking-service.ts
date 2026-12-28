@@ -20,6 +20,7 @@ import {
   formatMinor,
   inclusiveTaxMinor,
   moneyAmountProblem,
+  moneyDecimals,
   normalizeMoney,
   parseMinor,
   storedMoney,
@@ -55,16 +56,33 @@ import { lookalikeManualExpense } from "../repositories/expense-duplicates";
 import { businessDate, getBusinessProfile, readSettings } from "../settings-store";
 import { fieldDateFormat } from "../../shared/field-date-format";
 import { isRealIsoDate } from "../../shared/iso-date";
+import { drCr } from "../../shared/csv-amount";
 import {
-  detectDecimalComma,
   DEMO_MAX_STATEMENT_ROWS,
+  isOfx,
   MAX_STATEMENT_DESCRIPTION,
+  ofxAmountSign,
+  ofxRowSays,
   MAX_STATEMENT_ROWS,
   parseCsvStatement,
-  parseMoneyCell,
   tooManyStatementRows,
-} from "./bank-statement-csv";
-import type { AmountSign, CsvStatementParse } from "./bank-statement-csv";
+} from "../../shared/bank-statement-csv";
+import type {
+  AmountSign,
+  CsvStatementParse,
+  OfxSign,
+  StatementField,
+} from "../../shared/bank-statement-csv";
+import {
+  amountFormatOf,
+  CHOOSE_DATES,
+  CHOOSE_FORMAT,
+  csvDateFormatOf,
+  readCsvAmount,
+  readCsvDate,
+} from "../../shared/csv-amount";
+import type { AmountFormat, CsvDateFormat } from "../../shared/csv-amount";
+import type { CsvColumns } from "../../shared/csv-import";
 
 export type MerchantRule = {
   merchantKey: string;
@@ -89,6 +107,8 @@ export type CategorizationResult = {
 
 export type ParsedStatementTransaction = {
   fitId: string;
+  /** The line of a CSV it starts on, or which transaction of an OFX file it is. */
+  line: number;
   date: string;
   merchant: string;
   description: string;
@@ -112,6 +132,8 @@ export type ParsedStatementTransaction = {
   /** The account has this row with money in and money out the other way around. */
   isOppositeImported?: boolean;
   matchedExpenseSourceId?: string | null;
+  /** OFX: its type or description says the other direction from the one it is read as (#1514). */
+  signDisagrees?: boolean;
 };
 
 const CATEGORIZER_ID = "expense-categorizer";
@@ -1192,88 +1214,15 @@ function slugify(value: string | null | undefined): string {
 // B. OFX / QFX / QBO & CSV Statement Parser
 // ============================================================================
 
-const MONTHS =
-  "january february march april may june july august september october november december".split(
-    " ",
-  );
-
 /** 05/06/2026: which part is the day depends on the bank. */
-const NUMERIC_DATE = /^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})$/;
-
-const withoutTime = (raw: string) => {
-  const s = raw.slice(0, MAX_DATE_TEXT).replaceAll("\r", " ").trim();
-  const idx = s.search(/[T\s]\d{1,2}:\d{2}/i);
-  return (idx >= 0 ? s.slice(0, idx) : s).trim();
-};
-
-/**
- * Whether a file writes the day first: one of its dates only reads that way (13/06/2026) and none
- * only reads the other way. When every date reads both ways, as the business writes its own dates.
- */
-function isDayFirst(db: DatabaseClient, rawDates: string[]): boolean {
-  const dates = rawDates.flatMap((raw) => {
-    const m = NUMERIC_DATE.exec(withoutTime(raw));
-    return m ? [m] : [];
-  });
-  const dayFirst = dates.some((m) => Number(m[1]) > 12);
-  const monthFirst = dates.some((m) => Number(m[3]) > 12);
-  if (dayFirst || monthFirst) return !monthFirst;
-  const { locale, dateFormat } = getBusinessProfile(db);
-  const { order } = fieldDateFormat(locale, dateFormat);
-  return order.indexOf("day") < order.indexOf("month");
-}
+const NUMERIC_DATE = /^(\d{1,2})[/-](\d{1,2})[/-](?:\d{2}|\d{4})\b/;
 
 /** `date` with day and month swapped, or null when `raw` can only be read one way. */
 function otherReading(raw: string, date: string): string | null {
-  const m = NUMERIC_DATE.exec(withoutTime(raw));
-  if (!m || m[2] === "." || Number(m[1]) > 12 || Number(m[3]) > 12) return null;
+  const m = NUMERIC_DATE.exec(raw);
+  if (!m || Number(m[1]) > 12 || Number(m[2]) > 12) return null;
   const [year, month, day] = date.split("-");
   return `${year}-${day}-${month}`;
-}
-
-function statementDate(raw: string, line: number, dayFirst = false): string {
-  const s = raw.trim();
-  function checked(year: string, month: string, day: string) {
-    const iso = `${year.length === 2 ? "20" + year : year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
-    if (isRealIsoDate(iso)) return iso;
-    return invalid();
-  }
-  function invalid(): never {
-    throw new Error(
-      `Row ${line} has an invalid date (${s || "missing"}). Fix it before importing.`,
-    );
-  }
-  // OFX may append a partial time, fractional seconds or just a timezone to the posting day.
-  const compact = s.match(/^(\d{4})(\d{2})(\d{2})(?:\d{2}){0,3}(?:\.\d+)?(?:\[[^\]]+\])?$/);
-  if (compact) return checked(compact[1], compact[2], compact[3]);
-  const date = withoutTime(s);
-  const iso = date.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-  if (iso) return checked(iso[1], iso[2], iso[3]);
-  const numeric = date.match(NUMERIC_DATE);
-  if (numeric) {
-    const [, first, sep, second, year] = numeric;
-    return dayFirst || sep === "." || Number(first) > 12
-      ? checked(year, second, first)
-      : checked(year, first, second);
-  }
-  const named = date
-    .toLowerCase()
-    .replace(/^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+/, "")
-    .replace(/\bsept\b/, "sep")
-    .match(/^([a-z]+|\d{1,4})[\s./-]+([a-z]+|\d{1,2}),?[\s./-]+(\d{1,4})$/);
-  if (named) {
-    const [, first, second, last] = named;
-    const yearFirst = /^\d{4}$/.test(first);
-    const [name, day] = /^\d/.test(first) ? [second, yearFirst ? last : first] : [first, second];
-    const month = MONTHS.findIndex((m) => m === name || m.slice(0, 3) === name);
-    const year = yearFirst ? first : last;
-    return checked(
-      year.length === 2 && Number(year) >= 50 ? "19" + year : year,
-      String(month + 1),
-      day,
-    );
-  }
-  return invalid();
 }
 
 /** OFX transaction types that are money in, used only when a file's amounts carry no sign. */
@@ -1342,6 +1291,9 @@ export function parseStatementRaw(
     institutionName?: string;
     accountName?: string;
     amountSign?: AmountSign;
+    amountFormat?: AmountFormat;
+    dateFormat?: CsvDateFormat;
+    columns?: Partial<CsvColumns<StatementField>>;
   },
 ): {
   formatDetected: "ofx" | "csv";
@@ -1351,8 +1303,15 @@ export function parseStatementRaw(
   accountId: string | null;
   bankId: string | null;
   ledgerBalance: number | null;
-  /** CSV only: how a single Amount column was read (see parseCsvStatement). */
+  /**
+   * How a single Amount column was read (see parseCsvStatement), or for OFX which way a positive
+   * amount went (see ofxAmountSign).
+   */
   amountSign?: CsvStatementParse["amountSign"];
+  /** OFX only: where its sign came from, and whether to ask before importing. */
+  ofxSign?: OfxSign;
+  /** CSV only: rows that aren't transactions. */
+  skippedLines?: CsvStatementParse["skipped"];
   transactions: ParsedStatementTransaction[];
 } {
   return parseStatement(db, payload);
@@ -1436,6 +1395,9 @@ function parseStatement(
     institutionName?: string;
     accountName?: string;
     amountSign?: AmountSign;
+    amountFormat?: AmountFormat;
+    dateFormat?: CsvDateFormat;
+    columns?: Partial<CsvColumns<StatementField>>;
   },
   madeUpFitIds?: Set<number>,
 ): {
@@ -1446,25 +1408,30 @@ function parseStatement(
   accountId: string | null;
   bankId: string | null;
   ledgerBalance: number | null;
-  /** CSV only: how a single Amount column was read (see parseCsvStatement). */
+  /**
+   * How a single Amount column was read (see parseCsvStatement), or for OFX which way a positive
+   * amount went (see ofxAmountSign).
+   */
   amountSign?: CsvStatementParse["amountSign"];
+  /** OFX only: where its sign came from, and whether to ask before importing. */
+  ofxSign?: OfxSign;
+  /** CSV only: rows that aren't transactions. */
+  skippedLines?: CsvStatementParse["skipped"];
   transactions: ParsedStatementTransaction[];
 } {
   const content = (payload.content || "").trim();
   const ext = (payload.filename || "").toLowerCase();
-  const isOfx =
+  const ofx =
     payload.format === "ofx" ||
     payload.format === "qfx" ||
     payload.format === "qbo" ||
     ext.endsWith(".ofx") ||
     ext.endsWith(".qfx") ||
     ext.endsWith(".qbo") ||
-    /<OFX/i.test(content) ||
-    /<STMTTRN>/i.test(content) ||
-    /OFXHEADER:/i.test(content);
+    isOfx(content);
 
-  const accountId = isOfx ? extractOfxTag(content, "ACCTID") : null;
-  const bankId = isOfx ? extractOfxTag(content, "BANKID") || extractOfxTag(content, "ORG") : null;
+  const accountId = ofx ? extractOfxTag(content, "ACCTID") : null;
+  const bankId = ofx ? extractOfxTag(content, "BANKID") || extractOfxTag(content, "ORG") : null;
   const bankConnectionSourceId = statementConnectionSourceId(payload, bankId, accountId);
 
   // Duplicates are looked up within this account only: OFX FITIDs (and our CSV row IDs) are unique
@@ -1618,17 +1585,15 @@ function parseStatement(
   // Parsing is read-only. Every row sees the same category rules and tax settings.
   const model = buildMerchantModel(db);
   const defaults = getBankingDefaults(db);
+  const account = db
+    .select({ currencyCode: bankConnections.currencyCode, rawJson: bankConnections.rawJson })
+    .from(bankConnections)
+    .where(eq(bankConnections.sourceId, bankConnectionSourceId))
+    .get();
   // For a file that doesn't name its currency.
-  const defaultCurrency =
-    payload.defaultCurrency ||
-    db
-      .select({ currencyCode: bankConnections.currencyCode })
-      .from(bankConnections)
-      .where(eq(bankConnections.sourceId, bankConnectionSourceId))
-      .get()?.currencyCode ||
-    defaults.baseCurrency;
+  const defaultCurrency = payload.defaultCurrency || account?.currencyCode || defaults.baseCurrency;
 
-  if (isOfx) {
+  if (ofx) {
     const currencyCode = (extractOfxTag(content, "CURDEF") || defaultCurrency).toUpperCase();
     const balStr = extractOfxTag(content, "BALAMT");
     const parts = content
@@ -1637,20 +1602,52 @@ function parseStatement(
       .map((part) => part.split(/<\/STMTTRN>|<\/BANKTRANLIST>/i)[0]);
     if (parts.length > maxRows) throw tooManyStatementRows(maxRows);
     const amounts = parts.map((block) => extractOfxTag(block, "TRNAMT") ?? "");
-    const decimalComma = detectDecimalComma([...amounts, balStr ?? ""]);
-    const ledgerBalance = parseMoneyCell(balStr ?? "", decimalComma, currencyCode);
+    // The file's own way comes first: a caller can send one format for every file it has.
+    const said = amountFormatOf([...amounts, balStr ?? ""]);
+    const written = said === "ask" ? (payload.amountFormat ?? said) : said;
+    // 1,250 dinars are 1,250 or 1.25. In other currencies OFX has a point before the cents.
+    if (
+      written === "ask" &&
+      moneyDecimals(currencyCode) === 3 &&
+      amounts.some((a) => a.includes(","))
+    )
+      throw new Error(CHOOSE_FORMAT);
+    const amountFormat = written === "ask" ? "123,456.00" : written;
+    const readAmount = (cell: string) => {
+      const { text, says } = drCr(cell);
+      const amount = readCsvAmount(text, amountFormat, currencyCode);
+      if (amount === null) return null;
+      return says === "out" ? -Math.abs(Number(amount)) : Number(amount);
+    };
+    const dates = parts.map((block) => extractOfxTag(block, "DTPOSTED") ?? "");
+    const order = csvDateFormatOf(dates);
+    const dateFormat = order === "ask" ? (payload.dateFormat ?? order) : order;
+    if (dateFormat === "ask") throw new Error(CHOOSE_DATES);
+    const ledgerBalance = readAmount(balStr ?? "");
     const transactions: ParsedStatementTransaction[] = [];
     const parsedAmounts = amounts.map((amount, idx) => {
-      const value = parseMoneyCell(amount, decimalComma, currencyCode);
+      const value = readAmount(amount);
       if (value === null) throw new Error(`Row ${idx + 1} has an invalid amount.`);
       return value;
     });
-    const ofxSigned = parsedAmounts.some((amount) => amount < 0);
+    const types = parts.map((block) => (extractOfxTag(block, "TRNTYPE") ?? "").toUpperCase());
+    const texts = parts.map((block) =>
+      [extractOfxTag(block, "NAME"), extractOfxTag(block, "MEMO")].filter(Boolean).join(" "),
+    );
+    const ofxSign = ofxAmountSign(
+      parsedAmounts.map((amount, idx) => ({ amount, trnType: types[idx], text: texts[idx] })),
+      payload.amountSign,
+      ofxSignOf(account),
+    );
 
     for (let idx = 0; idx < parts.length; idx++) {
       const rawBlock = parts[idx];
-      const trnType = (extractOfxTag(rawBlock, "TRNTYPE") || "DEBIT").toUpperCase();
-      const dtPosted = statementDate(extractOfxTag(rawBlock, "DTPOSTED") ?? "", idx + 1);
+      const trnType = types[idx] || "DEBIT";
+      const dtPosted = readCsvDate(dates[idx], dateFormat);
+      if (!dtPosted)
+        throw new Error(
+          `Row ${idx + 1} has an invalid date (${dates[idx] || "missing"}). Fix it before importing.`,
+        );
       const trnAmtRaw = parsedAmounts[idx];
       const amountProblem = moneyAmountProblem(Math.abs(trnAmtRaw), currencyCode);
       if (amountProblem) throw new Error(`Row ${idx + 1}: ${amountProblem}`);
@@ -1668,14 +1665,18 @@ function parseStatement(
         "Bank Transaction";
       const merchant = cleanMerchantDisplayName(name || memo || description);
 
-      // OFX amounts are signed from the account holder's side: negative is money out, positive is
-      // money in, for bank and card statements alike. Only a file whose amounts are all positive
+      // OFX amounts are signed from the account holder's side: negative is money out. Some card
+      // issuers write it the other way around (#1514), and a file whose amounts are all positive
       // (some banks export it that way) falls back to the transaction type.
-      const isCharge = ofxSigned
-        ? trnAmtRaw < 0
-        : !OFX_MONEY_IN_TYPES.has(trnType) &&
-          !/payment thank you|paiement merci/i.test(description) &&
-          trnAmtRaw !== 0;
+      const isCharge =
+        ofxSign.sign === "unsigned"
+          ? !OFX_MONEY_IN_TYPES.has(trnType) &&
+            !/payment thank you|paiement merci/i.test(description) &&
+            trnAmtRaw !== 0
+          : ofxSign.sign === "positive-out"
+            ? trnAmtRaw > 0
+            : trnAmtRaw < 0;
+      const says = ofxRowSays(types[idx], texts[idx]);
       const normalizedAmount = isCharge ? Math.abs(trnAmtRaw) : -Math.abs(trnAmtRaw);
 
       const cat = categorize(
@@ -1698,6 +1699,7 @@ function parseStatement(
       if (!bankFitId) madeUpFitIds?.add(transactions.length);
       transactions.push({
         fitId,
+        line: idx + 1,
         date: dtPosted,
         merchant,
         description,
@@ -1714,6 +1716,9 @@ function parseStatement(
           currencyCode,
         ),
         matchedExpenseSourceId: dupMatch?.expId ?? null,
+        ...(says && trnAmtRaw !== 0 && says !== (isCharge ? "out" : "in")
+          ? { signDisagrees: true }
+          : {}),
       });
     }
 
@@ -1725,27 +1730,49 @@ function parseStatement(
       accountId,
       bankId,
       ledgerBalance,
+      amountSign: ofxSign.sign,
+      ofxSign,
       transactions,
     };
   }
 
-  // CSV: the layout and sign convention are worked out in bank-statement-csv.ts.
+  // CSV: the layout and sign convention are worked out in shared/bank-statement-csv.ts.
   const currencyCode = defaultCurrency.toUpperCase();
   const transactions: ParsedStatementTransaction[] = [];
-  const csv = parseCsvStatement(content, payload.amountSign ?? "auto", currencyCode);
+  // With the blank lines it starts with, so that its lines are the file's.
+  const file = payload.content ?? "";
+  const csv = parseCsvStatement(file, {
+    currency: currencyCode,
+    amountSign: payload.amountSign,
+    amountFormat: payload.amountFormat,
+    dateFormat: payload.dateFormat,
+    columns: payload.columns,
+  });
   if (csv.rows.length > maxRows) throw tooManyStatementRows(maxRows);
+  // Rows that can't be read are said together, and none is imported without them.
+  const unreadable = csv.rows.filter((row) => row.problems.length > 0);
+  if (unreadable.length > 0)
+    throw new Error(
+      `${unreadable
+        .slice(0, 5)
+        .map((row) => `Line ${row.line}: ${row.problems.join("; ")}`)
+        .join(
+          ". ",
+        )}${unreadable.length > 5 ? `. ${unreadable.length - 5} more lines can't be read` : ""}.`,
+    );
 
-  const dayFirst = isDayFirst(
-    db,
-    csv.rows.map((row) => row.rawDate),
-  );
+  // A row's made-up id counts the lines above it that aren't blank.
+  const linesAbove: number[] = [];
+  let filled = 0;
+  for (const text of file.split(/\r\n?|\n/)) {
+    linesAbove.push(filled);
+    if (text.trim()) filled++;
+  }
   for (const row of csv.rows) {
-    const date = statementDate(row.rawDate, row.line, dayFirst);
+    const { date, currency: rowCurrency } = row;
     const description = row.description || row.merchant || "Bank Transaction";
     const merchant = cleanMerchantDisplayName(row.merchant || description);
-    const rowCurrency = (row.currency || currencyCode).toUpperCase();
-    const amountProblem = moneyAmountProblem(row.amount, rowCurrency);
-    if (amountProblem) throw new Error(`Row ${row.line}: ${amountProblem}`);
+    const nth = linesAbove[row.line - 1];
     const isCharge = row.direction === "out";
     // Stored amounts are positive for money out and negative for money in.
     const amount = isCharge ? row.amount : -row.amount;
@@ -1753,8 +1780,8 @@ function parseStatement(
     // The amount in the row currency's decimals, so lines that differ by a fils differ (#601); the
     // 2-decimal id older imports made still matches the line they stored.
     const merchantKey = normalizeMerchantKey(merchant).replaceAll(/\s+/g, "-");
-    const fitId = `csv-${date}-${storedMoney(row.amount, rowCurrency)}-${merchantKey}-${row.line - 1}`;
-    const legacyFitId = `csv-${date}-${normalizeMoney(row.amount)}-${merchantKey}-${row.line - 1}`;
+    const fitId = `csv-${date}-${storedMoney(row.amount, rowCurrency)}-${merchantKey}-${nth}`;
+    const legacyFitId = `csv-${date}-${normalizeMoney(row.amount)}-${merchantKey}-${nth}`;
     const cat = categorize(
       {
         merchant,
@@ -1775,6 +1802,7 @@ function parseStatement(
     madeUpFitIds?.add(transactions.length);
     transactions.push({
       fitId,
+      line: row.line,
       date,
       merchant,
       description,
@@ -1799,6 +1827,7 @@ function parseStatement(
     bankId: null,
     ledgerBalance: null,
     amountSign: csv.amountSign,
+    skippedLines: csv.skipped,
     transactions,
   };
 }
@@ -1815,10 +1844,15 @@ export function parseAndImportBankStatement(
     defaultCurrency?: string;
     autoConvertExpenses?: boolean;
     amountSign?: AmountSign;
+    amountFormat?: AmountFormat;
+    dateFormat?: CsvDateFormat;
+    columns?: Partial<CsvColumns<StatementField>>;
     /** Skip rows dated before this (YYYY-MM-DD); null imports every row. Default: the account's start date. */
     importFrom?: string | null;
     /** Import the rows with a `possibleDuplicateOf` too. Default: they are left out. */
     importPossibleDuplicates?: boolean;
+    /** Import these lines only (`line` in the preview). Default: every one. */
+    lines?: number[];
   },
 ) {
   const madeUpFitIds = new Set<number>();
@@ -1892,7 +1926,9 @@ export function parseAndImportBankStatement(
         .get(),
     );
 
+  const only = payload.lines && new Set(payload.lines);
   for (const [idx, row] of parsed.transactions.entries()) {
+    if (only && !only.has(row.line)) continue;
     if (isBeforeImportFrom(row.date, importFrom)) {
       skippedBeforeStartCount++;
       continue;
@@ -2027,16 +2063,29 @@ export function parseAndImportBankStatement(
   }
 
   if (conn) {
+    const raw = isRecord(conn.rawJson) ? conn.rawJson : {};
+    // The way this import read a signed OFX file, chosen or seen in its rows, is the account's
+    // from now on: a later file with one payment in it is read the same way (#1514).
+    const sign = parsed.ofxSign;
+    const remember =
+      sign && (sign.from === "chosen" || sign.from === "file") && sign.sign !== "unsigned"
+        ? sign.sign
+        : null;
+    const rawJson = {
+      ...raw,
+      ...(parsed.ledgerBalance !== null
+        ? // The one the account was added with is out of date (see bankConnectionRow).
+          { balance: undefined }
+        : {}),
+      ...(remember ? { ofxAmountSign: remember } : {}),
+    };
     db.update(bankConnections)
       .set({
         lastSyncedAt: nowIso,
         ...(parsed.ledgerBalance !== null
-          ? {
-              balance: storedMoney(parsed.ledgerBalance, parsed.currencyCode),
-              // The one the account was added with is out of date (see bankConnectionRow).
-              rawJson: { ...(isRecord(conn.rawJson) ? conn.rawJson : {}), balance: undefined },
-            }
+          ? { balance: storedMoney(parsed.ledgerBalance, parsed.currencyCode) }
           : {}),
+        ...(parsed.ledgerBalance !== null || remember ? { rawJson } : {}),
       })
       .where(eq(bankConnections.sourceId, connectionSourceId))
       .run();
@@ -2068,6 +2117,14 @@ export function parseAndImportBankStatement(
     ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
     transactions: importedRows,
   };
+}
+
+/** How earlier OFX imports into the account read a positive amount (#1514), if any did. */
+export function ofxSignOf(
+  conn: Pick<typeof bankConnections.$inferSelect, "rawJson"> | null | undefined,
+): "positive-in" | "positive-out" | null {
+  const sign = isRecord(conn?.rawJson) ? conn.rawJson.ofxAmountSign : null;
+  return sign === "positive-in" || sign === "positive-out" ? sign : null;
 }
 
 /** A bank account's "start importing from" date (#286), or null to import everything. */

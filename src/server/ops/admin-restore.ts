@@ -17,6 +17,7 @@
 import { z } from "zod";
 import type { SqliteDatabase } from "../../db/d1-adapter";
 import { migrateDatabase } from "../../db/migrations";
+import { tableExists } from "../../db/table-exists";
 import { RESTORE_CLEARED_TABLES, sortTablesForRestore } from "../../scripts/lib/backup-file";
 import type { BackupStatement, Row } from "../../scripts/lib/backup-file";
 import type { AppServices } from "../app-context";
@@ -28,7 +29,12 @@ import { defineOp, OpError } from "./types";
 const MAX_COLUMNS = 100;
 const STATE_TABLE = `${RESTORE_TABLE_PREFIX}state`;
 /** A restore signs everyone out (connected MCP apps too): these are cleared even though backups leave them out. */
-const ALWAYS_CLEARED = [...RESTORE_CLEARED_TABLES, "auth_sessions", "auth_tokens"];
+const ALWAYS_CLEARED = [
+  ...RESTORE_CLEARED_TABLES,
+  "auth_sessions",
+  "auth_tokens",
+  "plugin_connections",
+];
 
 const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const stagingTable = (name: string) => `${RESTORE_TABLE_PREFIX}t_${name}`;
@@ -111,10 +117,7 @@ function dropStaging(sqlite: SqliteDatabase): void {
 }
 
 function loadPlan(sqlite: SqliteDatabase, restoreId: string): RestorePlan {
-  const exists = sqlite
-    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?")
-    .get(STATE_TABLE);
-  const state = exists
+  const state = tableExists(sqlite, STATE_TABLE)
     ? (sqlite.prepare(`SELECT id, plan FROM ${ident(STATE_TABLE)} LIMIT 1`).get() as
         | { id: string; plan: string }
         | undefined)
