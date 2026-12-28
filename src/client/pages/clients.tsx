@@ -63,7 +63,7 @@ import {
 } from "../components/kit";
 import type { ListColumn, ListServerQuery, PaperDocumentData } from "../components/kit";
 import type { ListUrlState } from "../components/kit/list-url-state";
-import { exportCsv, parseCsv, readFileText } from "../lib/csv";
+import { exportCsv } from "../lib/csv";
 import {
   STATEMENT_CSV_COLUMNS,
   endSentence,
@@ -79,8 +79,13 @@ import {
   toThousandths,
 } from "../../shared/money";
 import { invoiceBadgeLabel } from "./invoices";
-import { clientCsvRowToBody, unknownClientCsvHeaders } from "../lib/client-csv";
-import { fetchClientsNamed, useClientsByIds } from "../lib/client-picker";
+import { useEstimateBulkActions } from "./documents/estimate-bulk-actions";
+import { useInvoiceBulkActions } from "./documents/invoice-bulk-actions";
+import { useTemplateBulkActions } from "./documents/recurring-template-actions";
+import { useExpenseBulkActions } from "./expense-bulk-actions";
+import { useProjectListActions } from "./ops/project-list-actions";
+import { useTimeEntryBulkActions } from "./ops/time-entry-bulk-actions";
+import { useClientsByIds } from "../lib/client-picker";
 import { clientCsvRow } from "../lib/client-csv";
 import { ClientCreditBar, ClientCreditsPanel } from "./client-credits";
 import { SavedCardBar, savedMethodWords, useSavedMethodKind } from "./saved-card";
@@ -135,8 +140,9 @@ import type { ClientBalancesJson, SentEmailListRow } from "../../shared/client-l
 import { expenseBilledAmount, isUnbilledBillableExpense } from "../../shared/project-expenses";
 import type { ProjectExpenseRow } from "../../shared/project-expenses";
 import { DecimalInput } from "../components/decimal-input";
-import { DialogBox, ModalBackdrop, TextField } from "../components/form-bits";
+import { DialogBox, Field, ModalBackdrop, TextField } from "../components/form-bits";
 import { DatePicker } from "../components/date-input";
+import { ImportClientsWindow } from "./csv-imports";
 
 type CurrencyCode = string;
 
@@ -1261,14 +1267,7 @@ export function ClientsPage() {
       )}
 
       {/* Import Clients CSV Modal */}
-      {importModalOpen && (
-        <ImportClientsModal
-          onClose={() => setImportModalOpen(false)}
-          onImportClient={async (payload) => {
-            await createClient.mutateAsync(payload);
-          }}
-        />
-      )}
+      {importModalOpen && <ImportClientsWindow onClose={() => setImportModalOpen(false)} />}
 
       {mergePair && (
         <MergeClientsModal
@@ -1406,7 +1405,12 @@ type TemplateRow = GenericRow & {
   description?: string | null;
   nextDate?: string | null;
   autoBill?: boolean | null;
+  visibilityState?: number | null;
 };
+
+/** When a project was made, or "" for one that doesn't say. */
+const projectCreated = (p: GenericRow): string =>
+  String((p as { createdAt?: string | null }).createdAt ?? p.rawJson?.created_at ?? "");
 
 type DetailFolderTab =
   | "invoices"
@@ -1470,6 +1474,15 @@ export function ClientDetailPage() {
   });
   const retainersQuery = useResourceList<GenericRow>("retainers");
   const checkoutLinksQuery = useResourceList<GenericRow>("checkoutLinks");
+
+  // The tabs' actions for ticked rows: the same as on each record's own list (#1390).
+  const invoiceBulk = useInvoiceBulkActions({ list: "mixed" });
+  const estimateBulk = useEstimateBulkActions({ list: "active" });
+  const expenseBulk = useExpenseBulkActions();
+  const timeBulk = useTimeEntryBulkActions(timeEntriesQuery.dataUpdatedAt, clientId);
+  const projectActions = useProjectListActions();
+  const canEditProjects = can("POST", "/api/resources/projects");
+  const templateBulkActions = useTemplateBulkActions<GenericRow>();
 
   const updateClient = useUpdateResource("clients");
   const deleteClient = useDeleteResource("clients");
@@ -2556,6 +2569,7 @@ export function ClientDetailPage() {
           title={`Invoices for ${name}`}
           rows={clientInvoices}
           columns={invoiceColumns}
+          bulkActions={invoiceBulk.bulkActions}
           defaultSortKey="date"
           rowKey={(i) => i.sourceId}
           loading={invoicesQuery.isLoading}
@@ -2588,6 +2602,9 @@ export function ClientDetailPage() {
         <DataTable<GenericRow>
           title={`Recurring Templates for ${name}`}
           rows={clientRecurring}
+          bulkActions={templateBulkActions}
+          // Archived templates are listed with the rest: the table would hide them.
+          getVisibilityState={() => 0}
           columns={[
             {
               key: "title",
@@ -2602,7 +2619,13 @@ export function ClientDetailPage() {
                       r.sourceNumber ||
                       r.sourceId
                     }
-                    secondary={t.autoBill ? `Charges the ${savedMethodWords(savedKind)}` : name}
+                    secondary={[
+                      // An archived template still bills, so its status doesn't say it's archived.
+                      Number(t.visibilityState ?? 0) === 2 ? "Archived" : "",
+                      t.autoBill ? `Charges the ${savedMethodWords(savedKind)}` : name,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
                   />
                 );
               },
@@ -2666,7 +2689,7 @@ export function ClientDetailPage() {
                 className="btn primary sm"
                 onClick={() => setAddContactOpen(true)}
               >
-                <UserPlus size={14} /> + Add Contact
+                <UserPlus size={14} /> Add Contact
               </button>
             )}
           </div>
@@ -2804,33 +2827,14 @@ export function ClientDetailPage() {
 
       {/* Tab 5: Credits */}
       {shownSubTab === "credits" && (
-        <section className="ui-table-section">
-          <div className="ui-table-titlebar">
-            <div className="ui-table-title-left">
-              <h2>Credits for {name}</h2>
-              <button
-                type="button"
-                className="ui-quick-add-btn"
-                title="New Credit"
-                onClick={() => setNewCreditOpen(true)}
-              >
-                <Plus />
-              </button>
-            </div>
-            <button type="button" className="btn primary sm" onClick={() => setNewCreditOpen(true)}>
-              <Plus size={14} /> + New Credit
-            </button>
-          </div>
-
-          <ClientCreditsPanel
-            clientName={name}
-            clientSourceId={effectiveClientId}
-            defaultCurrency={defaultCur}
-            credits={allCredits}
-            invoices={invoicesQuery.data ?? []}
-            onNewCredit={() => setNewCreditOpen(true)}
-          />
-        </section>
+        <ClientCreditsPanel
+          clientName={name}
+          clientSourceId={effectiveClientId}
+          defaultCurrency={defaultCur}
+          credits={allCredits}
+          invoices={invoicesQuery.data ?? []}
+          onNewCredit={() => setNewCreditOpen(true)}
+        />
       )}
 
       {/* Tab 6: Checkout Links */}
@@ -2869,6 +2873,8 @@ export function ClientDetailPage() {
         <DataTable<EstimateRow>
           title={`${w("Estimates")} for ${name}`}
           rows={clientEstimates}
+          bulkActions={estimateBulk.bulkActions}
+          defaultSortKey="date"
           columns={[
             {
               key: "num",
@@ -2880,6 +2886,8 @@ export function ClientDetailPage() {
             {
               key: "date",
               header: "Issued Date",
+              sortable: true,
+              sortValue: (e) => e.createDate ?? "",
               render: (e) => formatDateShort(e.createDate),
             },
             {
@@ -2917,6 +2925,8 @@ export function ClientDetailPage() {
         <DataTable<ExpenseRow>
           title={`Expenses for ${name}`}
           rows={clientExpenses}
+          bulkActions={expenseBulk.bulkActions}
+          defaultSortKey="date"
           columns={[
             {
               key: "vendor",
@@ -2931,6 +2941,8 @@ export function ClientDetailPage() {
             {
               key: "date",
               header: "Date",
+              sortable: true,
+              sortValue: (e) => e.date ?? "",
               render: (e) => formatDateShort(e.date),
             },
             {
@@ -2956,6 +2968,13 @@ export function ClientDetailPage() {
         <DataTable<GenericRow>
           title={`Projects for ${name}`}
           rows={clientProjects}
+          onBulkArchive={
+            canEditProjects
+              ? (list) => list.forEach((p) => void projectActions.archiveProject(p))
+              : undefined
+          }
+          onBulkDelete={canEditProjects ? projectActions.deleteProjects : undefined}
+          defaultSortKey="date"
           columns={[
             {
               key: "title",
@@ -2963,9 +2982,17 @@ export function ClientDetailPage() {
               render: (p) => <StackedCell primary={p.title || p.sourceId} secondary={name} />,
             },
             {
-              key: "due",
-              header: "Due Date",
-              render: (p) => formatDate(p.dueDate),
+              key: "date",
+              header: "Created",
+              subHeader: "Due Date",
+              sortable: true,
+              sortValue: projectCreated,
+              render: (p) => (
+                <StackedCell
+                  primary={formatDateShort(projectCreated(p).slice(0, 10))}
+                  secondary={formatDateShort(p.dueDate)}
+                />
+              ),
             },
             {
               key: "status",
@@ -3012,6 +3039,8 @@ export function ClientDetailPage() {
         <DataTable<GenericRow>
           title={`Time Tracking for ${name}`}
           rows={clientTimeEntries}
+          bulkActions={timeBulk.bulkActions}
+          defaultSortKey="date"
           columns={[
             {
               key: "note",
@@ -3037,6 +3066,8 @@ export function ClientDetailPage() {
             {
               key: "date",
               header: "Date",
+              sortable: true,
+              sortValue: (t) => entryDate(t) || t.issueDate || "",
               // The business's day (local start), as Time Tracking and Projects show it.
               render: (t) => formatDateShort(entryDate(t) || t.issueDate),
             },
@@ -3074,6 +3105,11 @@ export function ClientDetailPage() {
         />
       )}
 
+      {invoiceBulk.bulkDialogs}
+      {estimateBulk.bulkDialogs}
+      {expenseBulk.bulkDialogs}
+      {timeBulk.bulkDialogs}
+
       {mergeOpen && (
         <MergeClientsModal
           keepId={effectiveClientId}
@@ -3099,7 +3135,7 @@ export function ClientDetailPage() {
         <ClientStatementModal client={client} onClose={() => setStatementOpen(false)} />
       )}
 
-      {/* + Add Contact Modal */}
+      {/* Add Contact Modal */}
       {addContactOpen && (
         <AddContactModal
           clientName={name}
@@ -3144,7 +3180,7 @@ export function ClientDetailPage() {
         />
       )}
 
-      {/* + New Credit Modal */}
+      {/* New Credit Modal */}
       {newCreditOpen && (
         <NewCreditModal
           clientName={name}
@@ -3161,7 +3197,7 @@ export function ClientDetailPage() {
                 currencyCode: credit.currencyCode,
                 date: credit.date,
                 description: credit.description,
-                credit_type: "prepayment",
+                credit_type: credit.creditType,
                 [CLIENT_REQUEST_ID_KEY]: credit.clientRequestId,
               });
             } catch (err) {
@@ -3203,254 +3239,9 @@ export function ClientDetailPage() {
 }
 
 /* ============================================================================
-   Modals: Import Clients CSV, Generate Statement (<PaperDocumentSheet />),
+   Modals: Generate Statement (<PaperDocumentSheet />),
    Add Contact, New Credit, Set Up Retainer
    ============================================================================ */
-
-function ImportClientsModal({
-  onClose,
-  onImportClient,
-}: {
-  onClose: () => void;
-  onImportClient: (body: Record<string, unknown>) => Promise<void>;
-}) {
-  const toast = useToast();
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [csvText, setCsvText] = useState("");
-  const [importing, setImporting] = useState(false);
-
-  const [errors, setErrors] = useState<string[]>([]);
-  // Columns Import Clients doesn't read, shown before importing (FreshBooks maps each column first).
-  const ignored = useMemo(() => {
-    try {
-      return unknownClientCsvHeaders(Object.keys(parseCsv(csvText)[0] ?? {}));
-    } catch {
-      return [];
-    }
-  }, [csvText]);
-
-  const runImport = async (rawText: string) => {
-    let rows: Array<Record<string, string>>;
-    try {
-      rows = parseCsv(rawText);
-    } catch (e) {
-      toast(`Couldn't read the CSV: ${e instanceof Error ? e.message : String(e)}`, "error");
-      return;
-    }
-    if (rows.length === 0) {
-      toast("No rows found in CSV", "error");
-      return;
-    }
-    // Existing clients with the file's emails or names (found on the server, #492), keyed by email
-    // and by organization/name, so re-importing doesn't duplicate them.
-    let existingClients: ClientRow[];
-    try {
-      existingClients = await fetchClientsNamed(
-        rows.flatMap((r) => {
-          const b = clientCsvRowToBody(r);
-          return [
-            b.email ?? "",
-            b.organization ?? "",
-            [b.firstName, b.lastName].filter(Boolean).join(" "),
-          ];
-        }),
-        { includeArchived: true },
-      );
-    } catch (e) {
-      toast(`Couldn't check for existing clients: ${errorMessage(e)}`, "error");
-      return;
-    }
-    const norm = (v: string | null | undefined) =>
-      String(v ?? "")
-        .trim()
-        .toLowerCase();
-    const knownEmails = new Set(existingClients.map((c) => norm(c.email)).filter(Boolean));
-    const knownNames = new Set(
-      existingClients
-        .map((c) => norm(c.organization || [c.firstName, c.lastName].filter(Boolean).join(" ")))
-        .filter(Boolean),
-    );
-
-    // Validate every row before creating anything.
-    const problems: string[] = [];
-    const toCreate: Array<Record<string, unknown>> = [];
-    let duplicates = 0;
-    rows.forEach((r, idx) => {
-      const line = idx + 2; // header is line 1
-      const body = clientCsvRowToBody(r);
-      const organization = body.organization ?? "";
-      const firstName = body.firstName ?? "";
-      const lastName = body.lastName ?? "";
-      const email = body.email ?? "";
-      const currency = (body.currencyCode || defaultCurrency()).trim().toUpperCase();
-      if (!organization && !firstName && !lastName && !email) return; // blank line
-      if (!organization && !firstName && !lastName)
-        problems.push(`Line ${line}: needs an organization or a name`);
-      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
-        problems.push(`Line ${line}: "${email}" is not a valid email`);
-      if (!/^[A-Z]{3}$/.test(currency))
-        problems.push(`Line ${line}: "${currency}" is not a 3-letter currency code`);
-      const nameKey = norm(organization || [firstName, lastName].filter(Boolean).join(" "));
-      if (
-        (email && knownEmails.has(norm(email))) ||
-        (!email && nameKey && knownNames.has(nameKey))
-      ) {
-        duplicates++;
-        return;
-      }
-      if (email) knownEmails.add(norm(email));
-      if (nameKey) knownNames.add(nameKey);
-      toCreate.push({ ...body, currencyCode: currency });
-    });
-    setErrors(problems);
-    // Columns no client field reads: say so instead of dropping them silently.
-    const unknown = unknownClientCsvHeaders(Object.keys(rows[0] ?? {}));
-    if (problems.length > 0) {
-      toast(
-        `Fix ${problems.length} problem${problems.length === 1 ? "" : "s"} in the CSV; nothing was imported`,
-        "error",
-      );
-      return;
-    }
-    if (toCreate.length === 0) {
-      toast(
-        duplicates ? `All ${duplicates} clients already exist` : "No clients to import",
-        "error",
-      );
-      return;
-    }
-
-    setImporting(true);
-    let ok = 0;
-    try {
-      for (const body of toCreate) {
-        await onImportClient(body);
-        ok++;
-      }
-      toast(
-        `Imported ${ok} client${ok === 1 ? "" : "s"}${duplicates ? `; skipped ${duplicates} already in your list` : ""}${unknown.length ? `. Ignored column${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}` : ""}`,
-        unknown.length ? "default" : "success",
-      );
-      onClose();
-    } catch (err) {
-      // No server batch endpoint yet: report exactly how far the import got.
-      toast(
-        `Imported ${ok} of ${toCreate.length} clients, then stopped: ${err instanceof Error ? err.message : String(err)}. Re-importing the same file skips the ones already created.`,
-        "error",
-      );
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  return (
-    <ModalBackdrop className="modal-overlay" onClose={onClose}>
-      <DialogBox onClose={onClose} style={{ width: 560 }}>
-        <div className="modal-head">
-          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-            <Upload size={18} style={{ color: "var(--accent)" }} />
-            <h3>Import Clients from CSV</h3>
-          </div>
-          <button type="button" className="icon-x" onClick={onClose} aria-label="Close">
-            <X size={18} />
-          </button>
-        </div>
-
-        <div className="modal-body">
-          <input
-            ref={fileRef}
-            type="file"
-            accept=".csv,text/csv"
-            style={{ display: "none" }}
-            onChange={async (e) => {
-              const file = e.target.files?.[0];
-              if (file) {
-                try {
-                  setCsvText(await readFileText(file));
-                } catch (err) {
-                  toast(
-                    `Couldn't read "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
-                    "error",
-                  );
-                }
-              }
-              e.target.value = "";
-            }}
-          />
-
-          <div
-            style={{
-              border: "2px dashed var(--control-border)",
-              borderRadius: 8,
-              padding: "18px 16px",
-              textAlign: "center",
-              background: "var(--surface-subtle)",
-            }}
-          >
-            <div style={{ fontWeight: 600, color: "var(--ui-navy)", marginBottom: 6 }}>
-              Upload a .csv file or edit the CSV data below
-            </div>
-            <button type="button" className="btn sm" onClick={() => fileRef.current?.click()}>
-              <Upload size={14} /> Choose CSV File
-            </button>
-          </div>
-
-          <div className="field">
-            <label htmlFor="client-import-csv">
-              CSV Rows (Organization, First Name, Last Name, Email, Phone, Currency, Address Line 1,
-              City, State/Province, Postal Code, Country, Tax ID, Language, Notes…)
-            </label>
-            <textarea
-              id="client-import-csv"
-              className="input code"
-              style={{ minHeight: 110 }}
-              placeholder={
-                "Organization,First Name,Last Name,Email,Phone,Currency\nAcme Inc.,Jane,Doe,jane@example.com,,USD"
-              }
-              value={csvText}
-              onChange={(e) => setCsvText(e.target.value)}
-            />
-          </div>
-          {ignored.length > 0 && (
-            <div role="status" style={{ marginTop: 8, fontSize: 12.5, color: "var(--text-muted)" }}>
-              These columns don&apos;t match a client field and won&apos;t be imported:{" "}
-              {ignored.join(", ")}
-            </div>
-          )}
-          {errors.length > 0 && (
-            <ul
-              style={{
-                margin: "8px 0 0",
-                paddingLeft: 18,
-                color: "var(--danger)",
-                fontSize: 12.5,
-              }}
-            >
-              {errors.slice(0, 20).map((er) => (
-                <li key={er}>{er}</li>
-              ))}
-              {errors.length > 20 && <li>…and {errors.length - 20} more</li>}
-            </ul>
-          )}
-        </div>
-
-        <div className="modal-foot">
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn primary"
-            disabled={importing}
-            onClick={() => void runImport(csvText)}
-          >
-            {importing ? "Importing…" : "Import Clients"}
-          </button>
-        </div>
-      </DialogBox>
-    </ModalBackdrop>
-  );
-}
 
 /** The Date Range presets a statement offers, in FreshBooks' order (Custom comes last). */
 const STATEMENT_PRESETS: readonly RangePresetKey[] = [
@@ -3834,6 +3625,7 @@ function NewCreditModal({
   onClose: () => void;
   onSave: (credit: {
     creditNumber: string;
+    creditType: string;
     amount: string;
     currencyCode: string;
     date: string;
@@ -3847,7 +3639,12 @@ function NewCreditModal({
   const [amount, setAmount] = useState("");
   const [currencyCode, setCurrencyCode] = useState(defaultCurrency || defaultCurrencyFn());
   const [date, setDate] = useState(today);
-  const [description, setDescription] = useState(`Prepayment credit for ${clientName}`);
+  // Asked, never assumed: only a prepayment counts as money received.
+  const [creditType, setCreditType] = useState("");
+  const [typedDescription, setDescription] = useState<string | null>(null);
+  const description =
+    typedDescription ??
+    `${creditType === "prepayment" ? "Prepayment credit" : "Credit"} for ${clientName}`;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -3877,6 +3674,7 @@ function NewCreditModal({
             try {
               await onSave({
                 creditNumber,
+                creditType,
                 amount: formatCurrencyMinor(minor, currencyCode),
                 currencyCode,
                 date,
@@ -3890,6 +3688,29 @@ function NewCreditModal({
         >
           <div className="modal-body">
             <div className="form-grid">
+              <Field
+                label="Credit Type"
+                required
+                full
+                hint={
+                  creditType === "prepayment"
+                    ? "Money your client paid you ahead of an invoice."
+                    : creditType === "credit"
+                      ? "An amount you take off what your client owes, now or later."
+                      : undefined
+                }
+              >
+                <select
+                  className="select"
+                  required
+                  value={creditType}
+                  onChange={(e) => setCreditType(e.target.value)}
+                >
+                  <option value="">— Choose —</option>
+                  <option value="credit">Credit Note</option>
+                  <option value="prepayment">Prepayment</option>
+                </select>
+              </Field>
               <div className="field">
                 <label htmlFor="new-credit-number">Credit Note #</label>
                 <input

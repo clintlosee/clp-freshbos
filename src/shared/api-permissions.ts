@@ -169,6 +169,7 @@ const RESOURCE_MODULES: Array<{
       "/api/payments/list",
       "/api/online-payments/list",
       "/api/credit-notes/list",
+      "/api/credit-notes/print",
       "/api/other-income/list",
     ],
     module: "payments",
@@ -187,6 +188,8 @@ const RESOURCE_MODULES: Array<{
     prefixes: [
       "/api/resources/timeentries",
       "/api/time-entries/list",
+      "/api/time-intake",
+      "/api/plugins",
       "/api/resources/services",
       "/api/resources/servicerates",
       "/api/resources/tasks",
@@ -335,6 +338,8 @@ export function checkApiEndpointPermission(
     pathname === "/api/auth/connected-apps" ||
     pathname === "/api/auth/access-review" ||
     pathname.startsWith("/api/auth/connected-apps/") ||
+    // Disconnect only removes the caller's own key and settings, even after losing Time Tracking.
+    (isDelete && /^\/api\/plugins\/[^/]+$/.test(pathname)) ||
     pathname === "/api/auth/oidc/link" ||
     pathname === "/api/oauth/authorize" ||
     pathname === "/api/mcp" ||

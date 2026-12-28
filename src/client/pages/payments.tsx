@@ -32,7 +32,6 @@ import {
   apiGet,
   apiSend,
   clientNameMap,
-  fetchInvoicesByNumbers,
   invalidateFinancialViews,
   newRequestId,
   useCreateResource,
@@ -68,9 +67,10 @@ import type {
 import type { PaymentListRow } from "../../shared/payment-list";
 import { paymentGatewayInfo, paymentNote } from "../../shared/payment-list";
 import { Dropdown, EmptyState, Loading, PageHeader, rowKeys, StatusBadge } from "../components/ui";
-import { DatePicker, FileButton } from "../components/inputs";
-import { creditLabel } from "../lib/credits";
+import { DatePicker } from "../components/inputs";
+import { creditFigures, creditLabel, creditSentStatus } from "../lib/credits";
 import { oncePerRecord } from "../lib/once-per-record";
+import { useCreditBulkActions } from "./credit-bulk-actions";
 import { useClientsByIds, usePickedClient } from "../lib/client-picker";
 import { ClientPicker, OwedInvoicePicker } from "../components/client-picker";
 import { overpaymentThousandths } from "../lib/payment-overpay";
@@ -93,7 +93,7 @@ import { useToast } from "../components/toast";
 import { stripeConvertedFeeNote } from "../../shared/gateway-amounts";
 import { useMyBusinesses } from "../lib/businesses";
 import { useCanRead, useCanRequest } from "../lib/can";
-import { exportCsv, parseCsv, readFileText } from "../lib/csv";
+import { exportCsv } from "../lib/csv";
 import { defaultCurrency, formatDate, formatDateShort, money } from "../lib/format";
 import { useToday } from "../lib/business";
 import { thousandthsToAmount } from "../../shared/client-balances";
@@ -131,13 +131,13 @@ import { ONLINE_STATUSES, parseMaybeJson } from "../../shared/online-payment-lis
 import type { OnlineTx, OnlineTxSummary } from "../../shared/online-payment-list";
 import { DecimalInput } from "../components/decimal-input";
 import {
-  ImportOtherIncomeCsvModal,
   OtherIncomeForm,
   otherIncomeCsvRow,
   otherIncomeTableVisibility,
   otherIncomeVisibility,
 } from "./other-income-form";
 import { paymentMethodFilterOptions, paymentMethodOptions } from "./forms";
+import { ImportOtherIncomeWindow, ImportPaymentsWindow } from "./csv-imports";
 
 type PaymentRowExtended = PaymentRow & {
   gateway?: string | null;
@@ -389,6 +389,7 @@ export function PaymentsPage() {
   const [copyOnce] = useState(oncePerRecord);
   const qc = useQueryClient();
   const deleteCreditNote = useDeleteResource("creditNotes");
+  const creditBulk = useCreditBulkActions();
   const updateCreditNote = useUpdateResource("creditNotes");
 
   // ?new=other-income / ?new=credit-note (the dashboard's Create New… menu) opens that form.
@@ -471,21 +472,6 @@ export function PaymentsPage() {
   const paymentRows = paymentsQuery.data?.rows ?? [];
   const isDeletedPayment = (p: PaymentRowExtended) => Number(p.visibilityState ?? 0) === 1;
   // A deleted payment comes back with its invoice and credit, or the server says why it can't.
-  /** Restore deleted credit notes (#342): the deleted view lists them, so it offers Restore. */
-  const restoreCreditNotes = async (rows: GenericRow[]) => {
-    const results = await Promise.allSettled(
-      rows.map((r) =>
-        updateCreditNote.mutateAsync({ sourceId: r.sourceId, body: { visibilityState: 0 } }),
-      ),
-    );
-    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
-    if (rejected.length)
-      toast(
-        `Restored ${rows.length - rejected.length} credit note(s); ${rejected.length} failed: ${(rejected[0].reason as Error)?.message ?? ""}`,
-        "error",
-      );
-    else toast(`Restored ${rows.length} credit note(s)`, "success");
-  };
   const restorePayment = async (p: PaymentRowExtended) => {
     try {
       await updatePayment.mutateAsync({ sourceId: p.sourceId, body: { visibilityState: 0 } });
@@ -1027,11 +1013,14 @@ export function PaymentsPage() {
             amount={r.amount}
             currency={r.currencyCode || baseCurrency}
             status={bal.label}
-            subtext={
-              bal.label === "Partially Applied"
+            subtext={[
+              creditSentStatus(r),
+              bal.remainingCents > 0 && bal.remainingCents < bal.totalCents
                 ? `${money(thousandthsToAmount(bal.remainingCents), r.currencyCode || baseCurrency)} remaining`
-                : undefined
-            }
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           />
         );
       },
@@ -1055,7 +1044,7 @@ export function PaymentsPage() {
                     date: p.date,
                     client: p.clientName,
                     invoiceNumber: p.invoiceNumber ?? p.invoiceSourceId ?? "",
-                    method: p.type ?? "",
+                    method: p.fromCredit ? "Credit" : (p.type ?? ""),
                     gateway: p.gatewayName,
                     notes: p.note,
                     amount: p.amount,
@@ -1761,30 +1750,8 @@ export function PaymentsPage() {
                   }
                 }
           }
-          onBulkDelete={
-            !canDeleteCredits
-              ? undefined
-              : async (rows) => {
-                  if (
-                    !window.confirm(
-                      `Delete ${rows.length} credit note(s)? You can restore them from the deleted view.`,
-                    )
-                  )
-                    return;
-                  const results = await Promise.allSettled(
-                    rows.map((r) => deleteCreditNote.mutateAsync(r.sourceId)),
-                  );
-                  const failed = results.filter((r) => r.status === "rejected").length;
-                  if (failed)
-                    toast(
-                      `Deleted ${rows.length - failed} credit note(s); ${failed} failed`,
-                      "error",
-                    );
-                  else toast(`Deleted ${rows.length} credit note(s)`, "success");
-                }
-          }
-          onRestoreRow={canEditCredits ? (r) => void restoreCreditNotes([r]) : undefined}
-          onBulkRestore={canEditCredits ? (rows) => void restoreCreditNotes(rows) : undefined}
+          bulkActions={creditBulk.bulkActions}
+          onRestoreRow={canEditCredits ? (r) => void creditBulk.restoreCredits([r]) : undefined}
           moreRowActions={[
             {
               label: "View Credit Note Sheet",
@@ -1948,32 +1915,10 @@ export function PaymentsPage() {
         />
       ) : null}
 
-      {showOtherImport && <ImportOtherIncomeCsvModal onClose={() => setShowOtherImport(false)} />}
+      {showOtherImport && <ImportOtherIncomeWindow onClose={() => setShowOtherImport(false)} />}
 
       {/* Modal: Import Payments CSV */}
-      {showImportModal && (
-        <ImportPaymentsCsvModal
-          findInvoices={fetchInvoicesByNumbers}
-          onClose={() => setShowImportModal(false)}
-          onImport={async (items) => {
-            let ok = 0;
-            for (const item of items) {
-              try {
-                await createPayment.mutateAsync(item);
-                ok++;
-              } catch (err) {
-                toast(
-                  `Imported ${ok} of ${items.length} payments, then stopped: ${(err as Error).message}. Press Import to try again: the ones already imported aren't added twice. If you change the file, remove them first.`,
-                  "error",
-                );
-                return;
-              }
-            }
-            toast(`Imported ${ok} payment(s)`, "success");
-            setShowImportModal(false);
-          }}
-        />
-      )}
+      {showImportModal && <ImportPaymentsWindow onClose={() => setShowImportModal(false)} />}
     </>
   );
 }
@@ -1982,11 +1927,7 @@ export function PaymentsPage() {
  * Credit note balance from the server-maintained columns (amount, remainingAmount/balance).
  * The server recomputes the remaining credit from payments applied from the note.
  */
-function creditNoteBalance(r: GenericRow): {
-  totalCents: number;
-  remainingCents: number;
-  label: "Active" | "Partially Applied" | "Applied";
-} {
+function creditNoteBalance(r: GenericRow) {
   const raw = parseMaybeJson(r.rawJson) ?? {};
   const totalCents = toThousandths(
     (r.amount ?? (raw.amount as Raw | undefined)?.amount ?? 0) as string | number,
@@ -1997,12 +1938,7 @@ function creditNoteBalance(r: GenericRow): {
     stored === null || stored === undefined || stored === ""
       ? totalCents
       : Math.max(0, toThousandths(stored as string | number));
-  const label =
-    remainingCents <= 0 && totalCents > 0
-      ? "Applied"
-      : remainingCents < totalCents
-        ? "Partially Applied"
-        : "Active";
+  const { label } = creditFigures(totalCents, remainingCents, raw);
   return { totalCents, remainingCents, label };
 }
 
@@ -2130,7 +2066,7 @@ function CreditNotePreviewModal({
               <DocumentStatusBanner
                 status={(() => {
                   const l = creditNoteBalance(creditNote).label;
-                  return l === "Applied" ? "paid" : l === "Partially Applied" ? "partial" : "sent";
+                  return l === "Applied" ? "paid" : l === "Available" ? "sent" : l;
                 })()}
                 message={`Credit Note #${cnNumber} (${cType}): ${money(amt, currency)} total credit, ${money(
                   thousandthsToAmount(creditNoteBalance(creditNote).remainingCents),
@@ -2831,155 +2767,6 @@ function ApplyCreditToInvoiceModal({
             <DatePicker value={date} onChange={setDate} />
           </Field>
         </>
-      )}
-    </Modal>
-  );
-}
-
-// ---------- Import Payments CSV Modal ----------
-function ImportPaymentsCsvModal({
-  findInvoices,
-  onClose,
-  onImport,
-}: {
-  /** The invoices with these numbers (the file's), looked up on the server. */
-  findInvoices: (numbers: string[]) => Promise<InvoiceRow[]>;
-  onClose: () => void;
-  onImport: (rows: Array<Record<string, unknown>>) => Promise<void>;
-}) {
-  const [rows, setRows] = useState<Array<Record<string, unknown>>>([]);
-  const [errors, setErrors] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-
-  /** Case-insensitive column lookup by any of the given header names. */
-  const col = (r: Record<string, string>, ...names: string[]) => {
-    for (const k of Object.keys(r)) {
-      if (names.includes(k.trim().toLowerCase())) return String(r[k] ?? "").trim();
-    }
-    return "";
-  };
-
-  const handleFile = async (file: File | undefined) => {
-    if (!file) return;
-    let parsed: Array<Record<string, string>>;
-    try {
-      parsed = parseCsv(await readFileText(file));
-    } catch (e) {
-      setRows([]);
-      setErrors([`Couldn't read "${file.name}": ${e instanceof Error ? e.message : String(e)}`]);
-      return;
-    }
-    const numberCols = ["invoice", "invoice number", "invoice #", "invoice_number"];
-    let invoices: InvoiceRow[];
-    try {
-      invoices = await findInvoices(parsed.map((r) => col(r, ...numberCols)));
-    } catch (e) {
-      setRows([]);
-      setErrors([`Couldn't match the invoices: ${e instanceof Error ? e.message : String(e)}`]);
-      return;
-    }
-    const byNumber = new Map<string, InvoiceRow>();
-    for (const inv of invoices) {
-      if (inv.invoiceNumber) byNumber.set(inv.invoiceNumber.trim().toLowerCase(), inv);
-    }
-    // Validate every row and match it to an invoice before anything is imported.
-    const batchId = newRequestId();
-    const problems: string[] = [];
-    const ready: Array<Record<string, unknown>> = [];
-    parsed.forEach((r, idx) => {
-      const line = idx + 2;
-      const invNum = col(r, ...numberCols);
-      const date = col(r, "date", "payment date");
-      const amountText = col(r, "amount");
-      const method = col(r, "method", "type", "payment method");
-      const note = col(r, "notes", "note");
-      if (!invNum && !date && !amountText) return; // blank line
-      const inv = invNum ? byNumber.get(invNum.toLowerCase()) : undefined;
-      if (!invNum) problems.push(`Line ${line}: missing invoice number`);
-      else if (!inv) problems.push(`Line ${line}: no invoice numbered "${invNum}"`);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) problems.push(`Line ${line}: date must be YYYY-MM-DD`);
-      const amount = parseAmount(amountText);
-      if (amount === null || amount <= 0)
-        problems.push(`Line ${line}: amount must be a number greater than zero`);
-      const invCurrency = (inv?.currencyCode || defaultCurrency()).toUpperCase();
-      const currency = (col(r, "currency", "currency code") || invCurrency).toUpperCase();
-      if (inv && currency !== invCurrency) {
-        problems.push(`Line ${line}: invoice ${invNum} is in ${invCurrency}, not ${currency}`);
-      }
-      if (inv && amount !== null && amount > 0) {
-        ready.push({
-          invoiceSourceId: inv.sourceId,
-          clientSourceId: inv.clientSourceId ?? null,
-          date,
-          type: method || "Other",
-          amount: fromThousandths(toThousandths(amount)),
-          currencyCode: invCurrency,
-          note,
-          [CLIENT_REQUEST_ID_KEY]: `${batchId}-${ready.length}`,
-        });
-      }
-    });
-    if (parsed.length === 0) problems.push("No rows found in the CSV");
-    setErrors(problems);
-    setRows(problems.length ? [] : ready);
-  };
-
-  return (
-    <Modal
-      title="Import Invoice Payments (CSV)"
-      onClose={onClose}
-      footer={
-        <>
-          <button type="button" className="btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn primary"
-            disabled={busy || rows.length === 0}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onImport(rows);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {busy ? "Importing…" : `Import ${rows.length} Payment(s)`}
-          </button>
-        </>
-      }
-    >
-      <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-        Upload a CSV file with columns: <code>invoice, date, amount, currency, method, notes</code>.
-        Each payment is matched to an existing invoice by its number; dates use{" "}
-        <code>YYYY-MM-DD</code>.
-      </p>
-      <FileButton
-        accept=".csv,text/csv"
-        text="Choose CSV file"
-        onFile={(f) => void handleFile(f)}
-      />
-      {errors.length > 0 && (
-        <ul
-          style={{
-            margin: "8px 0 0",
-            paddingLeft: 18,
-            color: "var(--danger)",
-            fontSize: 12.5,
-          }}
-        >
-          {errors.slice(0, 20).map((er) => (
-            <li key={er}>{er}</li>
-          ))}
-          {errors.length > 20 && <li>…and {errors.length - 20} more</li>}
-        </ul>
-      )}
-      {rows.length > 0 && (
-        <div className="notice">
-          Ready to import {rows.length} payment(s), each matched to an invoice.
-        </div>
       )}
     </Modal>
   );

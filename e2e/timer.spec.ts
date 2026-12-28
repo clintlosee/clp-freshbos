@@ -1143,6 +1143,32 @@ test("an older copy of the timer from another tab doesn't undo newer typing", as
   await expect(page.getByLabel("Note")).toHaveValue(newer);
 });
 
+test("new timer from billed time uses the service's current setting", async ({ page }) => {
+  const client = await createClient(page);
+  const service = await create(page, "services", { name: uniq("Travel"), billable: true });
+  const note = uniq("Travel time");
+  const entry = await create(page, "timeEntries", {
+    clientSourceId: client.sourceId,
+    serviceSourceId: service.sourceId,
+    duration: 3600,
+    billable: true,
+    isLogged: true,
+    note,
+    startedAt: `${today()}T12:00:00`,
+  });
+  await api(page, "POST", `/api/resources/timeEntries/${entry.sourceId}/actions/mark_billed`, {});
+  await api(page, "PUT", `/api/resources/services/${service.sourceId}`, { billable: false });
+  await page.goto("/time-tracking");
+  await page
+    .getByRole("row")
+    .filter({ hasText: note })
+    .getByRole("button", { name: "Start or resume a timer for this entry" })
+    .click();
+  const timer = page.getByRole("complementary", { name: "Time Tracking Timer" });
+  await expect(timer.getByLabel("Service")).toHaveValue(service.sourceId);
+  await expect(timer.getByLabel("Billable")).not.toBeChecked();
+});
+
 // Billable follows the client and project in the timer until set by hand; then it stays as set.
 test("Billable set by hand in the timer stays when the client or project changes", async ({
   page,
@@ -1234,7 +1260,7 @@ test("a running timer syncs across browsers for the same user and stays hidden f
   await device2.goto("/login");
   await device2.getByLabel("Email or username").fill(timerOwner.email);
   await device2.getByLabel("Password").fill(timerOwner.password);
-  await device2.getByRole("button", { name: "Sign in" }).click();
+  await device2.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(device2.getByRole("button", { name: "Account menu" })).toBeVisible();
 
   const timer2 = device2.getByRole("complementary", { name: "Time Tracking Timer" });

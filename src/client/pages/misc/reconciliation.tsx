@@ -26,6 +26,8 @@ import { formatDate, money } from "../../lib/format";
 import { useCanRequest } from "../../lib/can";
 import { BankExpenseDialog } from "./BankExpenseDialog";
 import { MatchSeveralModal } from "./match-several";
+import { ReclassifyModal } from "./reclassify";
+import type { Classification } from "./reclassify";
 import { useMediaQuery } from "../../lib/use-media-query";
 import { useDuplicateExpenseCheck } from "../../components/duplicate-expense-check";
 
@@ -101,6 +103,8 @@ export type Tx = {
   currencyCode: string;
   match: Match | null;
   reconciled: boolean;
+  /** In a finished reconciliation but accounted for without a record: Reclassify (#1523). */
+  reclassifiable?: boolean;
   cleared: boolean;
 };
 
@@ -727,6 +731,15 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
                         >
                           {tx.match ? "Change" : "Match"}
                         </button>
+                      ) : canChange && tx.reclassifiable ? (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          title="Change its category, split or transfer. The amount and date stay."
+                          onClick={() => setMatchId(tx.sourceId)}
+                        >
+                          Reclassify
+                        </button>
                       ) : null}
                     </td>
                     {!phone && (
@@ -841,6 +854,8 @@ export type Candidate = {
   moneyIn?: boolean;
   /** Transfer candidates (#339): the pair Banking would suggest. */
   suggested?: boolean;
+  /** A payment's or other income's payment method (Check, Bank Transfer, Stripe…) (#1519). */
+  method?: string;
 };
 
 const MARKS: Array<{ type: string; label: string }> = [
@@ -870,6 +885,7 @@ export function MatchModal({
         candidates: Candidate[];
         groupSize?: number;
         groupReconciled?: boolean;
+        classification?: Classification;
       }>(`${txUrl}/match`),
   });
   const [busy, setBusy] = useState(false);
@@ -912,6 +928,17 @@ export function MatchModal({
   const { transaction: tx, groupSize } = q.data;
   const locked = tx.reconciled || q.data.groupReconciled;
   const amount = Number(tx.amount);
+  // A reconciled line booked to a category, a split or a transfer can still be reclassified (#1523).
+  if (tx.reconciled && tx.reclassifiable && !groupSize)
+    return (
+      <ReclassifyModal
+        tx={tx}
+        classification={q.data.classification ?? null}
+        transfers={q.data.candidates.filter((c) => c.type === "transfer")}
+        onClose={onClose}
+        onDone={onDone}
+      />
+    );
   if (groupSize || tx.reconciled)
     return (
       <Modal
@@ -1053,7 +1080,14 @@ export function MatchModal({
             {records.map((c) => (
               <tr key={`${c.type}-${c.sourceId}`}>
                 <td>{formatDate(c.date)}</td>
-                <td>{c.label}</td>
+                <td>
+                  {c.label}
+                  {c.method ? (
+                    <div className="muted" style={{ fontSize: 13 }}>
+                      {c.method}
+                    </div>
+                  ) : null}
+                </td>
                 <td style={{ textAlign: "right" }}>{money(c.amount, tx.currencyCode)}</td>
                 <td style={{ textAlign: "right" }}>
                   <button
