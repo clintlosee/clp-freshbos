@@ -48,6 +48,7 @@ import { isDraft } from "../reminders/reminders";
 import { loadReportBusinessInfo } from "../repositories/business-info";
 import { executeResourceAction, inTransaction } from "../repositories/resources";
 import { chargeSavedCardPatiently, detachStripePaymentMethod, isBankMethodType } from "../stripe";
+import { recordDeclinedCharge, stripeDeclineReason } from "./declined-charges";
 import type { SavedCardDetails, StripeConfig } from "../stripe";
 
 type RecordEvent = (type: string, source: string, payload: Record<string, unknown>) => void;
@@ -718,7 +719,12 @@ export const AUTOBILL_RETRY_DELAY_MS = 24 * 60 * 60 * 1000;
 export const AUTOBILL_MAX_AUTOMATIC_ATTEMPTS = 2;
 
 /** Failures a retry can't fix: the client must act (confirm with their bank, authorize debits again, pay by link). */
-const NOT_RETRYABLE = new Set(["authentication_required", "network_error", "mandate_missing"]);
+const NOT_RETRYABLE = new Set([
+  "authentication_required",
+  "network_error",
+  "mandate_missing",
+  "business_deleted",
+]);
 
 /**
  * Records a failed charge. While automatic attempts are left (and a retry could help), schedules the
@@ -1158,6 +1164,19 @@ export async function autoBillInvoice(
     result.code === "authentication_required"
       ? "The client's bank wants them to confirm this payment themselves."
       : result.message.replace(/^Stripe: /, "").slice(0, 300);
+  // Stripe declined it: listed under Online Payments → Declined (#1545). Never money received.
+  if (result.paymentIntentId)
+    recordDeclinedCharge(db, {
+      gateway: "Stripe",
+      attemptId: result.paymentIntentId,
+      chargeId: result.paymentIntentId,
+      currency,
+      invoices: [{ invoiceSourceId, amountMinor: currencyMinor(amount, currency) }],
+      clientSourceId: card.clientSourceId,
+      reason: stripeDeclineReason(result.code, message),
+      code: result.code,
+      kind: "autobill",
+    });
   const next = recordAutoBillFailure(db, invoiceSourceId, {
     attempt,
     paymentIntentId: result.paymentIntentId,

@@ -30,6 +30,7 @@ import { configureDocumentAssets } from "./services/document-assets";
 import { createIdentity } from "./directory/identity";
 import type { Identity } from "./directory/identity";
 import type { RunPlugin } from "./plugins/sandbox";
+import { settleUpdateSteps } from "./update-steps";
 import type { DirectoryClient } from "./directory/service";
 
 /** Prune `app_events` and expired auth rows every this many event inserts (and once at startup). */
@@ -130,6 +131,12 @@ export type AppDeps = {
     doName: string,
     event: { type: string; source: string; payload: Record<string, unknown> },
   ) => Promise<void>;
+  /** Whether this business is deleted (./runtime/deletion.ts): only payment webhooks still run. */
+  isDeleted?: () => boolean;
+  /** Closes this business for deletion: `tellDirectory` runs once the object is marked. */
+  closeBusiness?: (tellDirectory: () => Promise<void>) => Promise<void>;
+  /** Opens a restored business again, by its Durable Object's name. Throws when it isn't open yet. */
+  reopenIn?: (doName: string) => Promise<void>;
 };
 
 export type AppServices = AppDeps & {
@@ -166,6 +173,7 @@ export function prepareDatabase(deps: Pick<AppDeps, "db" | "sqlite" | "env">): v
       err instanceof Error ? err.message : err,
     );
   }
+  settleUpdateSteps(deps);
   setMeta(deps.sqlite, CLEANED_UP_KEY, today);
 }
 

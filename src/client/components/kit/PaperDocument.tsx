@@ -14,6 +14,7 @@ import {
   invoiceTermsDays,
   normalizePaymentTermsDays,
 } from "../../../shared/invoice-terms";
+import { documentDefaultsFor } from "../../../shared/document-defaults";
 import {
   DEFAULT_DOCUMENT_BRAND,
   DOCUMENT_ACCENT_SWATCHES,
@@ -29,8 +30,19 @@ import { taxRegistrationNumbers } from "../../../shared/document-style";
 import { computeDocumentTotals } from "../../pages/documents/totals";
 import { isValidHex } from "../../pages/settings/options";
 import { currencyOptions } from "../../pages/documents/locale";
+import { splitBilledWork } from "../../pages/documents/recurring-template";
 import { appendLines } from "../../pages/documents/unbilled-lines";
+import {
+  documentProjectId,
+  prefilledPoNumber,
+  suggestedPoNumber,
+} from "../../pages/documents/po-number";
 import { apiGet, useResourceList } from "../../lib/api";
+import {
+  projectAfterClientChange,
+  projectChoicesForClient,
+} from "../../pages/documents/invoice-project";
+import type { DocumentProjectOption } from "../../pages/documents/invoice-project";
 import {
   LateFeeEditor,
   ReminderRowsEditor,
@@ -128,6 +140,8 @@ export interface PaperLineItem {
   modernTimeEntries?: string[];
   /** The project a generated line bills, for the project's billed amount. */
   projectSourceId?: string;
+  /** This line bills a flat-rate project's price ("full") or the rest of it. Kept on save. */
+  flatRate?: "full" | "rest";
   /** Display name of the project assigned to this line (e.g. on credit note previews). */
   projectName?: string;
   /** The billable expense this line rebills. Kept on save; removing the line unbills the expense. */
@@ -182,6 +196,8 @@ export interface PaperClientInfo {
   lateFee?: LateFee | null;
   /** The client's own payment terms (days to pay); null when they use Settings → Invoices (#735). */
   paymentTermsDays?: number | null;
+  /** The client's PO number: a new document for them starts with it (#1556). */
+  poNumber?: string;
 }
 
 export interface PaperCompanyInfo {
@@ -206,6 +222,11 @@ export interface PaperDocumentData {
   dueDate?: string;
   poNumber?: string;
   referenceName?: string;
+  /**
+   * The project an invoice is linked to (#1575): "" for none. Undefined when the editor has no
+   * Project setting (the save then leaves the link alone).
+   */
+  projectSourceId?: string;
   currencyCode?: string;
   language?: string;
   client?: PaperClientInfo;
@@ -1327,6 +1348,16 @@ export interface PaperDocumentEditorProps {
   onCreateInlineClient?: (client: PaperClientInfo) => Promise<PaperClientInfo>;
   /** "edit" changes the page title from "New …" to "Edit …". */
   mode?: "new" | "edit";
+  /**
+   * Each project's PO number, by project id: a new document billing one project starts with its PO
+   * number rather than the client's (#1556).
+   */
+  projectPoNumbers?: ReadonlyMap<string, string>;
+  /**
+   * Invoices: the projects the Project setting offers (#1575). Only the chosen client's are listed;
+   * without it there is no Project setting.
+   */
+  projects?: readonly DocumentProjectOption[];
   /** The document's Attachments section (pages/documents/attachments.tsx), under Notes and Terms. */
   attachmentsSlot?: ReactNode;
   /** A file is uploading in `attachmentsSlot`: Save and Send wait for it. */
@@ -1348,6 +1379,11 @@ export interface PaperDocumentEditorProps {
    * reminders or late fee (each generated invoice gets its own), and no Send button.
    */
   recurringTemplate?: boolean;
+  /**
+   * Make Recurring on a new invoice: gets the lines a template can't keep. They leave the page while
+   * `recurringTemplate` is on, and come back when it is turned off.
+   */
+  onLinesLeftOff?: (lines: PaperLineItem[]) => void;
   /** Shown at the top of the settings panel (the recurring template's schedule and delivery). */
   settingsSlot?: ReactNode;
   /** What `settingsSlot` holds: leaving with a change to it asks first too. */
@@ -1393,6 +1429,8 @@ export function moveItem<T>(list: T[], from: number, to: number): T[] {
   return next;
 }
 
+const STARTER_LINE: PaperLineItem = { id: "line-1", name: "", description: "", rate: 0, qty: 1 };
+
 export function PaperDocumentEditor({
   type = "invoice",
   initialData,
@@ -1410,11 +1448,14 @@ export function PaperDocumentEditor({
   onSend,
   onCreateInlineClient,
   mode = "new",
+  projectPoNumbers,
+  projects,
   attachmentsSlot,
   attaching = false,
   renderUnbilledImport,
   heading,
   recurringTemplate = false,
+  onLinesLeftOff,
   settingsSlot,
   settingsValue,
   saveLabel,
@@ -1580,18 +1621,54 @@ export function PaperDocumentEditor({
   const [inlineClientSaving, setInlineClientSaving] = useState(false);
 
   const [lines, setLines] = useState<PaperLineItem[]>(
-    initialData?.lines && initialData.lines.length > 0
-      ? initialData.lines
-      : [
-          {
-            id: "line-1",
-            name: "",
-            description: "",
-            rate: 0,
-            qty: 1,
-          },
-        ],
+    initialData?.lines && initialData.lines.length > 0 ? initialData.lines : [STARTER_LINE],
   );
+  // A new document takes its project's PO number, else its client's, while the field is empty or
+  // still shows the one filled in; a PO number typed here is kept (#1556).
+  // The invoice's project (#1575): one of the chosen client's; another client's is cleared.
+  const projectSetting = Boolean(projects) && docType === "invoice" && !recurringTemplate;
+  const [projectId, setProjectId] = useState(initialData?.projectSourceId ?? "");
+  const projectClient = useRef(selectedClientId);
+  useEffect(() => {
+    if (projectClient.current === selectedClientId) return;
+    projectClient.current = selectedClientId;
+    setProjectId((current) => projectAfterClientChange(projects ?? [], current, selectedClientId));
+  }, [selectedClientId, projects]);
+  const projectChoices = useMemo(
+    () => projectChoicesForClient(projects ?? [], selectedClientId, projectId),
+    [projects, selectedClientId, projectId],
+  );
+  const linkedProject = projectSetting && projectId ? projectId : undefined;
+  const lineProject = linkedProject ?? documentProjectId(lines);
+  const poSuggestion = suggestedPoNumber({
+    clientPoNumber: selectedClient?.poNumber,
+    projectPoNumber: lineProject
+      ? (projectPoNumbers?.get(lineProject) ??
+        projects?.find((p) => p.id === lineProject)?.poNumber)
+      : undefined,
+  });
+  const lastPoSuggestion = useRef("");
+  useEffect(() => {
+    if (mode !== "new") return;
+    const previous = lastPoSuggestion.current;
+    if (poSuggestion === previous) return;
+    lastPoSuggestion.current = poSuggestion;
+    setPoNumber((current) => prefilledPoNumber(current, previous, poSuggestion));
+  }, [mode, poSuggestion]);
+  const leftOff = useRef<PaperLineItem[]>([]);
+  useEffect(() => {
+    if (!onLinesLeftOff) return;
+    const { kept, left } = recurringTemplate
+      ? splitBilledWork(lines)
+      : { kept: appendLines(lines, leftOff.current), left: [] };
+    if (left.length || leftOff.current.length) {
+      setLines(kept.length ? kept : [STARTER_LINE]);
+      onLinesLeftOff(left);
+    }
+    leftOff.current = left;
+    // Only when the switch is turned: lines can't be imported while it is on.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recurringTemplate]);
 
   // FreshBooks warns when a line sells more of an item than is in stock. A sent invoice already took
   // its saved quantities out of stock, so those count as available while it's edited.
@@ -1658,6 +1735,16 @@ export function PaperDocumentEditor({
 
   const [notes, setNotes] = useState(initialData?.notes ?? "");
   const [terms, setTerms] = useState(initialData?.terms ?? "");
+  // Default notes and terms (#1574, Settings → Invoices): a new document left empty starts with the
+  // business's once they load; whatever it came with, or was typed already, stays.
+  const defaults = documentDefaultsFor(business, docType);
+  const defaultsApplied = useRef(mode !== "new");
+  useEffect(() => {
+    if (defaultsApplied.current || business.isLoading) return;
+    defaultsApplied.current = true;
+    if (defaults.notes) setNotes((n) => (n.trim() ? n : defaults.notes));
+    if (defaults.terms) setTerms((t) => (t.trim() ? t : defaults.terms));
+  }, [business.isLoading, defaults.notes, defaults.terms]);
 
   const [proposalSections, setProposalSections] = useState<PaperProposalSection[]>(
     initialData?.proposalSections ?? [
@@ -1801,7 +1888,7 @@ export function PaperDocumentEditor({
   // The schedule covers the total without late fees, like a percentage deposit.
   const scheduleBaseMinor = Math.round(totals.depositBase * scaleFactor);
   const scheduleError =
-    docType === "invoice" && schedule
+    docType === "invoice" && !recurringTemplate && schedule
       ? validatePaymentSchedule(schedule, scheduleBaseMinor, currencyCode)
       : null;
   const scheduleAmounts = schedule
@@ -1873,6 +1960,7 @@ export function PaperDocumentEditor({
       issueDate,
       dueDate,
       poNumber: poNumber || undefined,
+      ...(projectSetting ? { projectSourceId: projectId } : {}),
       currencyCode,
       language,
       client: selectedClient,
@@ -3391,7 +3479,7 @@ export function PaperDocumentEditor({
                 </div>
               </fieldset>
 
-              {docType === "invoice" && schedule ? (
+              {docType === "invoice" && !recurringTemplate && schedule ? (
                 <div
                   className="ui-paper-schedule-editor"
                   aria-label="Payment schedule"
@@ -3820,6 +3908,46 @@ export function PaperDocumentEditor({
               >
                 <option value="estimate">{w("Estimate")}</option>
                 <option value="proposal">Rich Proposal</option>
+              </select>
+            </div>
+          ) : null}
+
+          {/* The invoice's project (#1575): what Assign to Project sets, limited to the client's projects */}
+          {projectSetting ? (
+            <div className="ui-settings-item" style={{ cursor: "default" }}>
+              <div style={{ minWidth: 0 }}>
+                <label
+                  htmlFor="paper-doc-project"
+                  className="ui-settings-item-title"
+                  style={{ display: "block", cursor: "pointer" }}
+                >
+                  Project
+                </label>
+                <div className="ui-settings-item-sub">
+                  {!selectedClientId
+                    ? "Choose a client first"
+                    : projectChoices.length === 0
+                      ? "This client has no projects"
+                      : (projectChoices.find((p) => p.id === projectId)?.name ?? "No project")}
+                </div>
+              </div>
+              <select
+                id="paper-doc-project"
+                className="select"
+                style={{ height: 30, fontSize: 12, width: 132, flexShrink: 0 }}
+                value={projectId}
+                disabled={!selectedClientId && !projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+              >
+                <option value="">No project</option>
+                {projectId && !projectChoices.some((p) => p.id === projectId) ? (
+                  <option value={projectId}>Project {projectId}</option>
+                ) : null}
+                {projectChoices.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
               </select>
             </div>
           ) : null}
