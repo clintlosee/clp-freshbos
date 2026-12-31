@@ -5,6 +5,13 @@
 import { checkedHourlyRate } from "../../shared/money";
 import { loadReportBusinessInfo, writeDefaultHourlyRate } from "../repositories/business-info";
 import { normalizePaymentTermsDays } from "../../shared/invoice-terms";
+import {
+  DOCUMENT_DEFAULT_KEYS,
+  DOCUMENT_DEFAULT_LABEL,
+  MAX_DEFAULT_TEXT_LENGTH,
+  normalizeDefaultText,
+} from "../../shared/document-defaults";
+import { keepLockedMonths } from "../repositories/locked-months";
 import { syncPeriodCloses } from "../repositories/period-closes";
 import { runFeeExpensesStep } from "../payments/fee-expenses";
 import { diffValues } from "../../shared/audit-changes";
@@ -477,6 +484,15 @@ export const updateSection = defineOp({
         if (lock && !isCalendarDate(lock))
           throw new OpError(400, "Lock date must be a date (YYYY-MM-DD), or empty to unlock");
       }
+      // Settings → Accounting → Accounting method (#1554): the reports' default.
+      if (
+        section === "accounting" &&
+        body.accountingMethod !== undefined &&
+        body.accountingMethod !== "accrual" &&
+        body.accountingMethod !== "cash"
+      ) {
+        throw new OpError(400, "Accounting method must be accrual or cash");
+      }
       // Settings → Invoices → Payment terms (#735): whole days, 0 (due on receipt) to 365.
       if (section === "invoices" && body.paymentTermsDays !== undefined) {
         const days = normalizePaymentTermsDays(body.paymentTermsDays);
@@ -486,6 +502,21 @@ export const updateSection = defineOp({
             "Payment terms must be a whole number of days from 0 (due on receipt) to 365",
           );
         body = { ...body, paymentTermsDays: days };
+      }
+      // Settings → Invoices → Default notes and terms (#1574): text, or null / "" for none.
+      if (section === "invoices") {
+        for (const key of DOCUMENT_DEFAULT_KEYS) {
+          const value = body[key];
+          if (value === undefined) continue;
+          if (value !== null && typeof value !== "string")
+            throw new OpError(400, `${DOCUMENT_DEFAULT_LABEL[key]} must be text`);
+          if (typeof value === "string" && value.length > MAX_DEFAULT_TEXT_LENGTH)
+            throw new OpError(
+              400,
+              `${DOCUMENT_DEFAULT_LABEL[key]} must be ${MAX_DEFAULT_TEXT_LENGTH.toLocaleString("en-US")} characters or fewer`,
+            );
+          body = { ...body, [key]: normalizeDefaultText(value) };
+        }
       }
       if (
         section === "time-tracking" &&
@@ -694,6 +725,8 @@ export const updateSection = defineOp({
       if (problem) throw new OpError(400, problem);
     }
     // Reminders and late fees (src/server/reminders): stored validated, with defaults filled in.
+    // A month that ended since the last start-up, before the books are opened.
+    if (section === "accounting") keepLockedMonths(ctx.db);
     const data = writeSettingsSection(
       ctx.db,
       section,

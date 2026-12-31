@@ -468,6 +468,11 @@ select,
 textarea {
   font: inherit;
 }
+/* The browser's own gray is only 3.75:1 on a dark card. */
+::placeholder {
+  color: var(--text-faint);
+  opacity: 1;
+}
 /* One-line selects draw the same chevron as the Select component (.ctl-trigger) in place of the
    browser's arrow. !important because some selects (the currency pickers, the editor's small selects)
    set an inline background or padding, which would otherwise drop the chevron or run text under it. */
@@ -876,6 +881,19 @@ a {
 }
 .update-steps p {
   margin: 6px 0 0;
+}
+.update-todo {
+  display: grid;
+  gap: 14px;
+  margin: 10px 0 0;
+  padding-left: 18px;
+}
+.update-todo p {
+  margin: 4px 0 0;
+}
+.update-todo a {
+  color: var(--accent);
+  font-weight: 600;
 }
 .update-panel-help {
   margin-right: auto;

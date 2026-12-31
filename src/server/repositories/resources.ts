@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { tookMoney } from "../payments/order-status";
 import {
   actionSavesMoney,
   canonicalMoneyKind,
@@ -329,6 +330,7 @@ import {
   normalizePaymentTermsDays,
 } from "../../shared/invoice-terms";
 import { paymentTermsDaysFor, termsDueDate } from "./payment-terms";
+import { documentDefaultsFor } from "../../shared/document-defaults";
 import { perDatabase } from "../runtime/per-database";
 
 export type ResourceName =
@@ -681,6 +683,41 @@ function sentValue(...values: unknown[]) {
 function sentId(body: Record<string, unknown>, key: string, alias: string) {
   const value = sentValue(body[key], body[alias]);
   return value === undefined ? undefined : str(value);
+}
+
+/**
+ * A new invoice's, estimate's or recurring template's PO number (#1556): the one the request sends
+ * (an empty one stays empty), else its project's, else its client's. The project is the one sent,
+ * or the one project its lines bill.
+ */
+function newDocumentPoNumber(
+  db: DatabaseClient,
+  body: Record<string, unknown>,
+  clientSourceId: string | null,
+  projectSourceId: string | null,
+  lines: ReadonlyArray<{ projectSourceId?: string | null }> = [],
+): string | null {
+  const sent = sentId(body, "poNumber", "po_number");
+  if (sent !== undefined) return sent;
+  const lineProjects = new Set(lines.map((l) => l.projectSourceId).filter(Boolean));
+  const project =
+    projectSourceId ?? (lineProjects.size === 1 ? String([...lineProjects][0]) : null);
+  const fromProject = project
+    ? db
+        .select({ poNumber: projects.poNumber })
+        .from(projects)
+        .where(eq(projects.sourceId, project))
+        .get()?.poNumber
+    : null;
+  if (fromProject?.trim()) return fromProject.trim();
+  const fromClient = clientSourceId
+    ? db
+        .select({ poNumber: clients.poNumber })
+        .from(clients)
+        .where(eq(clients.sourceId, clientSourceId))
+        .get()?.poNumber
+    : null;
+  return fromClient?.trim() || null;
 }
 
 function num(value: unknown): number {
@@ -1089,10 +1126,9 @@ function clientAddressBook(
  * the client's email nor a contact's (#1499). Templates moved to another client before v0.8.51 can
  * still hold the previous client's addresses; the editor and the list point them out.
  */
-function withRecipientsNotOnClient<T extends { clientSourceId: string | null; rawJson: unknown }>(
-  db: DatabaseClient,
-  rows: T[],
-): Array<T & { recipientsNotOnClient: string[] }> {
+export function withRecipientsNotOnClient<
+  T extends { clientSourceId: string | null; rawJson: unknown },
+>(db: DatabaseClient, rows: T[]): Array<T & { recipientsNotOnClient: string[] }> {
   const email = (r: T) => (isRecord(r.rawJson) ? r.rawJson.email : undefined);
   const book = clientAddressBook(
     db,
@@ -6427,8 +6463,16 @@ function availableOverpayment(
   return available;
 }
 
-/** Recomputes every active credit note of `clientSourceId` in one matching pass. */
-function recomputeClientCreditBalances(db: DatabaseClient, clientSourceId: string) {
+/**
+ * Recomputes every active credit note of `clientSourceId` in one matching pass. `givenBack`: after an
+ * import, what deleted uses give back per currency. When FreshBooks' credits together count more uses
+ * than there are payments for, no more than that comes off what each says is used.
+ */
+export function recomputeClientCreditBalances(
+  db: DatabaseClient,
+  clientSourceId: string,
+  givenBack?: Map<string, number>,
+) {
   const baseCurrency = loadReportBusinessInfo(db).baseCurrency;
   const clientCredits = db
     .select()
@@ -6442,10 +6486,12 @@ function recomputeClientCreditBalances(db: DatabaseClient, clientSourceId: strin
     .all();
   if (clientCredits.length === 0) return;
   const byNote = clientCreditPaymentsByNote(db, clientSourceId, undefined, clientCredits);
-  for (const cn of clientCredits) {
+  const ids = clientCredits.map((cn) => cn.sourceId);
+  const imported = givenBack ? loadImportedCreditPaid(db, ids) : new Map<string, number>();
+  const unexplained = new Map<string, number>();
+  const balances = clientCredits.map((cn) => {
     const creditPays = byNote.get(cn.sourceId) ?? [];
     const currency = cn.currencyCode || baseCurrency;
-    const totalCredit = round2(num(cn.amount), currency);
     const appliedAmount = round2(
       fromMinor(
         creditPays.reduce((s, p) => s + p.amountMinor, 0),
@@ -6458,6 +6504,22 @@ function recomputeClientCreditBalances(db: DatabaseClient, clientSourceId: strin
       3,
     );
     const usedAmount = round2(appliedAmount + refundedAmount, currency);
+    if (imported.has(cn.sourceId)) {
+      const before = unexplained.get(currency) ?? -(givenBack?.get(currency) ?? 0);
+      unexplained.set(currency, before + num(cn.paidAmount) - usedAmount);
+    }
+    return { cn, currency, appliedAmount, refundedAmount, usedAmount };
+  });
+  for (const { cn, currency, appliedAmount, refundedAmount, ...matched } of balances) {
+    const totalCredit = round2(num(cn.amount), currency);
+    const recorded = num(cn.paidAmount);
+    let { usedAmount } = matched;
+    if (givenBack && imported.has(cn.sourceId) && unexplained.get(currency)! > 0.0005) {
+      const back = givenBack.get(currency) ?? 0;
+      usedAmount = Math.max(usedAmount, round2(recorded - back, currency));
+      givenBack.set(currency, back - Math.max(0, recorded - usedAmount));
+    }
+    if (givenBack && usedAmount === recorded) continue;
     const remainingAmount = round2(Math.max(0, totalCredit - usedAmount), currency);
     const raw = isRecord(cn.rawJson) ? { ...cn.rawJson } : {};
     raw.amount = moneyObj(totalCredit, currency);
@@ -7328,6 +7390,41 @@ function changedSince(
   return Object.keys(was).filter(
     (k) => was[k] !== now[k] && !(k === "client" && now.client === client),
   );
+}
+
+/**
+ * Refuses (400) lines that bill work tracked for another client: their time, or their flat-rate
+ * project. Work already on the invoice stays, and restoring one brings back what was on it.
+ */
+function assertOwnClientsWork(
+  db: DatabaseClient,
+  invoiceSourceId: string,
+  clientSourceId: string | null,
+  lines: NormalizedLineItem[],
+  projectsBefore?: Set<string>,
+): void {
+  if (!clientSourceId) return;
+  const project = (id: string | null) =>
+    id ? db.select().from(projects).where(eq(projects.sourceId, id)).get() : undefined;
+  for (const id of new Set(lines.flatMap((l) => l.modernTimeEntries))) {
+    const te = db.select().from(timeEntries).where(eq(timeEntries.sourceId, id)).get();
+    if (!te || te.invoiceSourceId === invoiceSourceId) continue;
+    const client = te.clientSourceId ?? project(te.projectSourceId)?.clientSourceId;
+    if (client && client !== clientSourceId)
+      throw httpError(
+        400,
+        "This invoice has time tracked for another client on it. Remove that line, or choose the client the time is for.",
+      );
+  }
+  for (const id of new Set(lines.map((l) => l.projectSourceId))) {
+    if (!id || projectsBefore?.has(id)) continue;
+    const p = project(id);
+    if (p?.clientSourceId && p.clientSourceId !== clientSourceId && isFlatRateProject(p))
+      throw httpError(
+        400,
+        `The flat-rate project ${p.title || id} belongs to another client. Remove its line, or choose the project's client.`,
+      );
+  }
 }
 
 /**
@@ -8652,13 +8749,14 @@ function assertInvoiceLinksMovable(
     db
       .select({ gateway: onlinePaymentOrders.gateway })
       .from(onlinePaymentOrders)
-      .where(eq(onlinePaymentOrders.invoiceSourceId, invoiceSourceId))
+      // A declined attempt took no money: the invoice can still move (#1545).
+      .where(and(eq(onlinePaymentOrders.invoiceSourceId, invoiceSourceId), tookMoney))
       .get() ??
     (activePaymentIds.length
       ? db
           .select({ gateway: onlinePaymentOrders.gateway })
           .from(onlinePaymentOrders)
-          .where(inArray(onlinePaymentOrders.paymentSourceId, activePaymentIds))
+          .where(and(inArray(onlinePaymentOrders.paymentSourceId, activePaymentIds), tookMoney))
           .get()
       : undefined);
   if (order) {
@@ -9721,6 +9819,7 @@ function createTypedResourceImpl(
         language,
         vat_name: str(body.vatName ?? body.vat_name),
         vat_number: str(body.vatNumber ?? body.vat_number) ?? "",
+        po_number: str(body.poNumber ?? body.po_number) ?? "",
         note: str(body.note ?? body.notes),
         allow_late_fees: Boolean(body.allowLateFees ?? body.allow_late_fees ?? false),
         allow_late_notifications: Boolean(
@@ -9765,6 +9864,7 @@ function createTypedResourceImpl(
           fax: str(rawJson.fax),
           vatName: str(body.vatName ?? body.vat_name),
           vatNumber: str(body.vatNumber ?? body.vat_number),
+          poNumber: str(body.poNumber ?? body.po_number),
           note: str(body.note ?? body.notes),
           language,
           allowLateFees: Boolean(body.allowLateFees ?? body.allow_late_fees ?? false),
@@ -9915,6 +10015,7 @@ function createTypedResourceImpl(
         str(body.description) ?? math.lines[0]?.description ?? math.lines[0]?.name ?? "";
       const projectSourceId = str(body.projectSourceId ?? body.project_id ?? body.projectid);
       assertInvoiceProject(db, projectSourceId, clientSourceId);
+      const poNumber = newDocumentPoNumber(db, body, clientSourceId, projectSourceId, math.lines);
 
       // A payment schedule takes the place of a deposit (its first installment is the deposit).
       const schedule = paymentScheduleFromBody(
@@ -9963,7 +10064,7 @@ function createTypedResourceImpl(
         outstanding: moneyObj(math.totalAmount, currency),
         discount_value: String(math.discountRate),
         discount_total: moneyObj(math.discountAmount > 0 ? -math.discountAmount : 0, currency),
-        po_number: str(body.poNumber ?? body.po_number),
+        po_number: poNumber,
         description,
         notes: str(body.notes) ?? "",
         terms: str(body.terms) ?? "",
@@ -10012,7 +10113,7 @@ function createTypedResourceImpl(
           description: str(description),
           notes: str(body.notes),
           terms: str(body.terms),
-          poNumber: str(body.poNumber ?? body.po_number),
+          poNumber,
           discountValue: String(math.discountRate),
           discountTotal: fmt2(math.discountAmount > 0 ? -math.discountAmount : 0, currency),
           currencyCode: currency,
@@ -10082,6 +10183,7 @@ function createTypedResourceImpl(
         if (l.expenseSourceId) markExpenseInvoiced(db, l.expenseSourceId, sourceId);
       }
 
+      assertOwnClientsWork(db, sourceId, clientSourceId, math.lines);
       // Time listed on the lines is billed on this invoice (refused if it's already billed).
       linkTimeEntriesToInvoice(
         db,
@@ -10126,6 +10228,13 @@ function createTypedResourceImpl(
       );
       const uiStatus = str(body.uiStatus ?? body.ui_status ?? body.status) ?? "draft";
       const displayStatus = uiStatus === "draft" ? "draft" : "sent";
+      const poNumber = newDocumentPoNumber(
+        db,
+        body,
+        clientSourceId,
+        str(body.projectSourceId ?? body.project_id),
+        math.lines,
+      );
       const statusInt =
         uiStatus === "invoiced"
           ? 6
@@ -10223,7 +10332,7 @@ function createTypedResourceImpl(
         amount: moneyObj(math.totalAmount, currency),
         discount_total: moneyObj(math.discountAmount > 0 ? -math.discountAmount : 0, currency),
         discount_value: String(math.discountRate),
-        po_number: str(body.poNumber ?? body.po_number),
+        po_number: poNumber,
         description,
         notes: str(body.notes) ?? "",
         terms: str(body.terms) ?? "",
@@ -10259,7 +10368,7 @@ function createTypedResourceImpl(
           description: str(description),
           notes: str(body.notes),
           terms: str(body.terms),
-          poNumber: str(body.poNumber ?? body.po_number),
+          poNumber,
           discountValue: String(math.discountRate),
           discountTotal: fmt2(math.discountAmount > 0 ? -math.discountAmount : 0, currency),
           accepted: uiStatus === "accepted",
@@ -10855,6 +10964,7 @@ function createTypedResourceImpl(
         description: str(body.description) ?? "",
         due_date: str(body.dueDate ?? body.due_date),
         client_id: clientSourceId ? Number(clientSourceId) || clientSourceId : null,
+        po_number: str(body.poNumber ?? body.po_number),
         internal,
         budget,
         fixed_price: fixedPriceAmount,
@@ -10885,6 +10995,7 @@ function createTypedResourceImpl(
           budget: budget !== null ? String(budget) : null,
           dueDate: str(body.dueDate ?? body.due_date),
           internal,
+          poNumber: str(body.poNumber ?? body.po_number),
           projectManagerId: str(body.projectManagerId ?? body.project_manager_id),
           // Internal projects have no client to invite.
           clientAccess: !internal && Boolean(body.clientAccess ?? false),
@@ -11648,7 +11759,7 @@ function createTypedResourceImpl(
           description: str(body.description),
           notes: str(body.notes),
           terms: str(body.terms),
-          poNumber: str(body.poNumber),
+          poNumber: newDocumentPoNumber(db, body, clientSourceId, null, math.lines),
           discountValue: String(math.discountRate),
           discountTotal: fmt2(math.discountAmount, currency),
           amount: fmt2(math.totalAmount, currency),
@@ -11890,6 +12001,7 @@ const CLIENT_EXTRA_FIELDS = [
   ["sCountry", "s_country"],
   ["vatName", "vat_name"],
   ["vatNumber", "vat_number"],
+  ["poNumber", "po_number"],
   ["homePhone", "home_phone"],
   ["fax", "fax"],
 ] as const;
@@ -12138,7 +12250,7 @@ function updateTypedResourceImpl(
       if (!organization && !firstName && !lastName && !email) {
         throw httpError(400, "A client needs a name, a company name or an email address.");
       }
-      // Shipping address, tax ID, home phone and fax: kept unless the body sets them.
+      // Shipping address, tax ID, PO number, home phone and fax: kept unless the body sets them.
       const extra = Object.fromEntries(
         CLIENT_EXTRA_FIELDS.map(([column, rawKey]) => {
           const given = body[column] ?? body[rawKey];
@@ -12727,6 +12839,7 @@ function updateTypedResourceImpl(
         // again, newly listed time is billed here (refused when it is billed elsewhere).
         // A deleted invoice bills nothing until it's restored, which links them itself.
         const billed = Number(existing.visibilityState ?? 0) === 1 ? [] : math.lines;
+        assertOwnClientsWork(db, sourceId, clientSourceId, billed, projectsBefore);
         const listed = new Set(billed.flatMap((l) => l.modernTimeEntries));
         const dropped = db
           .select({ id: timeEntries.sourceId })
@@ -13942,6 +14055,8 @@ function updateTypedResourceImpl(
             : (existing.rateAmount as string | null);
       const dueSent = sentId(body, "dueDate", "due_date");
       const dueDate = dueSent !== undefined ? dueSent : (existing.dueDate as string | null);
+      const poSent = sentId(body, "poNumber", "po_number");
+      const poNumber = poSent !== undefined ? poSent : (existing.poNumber as string | null);
       const manager = sentId(body, "projectManagerId", "project_manager_id");
       const projectManagerId =
         manager === undefined ? (existing.projectManagerId as string | null) : manager;
@@ -13970,6 +14085,7 @@ function updateTypedResourceImpl(
         rate: rateAmount,
         budget,
         due_date: dueDate,
+        po_number: poNumber,
         ...(projectManagerId !== existing.projectManagerId
           ? { project_manager_id: projectManagerId, project_manager_name: null }
           : {}),
@@ -14031,6 +14147,7 @@ function updateTypedResourceImpl(
           rateAmount,
           budget: budget !== null ? String(budget) : null,
           dueDate,
+          poNumber,
           complete,
           active,
           projectManagerId,
@@ -15639,8 +15756,8 @@ function rematchRestoredRecord(db: DatabaseClient, matchType: string, sourceId: 
     let changed = false;
     try {
       const others = ids.filter((id) => id !== first);
-      if (records.length > 1 || others.length)
-        matchBankTransactionToSeveral(db, first, records, others);
+      if (records.length > 1 || others.length || was.remainder)
+        matchBankTransactionToSeveral(db, first, records, others, was.remainder ?? null);
       else matchBankTransaction(db, first, records[0]!);
     } catch (error) {
       const { status } = error as { status?: number };
@@ -16582,6 +16699,8 @@ function generateInvoiceFromTime(
           .where(eq(projects.sourceId, l.projectSourceId))
           .run();
     }
+  // Settings → Invoices → Default notes and terms (#1574), unless the request sends its own.
+  const invoiceDefaults = documentDefaultsFor(getBusinessProfile(db), "invoice");
   const newInvoice = createTypedResource(
     db,
     "invoices",
@@ -16596,6 +16715,8 @@ function generateInvoiceFromTime(
       // The client's payment terms, else the business's (#735), unless the request sets a due date.
       dueDate: str(body.dueDate ?? body.due_date) ?? termsDueDate(db, clientSourceId, today),
       status: "draft",
+      notes: str(body.notes) ?? invoiceDefaults.notes,
+      terms: str(body.terms) ?? invoiceDefaults.terms,
       lines: [...genLines.map(({ amount: _a, rateSource: _r, ...l }) => l), ...extraLines],
     },
     { rebillFlatProjects: body.rebill === true },

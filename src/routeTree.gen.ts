@@ -193,6 +193,7 @@ import { Route as ApiPortalTeamRouteImport } from "./routes/api/portal/team"
 import { Route as ApiPortalVerifyRouteImport } from "./routes/api/portal/verify"
 import { Route as ApiPublicLogoRouteImport } from "./routes/api/public/logo"
 import { Route as ApiReportsTypeRouteImport } from "./routes/api/reports/$type"
+import { Route as ApiReportsLockedMonthsRouteImport } from "./routes/api/reports/locked-months"
 import { Route as ApiResourcesResourceRouteImport } from "./routes/api/resources/$resource"
 import { Route as ApiRetainersSetupRouteImport } from "./routes/api/retainers/setup"
 import { Route as ApiSettingsSectionRouteImport } from "./routes/api/settings/$section"
@@ -259,7 +260,9 @@ import { Route as ApiBankingTransactionsListRouteImport } from "./routes/api/ban
 import { Route as ApiBillsSourceIdFilesRouteImport } from "./routes/api/bills/$sourceId/files"
 import { Route as ApiBusinessesBusinessIdAcceptRouteImport } from "./routes/api/businesses/$businessId/accept"
 import { Route as ApiBusinessesBusinessIdDeclineRouteImport } from "./routes/api/businesses/$businessId/decline"
+import { Route as ApiBusinessesBusinessIdDeleteRouteImport } from "./routes/api/businesses/$businessId/delete"
 import { Route as ApiBusinessesBusinessIdLeaveRouteImport } from "./routes/api/businesses/$businessId/leave"
+import { Route as ApiBusinessesBusinessIdRestoreRouteImport } from "./routes/api/businesses/$businessId/restore"
 import { Route as ApiCheckoutLinksSourceIdShareLinkRouteImport } from "./routes/api/checkout-links/$sourceId/share-link"
 import { Route as ApiClientsSourceIdCardRequestRouteImport } from "./routes/api/clients/$sourceId/card-request"
 import { Route as ApiClientsSourceIdDismissDuplicatesRouteImport } from "./routes/api/clients/$sourceId/dismiss-duplicates"
@@ -1332,6 +1335,11 @@ const ApiReportsTypeRoute = ApiReportsTypeRouteImport.update({
   path: "/api/reports/$type",
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiReportsLockedMonthsRoute = ApiReportsLockedMonthsRouteImport.update({
+  id: "/api/reports/locked-months",
+  path: "/api/reports/locked-months",
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiResourcesResourceRoute = ApiResourcesResourceRouteImport.update({
   id: "/api/resources/$resource",
   path: "/api/resources/$resource",
@@ -1700,10 +1708,22 @@ const ApiBusinessesBusinessIdDeclineRoute =
     path: "/$businessId/decline",
     getParentRoute: () => ApiBusinessesRoute,
   } as any)
+const ApiBusinessesBusinessIdDeleteRoute =
+  ApiBusinessesBusinessIdDeleteRouteImport.update({
+    id: "/$businessId/delete",
+    path: "/$businessId/delete",
+    getParentRoute: () => ApiBusinessesRoute,
+  } as any)
 const ApiBusinessesBusinessIdLeaveRoute =
   ApiBusinessesBusinessIdLeaveRouteImport.update({
     id: "/$businessId/leave",
     path: "/$businessId/leave",
+    getParentRoute: () => ApiBusinessesRoute,
+  } as any)
+const ApiBusinessesBusinessIdRestoreRoute =
+  ApiBusinessesBusinessIdRestoreRouteImport.update({
+    id: "/$businessId/restore",
+    path: "/$businessId/restore",
     getParentRoute: () => ApiBusinessesRoute,
   } as any)
 const ApiCheckoutLinksSourceIdShareLinkRoute =
@@ -2696,6 +2716,7 @@ export interface FileRoutesByFullPath {
   "/api/portal/verify": typeof ApiPortalVerifyRoute
   "/api/public/logo": typeof ApiPublicLogoRoute
   "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
+  "/api/reports/locked-months": typeof ApiReportsLockedMonthsRoute
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
   "/api/retainers/setup": typeof ApiRetainersSetupRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
@@ -2762,7 +2783,9 @@ export interface FileRoutesByFullPath {
   "/api/bills/$sourceId/files": typeof ApiBillsSourceIdFilesRouteWithChildren
   "/api/businesses/$businessId/accept": typeof ApiBusinessesBusinessIdAcceptRoute
   "/api/businesses/$businessId/decline": typeof ApiBusinessesBusinessIdDeclineRoute
+  "/api/businesses/$businessId/delete": typeof ApiBusinessesBusinessIdDeleteRoute
   "/api/businesses/$businessId/leave": typeof ApiBusinessesBusinessIdLeaveRoute
+  "/api/businesses/$businessId/restore": typeof ApiBusinessesBusinessIdRestoreRoute
   "/api/checkout-links/$sourceId/share-link": typeof ApiCheckoutLinksSourceIdShareLinkRoute
   "/api/clients/$sourceId/card-request": typeof ApiClientsSourceIdCardRequestRoute
   "/api/clients/$sourceId/dismiss-duplicates": typeof ApiClientsSourceIdDismissDuplicatesRoute
@@ -3086,6 +3109,7 @@ export interface FileRoutesByTo {
   "/api/portal/verify": typeof ApiPortalVerifyRoute
   "/api/public/logo": typeof ApiPublicLogoRoute
   "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
+  "/api/reports/locked-months": typeof ApiReportsLockedMonthsRoute
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
   "/api/retainers/setup": typeof ApiRetainersSetupRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
@@ -3152,7 +3176,9 @@ export interface FileRoutesByTo {
   "/api/bills/$sourceId/files": typeof ApiBillsSourceIdFilesRouteWithChildren
   "/api/businesses/$businessId/accept": typeof ApiBusinessesBusinessIdAcceptRoute
   "/api/businesses/$businessId/decline": typeof ApiBusinessesBusinessIdDeclineRoute
+  "/api/businesses/$businessId/delete": typeof ApiBusinessesBusinessIdDeleteRoute
   "/api/businesses/$businessId/leave": typeof ApiBusinessesBusinessIdLeaveRoute
+  "/api/businesses/$businessId/restore": typeof ApiBusinessesBusinessIdRestoreRoute
   "/api/checkout-links/$sourceId/share-link": typeof ApiCheckoutLinksSourceIdShareLinkRoute
   "/api/clients/$sourceId/card-request": typeof ApiClientsSourceIdCardRequestRoute
   "/api/clients/$sourceId/dismiss-duplicates": typeof ApiClientsSourceIdDismissDuplicatesRoute
@@ -3477,6 +3503,7 @@ export interface FileRoutesById {
   "/api/portal/verify": typeof ApiPortalVerifyRoute
   "/api/public/logo": typeof ApiPublicLogoRoute
   "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
+  "/api/reports/locked-months": typeof ApiReportsLockedMonthsRoute
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
   "/api/retainers/setup": typeof ApiRetainersSetupRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
@@ -3543,7 +3570,9 @@ export interface FileRoutesById {
   "/api/bills/$sourceId/files": typeof ApiBillsSourceIdFilesRouteWithChildren
   "/api/businesses/$businessId/accept": typeof ApiBusinessesBusinessIdAcceptRoute
   "/api/businesses/$businessId/decline": typeof ApiBusinessesBusinessIdDeclineRoute
+  "/api/businesses/$businessId/delete": typeof ApiBusinessesBusinessIdDeleteRoute
   "/api/businesses/$businessId/leave": typeof ApiBusinessesBusinessIdLeaveRoute
+  "/api/businesses/$businessId/restore": typeof ApiBusinessesBusinessIdRestoreRoute
   "/api/checkout-links/$sourceId/share-link": typeof ApiCheckoutLinksSourceIdShareLinkRoute
   "/api/clients/$sourceId/card-request": typeof ApiClientsSourceIdCardRequestRoute
   "/api/clients/$sourceId/dismiss-duplicates": typeof ApiClientsSourceIdDismissDuplicatesRoute
@@ -3869,6 +3898,7 @@ export interface FileRouteTypes {
     | "/api/portal/verify"
     | "/api/public/logo"
     | "/api/reports/$type"
+    | "/api/reports/locked-months"
     | "/api/resources/$resource"
     | "/api/retainers/setup"
     | "/api/settings/$section"
@@ -3935,7 +3965,9 @@ export interface FileRouteTypes {
     | "/api/bills/$sourceId/files"
     | "/api/businesses/$businessId/accept"
     | "/api/businesses/$businessId/decline"
+    | "/api/businesses/$businessId/delete"
     | "/api/businesses/$businessId/leave"
+    | "/api/businesses/$businessId/restore"
     | "/api/checkout-links/$sourceId/share-link"
     | "/api/clients/$sourceId/card-request"
     | "/api/clients/$sourceId/dismiss-duplicates"
@@ -4259,6 +4291,7 @@ export interface FileRouteTypes {
     | "/api/portal/verify"
     | "/api/public/logo"
     | "/api/reports/$type"
+    | "/api/reports/locked-months"
     | "/api/resources/$resource"
     | "/api/retainers/setup"
     | "/api/settings/$section"
@@ -4325,7 +4358,9 @@ export interface FileRouteTypes {
     | "/api/bills/$sourceId/files"
     | "/api/businesses/$businessId/accept"
     | "/api/businesses/$businessId/decline"
+    | "/api/businesses/$businessId/delete"
     | "/api/businesses/$businessId/leave"
+    | "/api/businesses/$businessId/restore"
     | "/api/checkout-links/$sourceId/share-link"
     | "/api/clients/$sourceId/card-request"
     | "/api/clients/$sourceId/dismiss-duplicates"
@@ -4649,6 +4684,7 @@ export interface FileRouteTypes {
     | "/api/portal/verify"
     | "/api/public/logo"
     | "/api/reports/$type"
+    | "/api/reports/locked-months"
     | "/api/resources/$resource"
     | "/api/retainers/setup"
     | "/api/settings/$section"
@@ -4715,7 +4751,9 @@ export interface FileRouteTypes {
     | "/api/bills/$sourceId/files"
     | "/api/businesses/$businessId/accept"
     | "/api/businesses/$businessId/decline"
+    | "/api/businesses/$businessId/delete"
     | "/api/businesses/$businessId/leave"
+    | "/api/businesses/$businessId/restore"
     | "/api/checkout-links/$sourceId/share-link"
     | "/api/clients/$sourceId/card-request"
     | "/api/clients/$sourceId/dismiss-duplicates"
@@ -5008,6 +5046,7 @@ export interface RootRouteChildren {
   ApiPortalVerifyRoute: typeof ApiPortalVerifyRoute
   ApiPublicLogoRoute: typeof ApiPublicLogoRoute
   ApiReportsTypeRoute: typeof ApiReportsTypeRouteWithChildren
+  ApiReportsLockedMonthsRoute: typeof ApiReportsLockedMonthsRoute
   ApiResourcesResourceRoute: typeof ApiResourcesResourceRouteWithChildren
   ApiRetainersSetupRoute: typeof ApiRetainersSetupRouteWithChildren
   ApiSystemErrorTrackingTestRoute: typeof ApiSystemErrorTrackingTestRoute
@@ -6379,6 +6418,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiReportsTypeRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/api/reports/locked-months": {
+      id: "/api/reports/locked-months"
+      path: "/api/reports/locked-months"
+      fullPath: "/api/reports/locked-months"
+      preLoaderRoute: typeof ApiReportsLockedMonthsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/api/resources/$resource": {
       id: "/api/resources/$resource"
       path: "/api/resources/$resource"
@@ -6841,11 +6887,25 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiBusinessesBusinessIdDeclineRouteImport
       parentRoute: typeof ApiBusinessesRoute
     }
+    "/api/businesses/$businessId/delete": {
+      id: "/api/businesses/$businessId/delete"
+      path: "/$businessId/delete"
+      fullPath: "/api/businesses/$businessId/delete"
+      preLoaderRoute: typeof ApiBusinessesBusinessIdDeleteRouteImport
+      parentRoute: typeof ApiBusinessesRoute
+    }
     "/api/businesses/$businessId/leave": {
       id: "/api/businesses/$businessId/leave"
       path: "/$businessId/leave"
       fullPath: "/api/businesses/$businessId/leave"
       preLoaderRoute: typeof ApiBusinessesBusinessIdLeaveRouteImport
+      parentRoute: typeof ApiBusinessesRoute
+    }
+    "/api/businesses/$businessId/restore": {
+      id: "/api/businesses/$businessId/restore"
+      path: "/$businessId/restore"
+      fullPath: "/api/businesses/$businessId/restore"
+      preLoaderRoute: typeof ApiBusinessesBusinessIdRestoreRouteImport
       parentRoute: typeof ApiBusinessesRoute
     }
     "/api/checkout-links/$sourceId/share-link": {
@@ -7935,13 +7995,17 @@ const ApiBackupsRouteWithChildren = ApiBackupsRoute._addFileChildren(
 interface ApiBusinessesRouteChildren {
   ApiBusinessesBusinessIdAcceptRoute: typeof ApiBusinessesBusinessIdAcceptRoute
   ApiBusinessesBusinessIdDeclineRoute: typeof ApiBusinessesBusinessIdDeclineRoute
+  ApiBusinessesBusinessIdDeleteRoute: typeof ApiBusinessesBusinessIdDeleteRoute
   ApiBusinessesBusinessIdLeaveRoute: typeof ApiBusinessesBusinessIdLeaveRoute
+  ApiBusinessesBusinessIdRestoreRoute: typeof ApiBusinessesBusinessIdRestoreRoute
 }
 
 const ApiBusinessesRouteChildren: ApiBusinessesRouteChildren = {
   ApiBusinessesBusinessIdAcceptRoute: ApiBusinessesBusinessIdAcceptRoute,
   ApiBusinessesBusinessIdDeclineRoute: ApiBusinessesBusinessIdDeclineRoute,
+  ApiBusinessesBusinessIdDeleteRoute: ApiBusinessesBusinessIdDeleteRoute,
   ApiBusinessesBusinessIdLeaveRoute: ApiBusinessesBusinessIdLeaveRoute,
+  ApiBusinessesBusinessIdRestoreRoute: ApiBusinessesBusinessIdRestoreRoute,
 }
 
 const ApiBusinessesRouteWithChildren = ApiBusinessesRoute._addFileChildren(
@@ -8967,6 +9031,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPortalVerifyRoute: ApiPortalVerifyRoute,
   ApiPublicLogoRoute: ApiPublicLogoRoute,
   ApiReportsTypeRoute: ApiReportsTypeRouteWithChildren,
+  ApiReportsLockedMonthsRoute: ApiReportsLockedMonthsRoute,
   ApiResourcesResourceRoute: ApiResourcesResourceRouteWithChildren,
   ApiRetainersSetupRoute: ApiRetainersSetupRouteWithChildren,
   ApiSystemErrorTrackingTestRoute: ApiSystemErrorTrackingTestRoute,

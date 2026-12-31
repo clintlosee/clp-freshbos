@@ -128,7 +128,8 @@ import {
 import type { QuickExpenseDraft } from "../lib/expense-form";
 import { projectExpenseMarkup } from "../../shared/project-settings";
 import { NewExpenseCategory } from "../components/new-expense-category";
-import { invoiceProjectChoices } from "./documents/invoice-list";
+import { invoiceProjectChoices, isDraftInvoice } from "./documents/invoice-list";
+import { documentProjectOptions } from "./documents/invoice-project";
 import { expenseEntryTotals, expenseTaxesForEntry } from "../../shared/expense-tax";
 import { clientIdParam, useNewDocumentClientId } from "../lib/new-document-search";
 import { fromMinor, toMinor } from "../../shared/business";
@@ -143,6 +144,7 @@ import {
 } from "../../shared/money";
 import {
   defaultLateFee,
+  isBadDebtLine,
   isImportAdjustmentLine,
   isLateFeeLine,
   normalizeLateFee,
@@ -176,7 +178,8 @@ import type { RecurringExpense, ScheduleValues } from "./recurring-schedule";
 import { RecurringTemplateSettings } from "./documents/recurring-template-settings";
 import { CLIENT_REQUEST_ID_KEY, EXPECTED_VERSION_KEY } from "../../shared/record-version";
 import {
-  splitImportedUnbilled,
+  firstIssueDate,
+  splitBilledWork,
   templateBody,
   templateSettingsFrom,
   pastNextDateProblem,
@@ -378,6 +381,7 @@ export function mapClientRowToPaperClient(
     vatNumber,
     vatName,
     language,
+    poNumber: clientRow?.poNumber?.trim() || undefined,
     currencyCode: clientRow?.currencyCode || (cRaw.currency_code as string) || undefined,
     paymentTermsDays: clientRow ? clientPaymentTermsDays(cRaw) : null,
     lateReminders: clientRow ? normalizeReminders(clientRow.lateRemindersJson) : null,
@@ -394,6 +398,9 @@ function lineExpenseId(l: Raw): string | undefined {
 export function mapRawLinesToPaperLines(raw?: Raw): PaperLineItem[] {
   const arr = (raw?.lines as Raw[] | undefined) ?? [];
   return arr.map((l, idx) => {
+    const time = l.modern_time_entries ?? l.modernTimeEntries;
+    const project = l.project_id ?? l.projectSourceId;
+    const flatRate = l.flat_rate ?? l.flatRate;
     // At most UNIT_COST_DECIMALS, as stored: a 33.335 rate never shows as 33.334999084472656.
     const rate = normalizeUnitCost(amt(l.rate ?? l.unitCost ?? l.unit_cost ?? 0));
     const qty = lineQty(l);
@@ -416,11 +423,9 @@ export function mapRawLinesToPaperLines(raw?: Raw): PaperLineItem[] {
       taxPercent2,
       ...(booleanFlag(l.compoundedTax ?? l.compounded_tax) ? { compoundedTax: true } : {}),
       lineTotal,
-      modernTimeEntries: Array.isArray(l.modern_time_entries)
-        ? (l.modern_time_entries as unknown[]).map(String)
-        : [],
-      projectSourceId:
-        l.project_id != null && l.project_id !== "" ? String(l.project_id) : undefined,
+      modernTimeEntries: Array.isArray(time) ? time.map(String) : [],
+      projectSourceId: project != null && project !== "" ? String(project) : undefined,
+      ...(flatRate === "full" || flatRate === "rest" ? { flatRate } : {}),
       ...(lineExpenseId(l) ? { expenseSourceId: lineExpenseId(l) } : {}),
       ...(isLateFeeLine(l) ? { lateFee: true } : {}),
       ...(isImportAdjustmentLine(l) ? { importAdjustment: true } : {}),
@@ -451,6 +456,20 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
   const clientsQuery = useClientsByIds(clientIds);
   const itemsQuery = useResourceList<GenericRow>("items");
   const servicesQuery = useResourceList<GenericRow>("services");
+  // Each project's PO number: a new document billing one project starts with it (#1556).
+  const projectsQuery = useResourceList<GenericRow>("projects");
+  const projectOptions = useMemo(
+    () => documentProjectOptions(projectsQuery.data ?? []),
+    [projectsQuery.data],
+  );
+  const projectPoNumbers = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projectsQuery.data ?? []) {
+      const po = String((p as GenericRow & { poNumber?: string | null }).poNumber ?? "").trim();
+      if (po) map.set(String(p.sourceId), po);
+    }
+    return map;
+  }, [projectsQuery.data]);
   const { taxesQuery, taxes } = useEditorTaxes();
   const taxRowsForCatalog = taxes?.active;
 
@@ -548,9 +567,10 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
   const { canCreateTax, createTax } = useInlineCreateTax();
   const editorActions: Pick<
     PaperDocumentEditorProps,
-    "linesNotice" | "onUpdateClient" | "onCreateTax" | "isCompound"
+    "linesNotice" | "onUpdateClient" | "onCreateTax" | "isCompound" | "projectPoNumbers"
   > = {
     isCompound: taxes?.isCompound,
+    projectPoNumbers,
     linesNotice,
     onUpdateClient: async (c, changed) => {
       if (!c.id) throw new Error("This client hasn't been saved yet.");
@@ -581,6 +601,8 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
     catalogItems,
     availableTaxes: taxes?.options,
     clientsList: (clientsQuery.data ?? []) as ClientRow[],
+    /** The invoice editor's Project setting (#1575). */
+    projectOptions,
     /** The document's client is still loading (wait before opening the editor on it). */
     clientLoading: clientsQuery.isLoading,
     loading,
@@ -600,12 +622,23 @@ function firstLineDescription(lines: PaperDocumentData["lines"]): string {
  */
 export function paperDocToUpdateBody(
   doc: PaperDocumentData,
-  saved: { description: unknown; lines: PaperDocumentData["lines"] | undefined },
+  saved: {
+    description: unknown;
+    lines: PaperDocumentData["lines"] | undefined;
+    /** The invoice's saved project ("" for none): an unchanged link isn't sent again. */
+    projectSourceId?: string;
+  },
   statusOverride?: string,
 ): Record<string, unknown> {
   const body = paperDocToApiBody(doc, statusOverride);
   const stored = typeof saved.description === "string" ? saved.description.trim() : "";
   if (stored && stored !== firstLineDescription(saved.lines ?? []).trim()) delete body.description;
+  if (
+    saved.projectSourceId !== undefined &&
+    doc.projectSourceId !== undefined &&
+    (doc.projectSourceId || "") === saved.projectSourceId
+  )
+    delete body.projectSourceId;
   return body;
 }
 
@@ -649,6 +682,7 @@ export function paperDocToApiBody(
       // The expense this line rebills (null for none): a removed line unbills it on the server.
       expenseSourceId: l.expenseSourceId ?? null,
       ...(l.projectSourceId ? { projectSourceId: l.projectSourceId } : {}),
+      ...(l.flatRate ? { flatRate: l.flatRate } : {}),
       // The catalog item it sells: stock moves with it once the invoice is sent.
       ...(l.itemSourceId ? { itemSourceId: l.itemSourceId } : {}),
       ...(l.accountSourceId !== undefined ? { accountSourceId: l.accountSourceId } : {}),
@@ -696,6 +730,14 @@ export function paperDocToApiBody(
     depositPercent: doc.depositPercent,
     depositAmount: doc.depositAmount ?? 0,
     ...(doc.type === "invoice" ? { allowPartialPayments: doc.allowPartialPayments ?? null } : {}),
+    // The invoice's project (#1575): saved as Assign to Project saves it (null for none).
+    ...(doc.type === "invoice" && doc.projectSourceId !== undefined
+      ? { projectSourceId: doc.projectSourceId || null }
+      : {}),
+    // The invoice's project (#1575): saved as Assign to Project saves it (null for none).
+    ...(doc.type === "invoice" && doc.projectSourceId !== undefined
+      ? { projectSourceId: doc.projectSourceId || null }
+      : {}),
     // A payment schedule (null removes it), when the editor sent one.
     ...(doc.type === "invoice" && doc.paymentScheduleInput !== undefined
       ? { paymentSchedule: doc.paymentScheduleInput }
@@ -832,11 +874,16 @@ export function InvoiceFormPage() {
   // One request id for this new invoice: Save clicked twice still makes one invoice.
   const createInvoice = useCreateResource<InvoiceRow>("invoices", { idempotent: true });
   const preselectedClientId = useNewDocumentClientId();
+  // A project's "Create a blank invoice" opens this page for its client and project (#1576).
+  const preselectedProjectId = clientIdParam(
+    (useSearch({ strict: false }) as Record<string, unknown>).projectId,
+  );
   const {
     editorActions,
     paperClients,
     catalogItems,
     availableTaxes,
+    projectOptions,
     loading: resourcesLoading,
   } = usePaperEditorResources([preselectedClientId]);
 
@@ -854,9 +901,11 @@ export function InvoiceFormPage() {
   // FreshBooks' "Make Recurring": saving makes a recurring template from this invoice instead.
   const [makeRecurring, setMakeRecurring] = useState(false);
   const [client, setClient] = useState<PaperClientInfo | undefined>();
+  const [leftOff, setLeftOff] = useState<PaperLineItem[]>([]);
   const [recurring, setRecurring, recurringClientChanged] = useTemplateSettings(
     null,
     client ?? preselectedClient,
+    splitBilledWork(leftOff),
   );
   const saveRecurring = useSaveRecurringTemplate();
   const [recurringOnlinePayments, setRecurringOnlinePayments] = useState(true);
@@ -926,9 +975,11 @@ export function InvoiceFormPage() {
           documentNumber: "",
           currencyCode: defaultCurrency(),
           client: preselectedClient,
+          projectSourceId: preselectedClientId ? (preselectedProjectId ?? "") : "",
           terms: "",
           notes: "",
         }}
+        projects={projectOptions}
         clients={paperClients}
         onSearchClients={searchPaperClients}
         catalogItems={catalogItems}
@@ -949,6 +1000,13 @@ export function InvoiceFormPage() {
         // fee of its own (each invoice it makes gets the client's), so they're hidden, as in the
         // template editor, rather than shown and dropped.
         recurringTemplate={makeRecurring}
+        onLinesLeftOff={setLeftOff}
+        linesNotice={
+          <>
+            {editorActions.linesNotice}
+            <LeftOffNotice lines={leftOff} unbilled />
+          </>
+        }
         onClientChange={setClient}
         onOnlinePaymentsChange={setRecurringOnlinePayments}
         settingsSlot={
@@ -1042,6 +1100,7 @@ export function InvoiceEditPage() {
     availableTaxes,
     clientsList,
     clientLoading,
+    projectOptions,
     loading: resourcesLoading,
   } = usePaperEditorResources([data?.data?.clientSourceId]);
   const createInlineClient = useInlineClientCreator(data?.data?.currencyCode ?? undefined);
@@ -1078,8 +1137,20 @@ export function InvoiceEditPage() {
   const matchedClientRow = clientsList.find((c) => c.sourceId === inv.clientSourceId);
   const clientInfo = mapClientRowToPaperClient(matchedClientRow, raw);
   const lines = mapRawLinesToPaperLines(raw);
-  // What the invoice was saved with, so an edit that leaves the description alone keeps it.
-  const saved = { description: raw.description, lines };
+  const savedProject = raw.projectSourceId ?? raw.project_id;
+  // What the invoice was saved with, so an edit that leaves the description (or the project) alone
+  // keeps it.
+  const saved = {
+    description: raw.description,
+    lines,
+    projectSourceId:
+      savedProject !== undefined &&
+      savedProject !== null &&
+      savedProject !== "" &&
+      savedProject !== 0
+        ? String(savedProject)
+        : "",
+  };
   // What the payments add up to (can be more than the total when overpaid).
   const paidAmount =
     inv.paidAmount != null
@@ -1094,6 +1165,7 @@ export function InvoiceEditPage() {
     issueDate: inv.createDate ?? today,
     dueDate: inv.dueDate ?? inv.createDate ?? today,
     poNumber: String(raw.po_number ?? raw.poNumber ?? ""),
+    projectSourceId: saved.projectSourceId,
     currencyCode: inv.currencyCode ?? defaultCurrency(),
     language: raw.language ? String(raw.language) : undefined,
     client: clientInfo,
@@ -1189,6 +1261,7 @@ export function InvoiceEditPage() {
           />
         }
         renderUnbilledImport={renderUnbilledImport}
+        projects={projectOptions}
       />
 
       {pendingSendDoc && (
@@ -1264,26 +1337,25 @@ function useSaveRecurringTemplate() {
       toast("Please select or add a client before saving", "error");
       return false;
     }
+    // An empty line isn't a $0 item.
+    const lines = doc.lines.filter((l) => l.name?.trim() || l.description?.trim() || l.rate);
     const problem =
       scheduleProblem(settings.schedule, "invoice", Number(existing?.occurrences ?? 0)) ??
       templateSettingsProblem(settings) ??
-      pastNextDateProblem(settings.schedule.nextDate, today, existing?.nextDate);
+      pastNextDateProblem(settings.schedule.nextDate, today, existing?.nextDate) ??
+      (lines.length || settings.unbilled.time || settings.unbilled.expenses
+        ? null
+        : "Add a line, or turn on the client's unbilled time or expenses");
     if (problem) {
       toast(problem, "error");
       return false;
     }
-    const invoiceBody = paperDocToApiBody(doc);
-    const imported = splitImportedUnbilled(invoiceBody.lines);
-    const body = templateBody(invoiceBody, settings, {
+    const body = templateBody(paperDocToApiBody({ ...doc, lines }), settings, {
       createDate: existing?.createDate || today,
       occurrences: Number(existing?.occurrences ?? 0),
       isNew: !existing,
       description: existing?.description,
     });
-    if (imported.time || imported.expenses)
-      toast(
-        "Imported unbilled time and expenses are billed once, so they aren't kept on the template. Its unbilled time and expenses line bills new ones on each invoice.",
-      );
     try {
       const res = existing
         ? await apiSend<{ data: { sourceId: string } }>(
@@ -1409,6 +1481,22 @@ export function templateEditorData(
   };
 }
 
+/** Says which lines a template can't keep (splitBilledWork). `unbilled`: no invoice has them yet. */
+function LeftOffNotice({ lines, unbilled }: { lines: PaperLineItem[]; unbilled?: boolean }) {
+  if (!lines.length) return null;
+  const one = lines.length === 1;
+  return (
+    <div className="notice" role="note" style={{ marginBottom: 12 }}>
+      {one ? "1 line" : `${lines.length} lines`} for tracked time, flat-rate projects or expenses{" "}
+      {one ? "was" : "were"} left off, because that work is billed once. The unbilled time and
+      expenses options in the settings add what isn't billed yet to each invoice.
+      {unbilled && splitBilledWork(lines).flatPrice
+        ? " A project's flat price needs an invoice of its own."
+        : null}
+    </div>
+  );
+}
+
 /**
  * The settings of a stored template (`tpl`) or a new one. A new template is due on its client's
  * payment terms, else the business's (#735), whichever client is picked, until the number of days
@@ -1417,16 +1505,35 @@ export function templateEditorData(
 function useTemplateSettings(
   tpl: RecurringTemplateRow | null | undefined,
   client: PaperClientInfo | undefined,
+  /**
+   * What a template made from an invoice starts with, and the work left off its lines: that turns on
+   * the option that bills such work, until the person chooses otherwise.
+   */
+  start?: { nextDate?: string; time: boolean; expenses: boolean },
 ): [TemplateSettingsValues, (next: TemplateSettingsValues) => void, boolean] {
   const today = useToday();
   const businessTermsDays = useBusinessProfile().paymentTermsDays;
   const termsDays = client?.paymentTermsDays ?? businessTermsDays;
   const [edited, setEdited] = useState<TemplateSettingsValues | null>(null);
   const [dueTyped, setDueTyped] = useState(false);
-  const settings = edited ?? templateSettingsFrom(tpl, today, termsDays);
-  const value = tpl || dueTyped ? settings : { ...settings, dueOffsetDays: String(termsDays) };
+  const [chosen, setChosen] = useState<{ time?: boolean; expenses?: boolean }>({});
+  const initial = templateSettingsFrom(tpl, today, termsDays);
+  if (start?.nextDate) initial.schedule.nextDate = start.nextDate;
+  const settings = edited ?? initial;
+  const value = {
+    ...settings,
+    ...(tpl || dueTyped ? {} : { dueOffsetDays: String(termsDays) }),
+    unbilled: {
+      ...settings.unbilled,
+      time: chosen.time ?? (initial.unbilled.time || Boolean(start?.time)),
+      expenses: chosen.expenses ?? (initial.unbilled.expenses || Boolean(start?.expenses)),
+    },
+  };
   const onChange = (next: TemplateSettingsValues) => {
     if (next.dueOffsetDays !== value.dueOffsetDays) setDueTyped(true);
+    for (const key of ["time", "expenses"] as const)
+      if (next.unbilled[key] !== value.unbilled[key])
+        setChosen((c) => ({ ...c, [key]: next.unbilled[key] }));
     setEdited(next);
   };
   // Another client (removed, or a different one picked): the template's own To and Cc were the
@@ -1484,9 +1591,26 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
   // `paperClients`), else the one the template starts with.
   const [client, setClient] = useState<PaperClientInfo | undefined>();
   const startClientId = fromInvoice.data?.data?.clientSourceId ?? preselectedClientId;
+  const today = useToday();
+  const source = tpl ? undefined : fromInvoice.data?.data;
+  // Late fees, write-offs and import differences belong to that invoice, not to the ones the template
+  // will make.
+  const stored = tpl ? templateEditorData(tpl, undefined).lines : undefined;
+  const work = splitBilledWork(
+    stored ??
+      mapRawLinesToPaperLines(source?.rawJson ?? undefined).filter(
+        (l) => !l.lateFee && !l.importAdjustment && !isBadDebtLine(l),
+      ),
+  );
   const [effectiveSettings, setSettings, clientChanged] = useTemplateSettings(
     tpl,
     client ?? paperClients.find((c) => c.id === startClientId),
+    {
+      ...work,
+      nextDate:
+        source &&
+        firstIssueDate({ createDate: source.createDate, draft: isDraftInvoice(source) }, today),
+    },
   );
 
   // Start with the client's terms so its arrival can't reset edits or the unsaved-changes guard.
@@ -1512,14 +1636,10 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
       tpl,
       clientsList.find((c) => c.sourceId === tpl.clientSourceId),
     );
-  } else if (fromInvoice.data?.data) {
-    const inv = fromInvoice.data.data;
+  } else if (source) {
+    const inv = source;
     const raw = (inv.rawJson ?? {}) as Raw;
     const clientRow = clientsList.find((c) => c.sourceId === inv.clientSourceId);
-    // Late fee and import difference lines belong to that invoice, not to the ones the template will make.
-    const lines = mapRawLinesToPaperLines(raw)
-      .filter((l) => !l.lateFee && !l.importAdjustment)
-      .map((l) => ({ ...l, modernTimeEntries: [], expenseSourceId: undefined }));
     initialData = {
       type: "invoice",
       documentNumber: "",
@@ -1527,7 +1647,6 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
       currencyCode: inv.currencyCode ?? defaultCurrency(),
       // A new editor starts in its client's currency: the invoice's own currency wins here (#313).
       client: withCurrency(mapClientRowToPaperClient(clientRow, raw), inv.currencyCode),
-      lines: lines.length > 0 ? lines : undefined,
       discountPercent: amt(raw.discountPercent ?? raw.discount_value ?? 0),
       discountAmount: Math.abs(amt(inv.discountTotal ?? 0)) || undefined,
       notes: String(raw.notes ?? ""),
@@ -1548,6 +1667,8 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
     };
   }
 
+  initialData.lines = work.kept;
+
   const onSave = async (doc: PaperDocumentData) => {
     setSaving(true);
     try {
@@ -1561,6 +1682,12 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
   return (
     <PaperDocumentEditor
       {...editorActions}
+      linesNotice={
+        <>
+          {editorActions.linesNotice}
+          <LeftOffNotice lines={work.left} />
+        </>
+      }
       key={tpl?.sourceId ?? fromInvoiceId ?? preselectedClientId ?? "new"}
       type="invoice"
       mode={tpl ? "edit" : "new"}
@@ -2096,6 +2223,8 @@ export type ClientValues = {
   lateFee: LateFee | null;
   /** The client's own payment terms in days; "" uses Settings → Invoices (#735). */
   paymentTermsDays: string;
+  /** Copied onto the client's new invoices, estimates and recurring templates (#1556). */
+  poNumber: string;
   /** Sent only when changed: saving a client's reminders also updates their unpaid invoices. */
   lateTouched: { reminders: boolean; fee: boolean };
 };
@@ -2133,6 +2262,7 @@ const emptyClient: ClientValues = {
   lateReminders: null,
   lateFee: null,
   paymentTermsDays: "",
+  poNumber: "",
   lateTouched: { reminders: false, fee: false },
 };
 
@@ -2534,6 +2664,14 @@ function ClientForm({
             />
           </Field>
 
+          <TextField
+            label="PO Number"
+            value={f.poNumber}
+            onChange={set("poNumber")}
+            placeholder="Optional"
+            hint="Added to new invoices and estimates for this client."
+          />
+
           <div
             style={{
               borderTop: "1px solid var(--border)",
@@ -2614,6 +2752,7 @@ export function clientValuesToPayload(v: ClientValues): Record<string, unknown> 
     ),
     vat_name: v.vatName,
     vat_number: v.vatNumber,
+    poNumber: v.poNumber,
     allow_late_fees: v.allowLateFees,
     late_fee_percent: v.lateFeePercent,
     allow_late_notifications: v.allowLateNotifications,
@@ -2830,6 +2969,7 @@ export function ClientEditPage() {
     currencyCode: c.currencyCode ?? String(raw.currency_code ?? defaultCurrency()),
     language: c.language || String(raw.language ?? "") || "en",
     paymentTermsDays: String(clientPaymentTermsDays(raw) ?? ""),
+    poNumber: c.poNumber ?? String(raw.po_number ?? ""),
     p_street: String(raw.p_street ?? ""),
     p_street2: String(raw.p_street2 ?? ""),
     p_city: String(raw.p_city ?? ""),
@@ -4657,6 +4797,7 @@ export function ProjectFormPage() {
     budget_hours: "",
     expense_markup: "",
     due_date: "",
+    po_number: "",
     description: "",
   });
   const flat = f.project_type === "fixed_price";
@@ -4701,6 +4842,7 @@ export function ProjectFormPage() {
           title: f.title.trim(),
           description: f.description,
           dueDate: f.due_date || null,
+          poNumber: f.po_number.trim() || null,
           projectType: f.project_type,
           billingMethod: flat ? "project_rate" : f.billing_method,
           ...(flat ? { fixedPrice: f.fixed_price || "0" } : { rate: f.rate || "0" }),
@@ -4798,6 +4940,13 @@ export function ProjectFormPage() {
         <Field label="End / Due Date">
           <DatePicker value={f.due_date} onChange={(v) => set("due_date", v)} />
         </Field>
+        <TextField
+          label="PO Number"
+          value={f.po_number}
+          onChange={(v) => set("po_number", v)}
+          placeholder="Optional"
+          hint="Added to this project's new invoices, ahead of the client's."
+        />
         <Field label="Project Scope & Description" full>
           <textarea
             className="input"
@@ -5029,6 +5178,7 @@ const EMPTY_PROJECT = {
   budget_hours: "",
   expense_markup: "",
   due_date: "",
+  po_number: "",
 };
 
 function projectFormValues(record: GenericRow) {
@@ -5043,6 +5193,7 @@ function projectFormValues(record: GenericRow) {
     retainerId?: string | null;
     projectManagerId?: string | null;
     clientAccess?: boolean | null;
+    poNumber?: string | null;
   };
   const r = (row.rawJson ?? {}) as Raw;
   const budgetSec = amt(row.budget ?? r.budget);
@@ -5059,6 +5210,7 @@ function projectFormValues(record: GenericRow) {
     budget_hours: budgetSec > 0 ? String(Math.round((budgetSec / 3600) * 100) / 100) : "",
     expense_markup: projectExpenseMarkup(row) ? String(projectExpenseMarkup(row)) : "",
     due_date: String(r.due_date ?? row.dueDate ?? ""),
+    po_number: String(row.poNumber ?? r.po_number ?? ""),
   };
   return {
     f,
@@ -5082,6 +5234,7 @@ function projectBody({
     description: f.description,
     clientSourceId: f.client_id || null,
     dueDate: f.due_date || null,
+    poNumber: f.po_number.trim() || null,
     projectType: f.project_type,
     ...(f.project_type === "fixed_price"
       ? { fixedPrice: f.fixed_price || "0" }
@@ -5344,6 +5497,13 @@ export function ProjectEditPage() {
         <Field label="Due Date">
           <DatePicker value={f.due_date} onChange={set("due_date")} />
         </Field>
+        <TextField
+          label="PO Number"
+          value={f.po_number}
+          onChange={set("po_number")}
+          placeholder="Optional"
+          hint="Added to this project's new invoices, ahead of the client's."
+        />
         <Field label="Description" full>
           <textarea
             className="input"
